@@ -2,6 +2,8 @@
 
 > Nostr private keys stored on computers are one browser exploit away from theft. Heartwood ESP32 is a hardware signing device that keeps your nsec permanently on a microcontroller: private keys never leave the chip, and signing outside an installed policy requires physical button approval.
 
+Needs: A supported ESP32 board (Heltec, T-Display or Waveshare C6) and Rust to build. The board joins WiFi and connects to Nostr relays; keys stay on it. No money, no account.
+
 Status: beta. Keep an independent recovery copy and use small values while the complete destructive cross-board recovery matrix remains unfinished.
 
 Heartwood targets Nostr developers and self-hosters who want hardware-grade key custody. It uses the nsec-tree hierarchical derivation scheme to manage multiple Nostr identities from a single master secret, with per-identity child keys derivable on demand. Supported boards: Heltec WiFi LoRa 32 V3/V4 (ESP32-S3, OLED), LilyGO/TENSTAR T-Display (classic ESP32, colour TFT, two buttons), Waveshare ESP32-C6-LCD-1.47 (RISC-V), plus a USB-tethered ESP8266 signer from a separate in-repo crate.

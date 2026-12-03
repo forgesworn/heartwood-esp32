@@ -131,6 +131,10 @@ jobs:
       - name: cargo-deny (host crates)
         run: |
           set -eu
+          # deny.toml ignores RUSTSEC-2026-0620 only because common builds on
+          # stable; fail here if that ever changes.
+          grep -q '^channel = "stable"$' common/rust-toolchain.toml \
+            || { echo "RUSTSEC-2026-0620 exception requires common on stable" >&2; exit 1; }
           for crate in common heartwoodd provision ota ota-sign sign-test sprite-gen ui-preview; do
             echo "::group::cargo-deny $crate"
             cargo deny --manifest-path "$crate/Cargo.toml" \

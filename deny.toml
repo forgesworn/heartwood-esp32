@@ -9,6 +9,8 @@
 # gate). The entries below are *unmaintained* notices on cosmetic, non-crypto
 # transitive deps with no upgrade path — justified, and to be removed the
 # moment an upstream release drops them.
+# The one vulnerability entry is for code no build here can compile; its CI
+# guard and removal condition are stated beside it.
 ignore = [
     # number_prefix (byte-size formatting) pulled by indicatif's progress bar
     # in the `ota` CLI. Host-only, no attack surface. indicatif still depends
@@ -17,6 +19,13 @@ ignore = [
     # instant (wasm time shim) pulled transitively into heartwoodd. Host-only
     # timekeeping, no security surface; superseded upstream by web-time.
     "RUSTSEC-2024-0384",
+    # curve25519-dalek 4.1.3 (through ed25519-dalek, in common and the
+    # firmware) can give wrong scalar multiplications on its AVX-512 backend.
+    # In 4.1.3 that backend is compiled only by a nightly compiler and used
+    # only on x86_64 CPUs with avx512ifma and avx512vl. common pins stable
+    # (checked in CI before cargo-deny runs) and the firmware targets
+    # Xtensa/RISC-V. Patched only in 5.1.0; remove once ed25519-dalek allows it.
+    "RUSTSEC-2026-0620",
 ]
 
 [licenses]

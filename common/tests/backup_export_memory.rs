@@ -14,6 +14,13 @@
 //! measurement (`common/tests/backup_memory.rs` at 7886778), copied as it
 //! stands so the two measure the same tables.
 //!
+//! What it measures is the two common calls, `export_len` and
+//! `encode_export`, over views built here. The firmware glue around them in
+//! `firmware/src/backup.rs` `handle_export` (reading the tables, the bridge
+//! secret's placeholder, the device id, the frame write) is modelled by hand
+//! in `count_before_the_card` and the encode step, not run: a change to that
+//! glue is not caught here.
+//!
 //! Its own test binary, with one test, so the counting allocator sees only the
 //! code under measurement. Host figures are 64-bit.
 #![cfg(all(feature = "nip46", feature = "std"))]
@@ -267,6 +274,16 @@ fn an_oversized_export_is_refused_for_a_few_kilobytes_and_a_fitting_one_sent_in_
     assert!(!export_fits_one_frame(counted));
     assert!(long_peak < 8 * 1024, "a long stored label is counted, not copied: {long_peak}");
     println!("one stored 40,000-byte label: refused by count at a {long_peak} B peak");
+
+    // Nor one of 20,000 control bytes: under the frame in raw bytes, but six
+    // bytes each once escaped, so its floor is 120 KB and it is refused on
+    // that floor, never written into the scratch buffer.
+    let mut control = tables(&[1, 0, 0]);
+    control[0][0].label = "\u{1}".repeat(20_000);
+    let (counted, control_peak, _) = measure(|| count_before_the_card(&meta, &control, &inventory));
+    assert!(!export_fits_one_frame(counted));
+    assert!(control_peak < 8 * 1024, "a control-byte label is counted, not copied: {control_peak}");
+    println!("one stored label of 20,000 control bytes: refused by count at a {control_peak} B peak");
 
     // The largest family export that fits: one block, at its length and
     // the frame's overhead, and a slot's copy at most beside it.

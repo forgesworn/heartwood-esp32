@@ -32,7 +32,8 @@ use heartwood_common::client_grants::GrantSnapshot;
 use heartwood_common::hex::hex_encode;
 use heartwood_common::nip44;
 use heartwood_common::mgmt::{
-    client_summary, encode_list_clients_page, encode_list_clients_reply, ListClientsEncodeError,
+    client_summary, encode_list_clients_page, encode_list_clients_reply, encode_usb_slot_list,
+    encode_usb_slot_list_page, ListClientsEncodeError,
     LIST_CLIENTS_PAGE_BUDGET, NIP44_MAX_PLAINTEXT,
 };
 use heartwood_common::policy::{identity_tag, ConnectSlot};
@@ -250,7 +251,10 @@ fn list_clients_reply_heap_cost() {
         let (encoded, cost) = measure(|| encode_list_clients_reply(id, slots));
         if tree.len() > NIP44_MAX_PLAINTEXT {
             // Refused after the counting pass, before the reply exists.
-            assert_eq!(encoded, Err(ListClientsEncodeError::TooLarge(tree.len())));
+            assert!(
+                matches!(encoded, Err(ListClientsEncodeError::TooLarge(n)) if n > NIP44_MAX_PLAINTEXT && n <= tree.len()),
+                "{encoded:?}"
+            );
             println!("{name:<34} refused, peak {} B", cost.peak);
             assert!(cost.peak <= scratch_bound + TRANSIENT_ALLOWANCE, "peak {}", cost.peak);
             continue;
@@ -277,6 +281,33 @@ fn list_clients_reply_heap_cost() {
         assert!(new_pipeline.peak < old_pipeline.peak);
     }
     paged(id);
+    control_label(id);
+}
+
+/// A label stored before the 64-byte cap may be any length and any bytes.
+/// One of 20,000 control bytes is 20 KB raw but 120 KB once escaped: every
+/// list refuses it on the slot's escaped floor, never writing it into the
+/// counting scratch buffer (which doubles to hold it), and a page before it
+/// is still served.
+fn control_label(id: &str) {
+    let mut slots: Vec<ConnectSlot> = (0..3).map(typical_slot).collect();
+    slots[1].label = "\u{1}".repeat(20_000);
+    let cases: [(&str, Box<dyn Fn() -> Result<String, ListClientsEncodeError> + '_>); 4] = [
+        ("whole relay list", Box::new(|| encode_list_clients_reply(id, &slots))),
+        ("relay page from 1", Box::new(|| encode_list_clients_page(id, &slots, 1))),
+        ("whole USB list", Box::new(|| encode_usb_slot_list(&slots))),
+        ("USB page from 1", Box::new(|| encode_usb_slot_list_page(&slots, 1))),
+    ];
+    for (name, encode) in &cases {
+        let (encoded, cost) = measure(encode);
+        assert!(matches!(encoded, Err(ListClientsEncodeError::TooLarge(_))), "{name}: {encoded:?}");
+        println!("label of 20,000 control bytes, {name:<18} refused, peak {} B", cost.peak);
+        assert!(cost.peak < 8 * 1024, "{name}: peak {}", cost.peak);
+    }
+    // The page before it is served, and names it as the next.
+    let first = encode_list_clients_page(id, &slots, 0).expect("the slot before is served");
+    let v: serde_json::Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(v["result"]["next"], 1);
 }
 
 /// Every page of `slots`, walked from 0 as a manager walks them: the

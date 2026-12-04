@@ -57,6 +57,39 @@ pub fn truncate_slot_label(label: &str) -> &str {
     &label[..end]
 }
 
+/// How many bytes serde_json writes for `s` as a JSON string, quotes
+/// included, counted without writing it: a quote, a backslash and the five
+/// control bytes with a short escape (`\b \t \n \f \r`) take two, every other byte
+/// below 0x20 takes six (`\u00XX`), and everything else is written as is.
+pub fn json_string_len(s: &str) -> usize {
+    2 + s
+        .bytes()
+        .map(|b| match b {
+            b'"' | b'\\' | 0x08 | 0x09 | 0x0a | 0x0c | 0x0d => 2,
+            0..=0x1f => 6,
+            _ => 1,
+        })
+        .sum::<usize>()
+}
+
+/// A floor under one slot's JSON, from the only strings a stored slot can
+/// carry at any length: its label (uncapped before 2026-12-04, and never
+/// rewritten) and its method names (at most 32 of 64 bytes, any UTF-8),
+/// each at its escaped length, less the method names in `skip`, which a
+/// writer leaves out. The JSON carries at least these bytes, so a counter
+/// can refuse on this floor before it writes a slot into a scratch buffer,
+/// and a label of control bytes (six bytes each, escaped) is never written
+/// out only to be refused.
+pub fn slot_json_floor(slot: &ConnectSlot, skip: &[&str]) -> usize {
+    json_string_len(&slot.label)
+        + slot
+            .allowed_methods
+            .iter()
+            .filter(|m| !skip.contains(m))
+            .map(json_string_len)
+            .sum::<usize>()
+}
+
 /// Maximum client pubkeys retained per slot. A slot's secret is a shared
 /// credential, so every device that pairs with it is remembered and stays
 /// auto-approved. Beyond this cap the oldest entry is dropped (FIFO), never
@@ -1850,6 +1883,57 @@ mod tests {
         // The wallet pairing's own name is cleaned to 24 characters of
         // printable ASCII, inside the cap.
         assert!(between(&handler, "fn pair_wallet_label(", "\n}\n").contains(".take(24)"));
+    }
+
+    #[test]
+    fn json_string_len_is_what_serde_json_writes() {
+        // Every ASCII byte alone and in a run, and multi-byte characters.
+        for b in 0u8..0x80 {
+            let one = (b as char).to_string();
+            for text in [one.clone(), one.repeat(7), format!("a{one}b")] {
+                assert_eq!(json_string_len(&text), serde_json::to_string(&text).unwrap().len(), "byte {b:#04x}");
+            }
+        }
+        for text in ["", "caf\u{e9}", "\u{20AC}\u{1F600}", "\u{7f}\u{80}\u{2028}", "\"\\\u{1}\u{1f}"] {
+            assert_eq!(json_string_len(text), serde_json::to_string(text).unwrap().len(), "{text:?}");
+        }
+        // A control byte is six bytes once escaped: the floor sees that.
+        assert_eq!(json_string_len(&"\u{1}".repeat(20_000)), 2 + 6 * 20_000);
+    }
+
+    #[test]
+    fn a_slot_floor_is_never_more_than_the_slot_writes() {
+        let mut slot = ConnectSlot {
+            slot_index: 0,
+            label: "\u{1}\"x\n".repeat(50),
+            secret: [7; 32],
+            current_pubkey: None,
+            allowed_methods: ["sign_event", "\u{2}odd\u{3}", crate::owner_pairing::OWNER_MARK]
+                .iter()
+                .map(|m| m.to_string())
+                .collect(),
+            allowed_kinds: vec![1, 7],
+            auto_approve: false,
+            signing_approved: false,
+            strict_permissions: false,
+            authorized_pubkeys: Vec::new(),
+            escalate: false,
+            petition_on_deny: false,
+            audit_child_wrap: false,
+            guardian_notice_wrap: false,
+            bound_identity: None,
+            approved_identities: String::new(),
+            was_bound: false,
+            client_grants: None,
+        };
+        let whole = serde_json::to_string(&slot).unwrap().len();
+        assert!(slot_json_floor(&slot, &[]) <= whole);
+        // Skipping a name a writer leaves out: still under the stripped slot.
+        let skip = [crate::owner_pairing::OWNER_MARK];
+        let floor = slot_json_floor(&slot, &skip);
+        crate::owner_pairing::strip_owner_names(&mut slot.allowed_methods);
+        assert!(floor <= serde_json::to_string(&slot).unwrap().len());
+        assert_eq!(floor, slot_json_floor(&slot, &[]));
     }
 
     #[test]

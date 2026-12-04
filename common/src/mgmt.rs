@@ -253,8 +253,10 @@ pub const NIP44_MAX_PLAINTEXT: usize = 65_535;
 #[cfg(all(feature = "nip46", any(test, feature = "std")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListClientsEncodeError {
-    /// The reply would be this many bytes, more than its transport can carry
-    /// in one message. Retrying cannot help; only fewer or smaller slots can.
+    /// The reply would be at least this many bytes, more than its transport
+    /// can carry in one message: the exact length once counted, or a floor
+    /// past the limit when counting stopped at a slot that certainly could
+    /// not fit. Retrying cannot help; only fewer or smaller slots can.
     TooLarge(usize),
     /// The one buffer, this many bytes, could not be reserved.
     OutOfMemory(usize),
@@ -277,6 +279,10 @@ struct Sink {
     out: Vec<u8>,
     counting: bool,
     len: usize,
+    /// While counting, the most the reply may come to: a slot whose
+    /// [`crate::policy::slot_json_floor`] would carry the count past it is
+    /// refused before it is written into the scratch buffer.
+    cap: usize,
 }
 
 #[cfg(all(feature = "nip46", any(test, feature = "std")))]
@@ -287,6 +293,20 @@ impl Sink {
         } else {
             self.out.extend_from_slice(t.as_bytes());
         }
+    }
+
+    /// One slot's summary. While counting, refused as
+    /// [`ListClientsEncodeError::TooLarge`] (with the floor as its length)
+    /// when the floor alone passes `cap`: a stored label of control bytes,
+    /// six bytes each once escaped, is never written out only to be refused.
+    fn slot(&mut self, slot: &ConnectSlot, usb: bool) -> Result<(), ListClientsEncodeError> {
+        if self.counting {
+            let floor = self.len.saturating_add(crate::policy::slot_json_floor(slot, &[]));
+            if floor > self.cap {
+                return Err(ListClientsEncodeError::TooLarge(floor));
+            }
+        }
+        self.json(&ClientSummaryView { slot, usb })
     }
 
     fn json<T: serde::Serialize + ?Sized>(&mut self, value: &T) -> Result<(), ListClientsEncodeError> {
@@ -362,7 +382,7 @@ fn emit_slot_list(
             sink.text(",");
         }
         first = false;
-        sink.json(&ClientSummaryView { slot, usb })
+        sink.slot(slot, usb)
     })?;
     sink.text("]");
     // A page closes its object (the relay's `result`, or USB's whole reply)
@@ -390,7 +410,7 @@ fn encode_slot_list(
     limit: usize,
     capacity: fn(usize) -> usize,
 ) -> Result<String, ListClientsEncodeError> {
-    let mut count = Sink { out: Vec::new(), counting: true, len: 0 };
+    let mut count = Sink { out: Vec::new(), counting: true, len: 0, cap: limit };
     emit_slot_list(&mut count, id, shape, usb)?;
     let len = count.len;
     drop(count);
@@ -401,7 +421,7 @@ fn encode_slot_list(
     let mut out: Vec<u8> = Vec::new();
     out.try_reserve_exact(capacity)
         .map_err(|_| ListClientsEncodeError::OutOfMemory(capacity))?;
-    let mut write = Sink { out, counting: false, len: 0 };
+    let mut write = Sink { out, counting: false, len: 0, cap: usize::MAX };
     emit_slot_list(&mut write, id, shape, usb)?;
     String::from_utf8(write.out).map_err(|_| ListClientsEncodeError::Encode)
 }
@@ -470,9 +490,10 @@ pub const MAX_CLIENT_SLOTS_KEY: &str = "max_client_slots";
 /// `response_transportable` asks of any reply. The largest slot the caps
 /// allow with a 64-byte label is a 6,609-byte page
 /// (`tests/list_clients_memory.rs`), so it pages alone, within the budget.
-/// A label is not capped, so a slot with a label of tens of KB makes a page
-/// of its own over the budget, and one over NIP-44's limit is refused as
-/// [`ListClientsEncodeError::TooLarge`], as the whole list always was.
+/// A label stored before the 64-byte cap may be any length, so a slot with
+/// a label of tens of KB makes a page of its own over the budget, and one
+/// over NIP-44's limit is refused as [`ListClientsEncodeError::TooLarge`], as
+/// the whole list always was, on its floor and before it is written out.
 pub const LIST_CLIENTS_PAGE_BUDGET: usize = 8 * 1024;
 
 #[cfg(feature = "nip46")]
@@ -535,15 +556,27 @@ fn choose_page(
     from: u8,
     usb: bool,
     budget: usize,
+    limit: usize,
 ) -> Result<(u32, Option<u8>), ListClientsEncodeError> {
     // The envelope with no slots and the longest `next` ("null" is longer
     // than any index up to 255).
-    let mut sink = Sink { out: Vec::new(), counting: true, len: 0 };
+    let mut sink = Sink { out: Vec::new(), counting: true, len: 0, cap: usize::MAX };
     emit_slot_list(&mut sink, id, ListShape::Page { slots: &[], mask: 0, next: None }, usb)?;
     let mut total = sink.len;
     let mut mask = 0u32;
     for index in from..crate::policy::MAX_CONNECT_SLOTS {
         let Some(slot) = slots.iter().find(|s| s.slot_index == index) else { continue };
+        // A slot that certainly does not fit is decided on its floor, never
+        // written into the scratch buffer: left for the next page when this
+        // one has slots, refused when it would be the page's first (alone,
+        // it would pass the transport's limit).
+        let floor = crate::policy::slot_json_floor(slot, &[]) + usize::from(mask != 0);
+        if mask != 0 && total + floor > budget {
+            return Ok((mask, Some(index)));
+        }
+        if mask == 0 && total + floor > limit {
+            return Err(ListClientsEncodeError::TooLarge(total + floor));
+        }
         sink.len = 0;
         sink.json(&ClientSummaryView { slot, usb })?;
         let add = sink.len + usize::from(mask != 0);
@@ -573,7 +606,7 @@ pub fn encode_list_clients_page(
         let len = crate::nip44::owned_capacity(len).unwrap_or(len);
         len
     }
-    let (mask, next) = choose_page(Some(id), slots, from, false, LIST_CLIENTS_PAGE_BUDGET)?;
+    let (mask, next) = choose_page(Some(id), slots, from, false, LIST_CLIENTS_PAGE_BUDGET, NIP44_MAX_PLAINTEXT)?;
     encode_slot_list(Some(id), ListShape::Page { slots, mask, next }, false, NIP44_MAX_PLAINTEXT, for_nip44)
 }
 
@@ -585,7 +618,7 @@ pub fn encode_usb_slot_list_page(slots: &[ConnectSlot], from: u8) -> Result<Stri
     fn with_frame(len: usize) -> usize {
         len + crate::types::FRAME_OVERHEAD
     }
-    let (mask, next) = choose_page(None, slots, from, true, LIST_CLIENTS_PAGE_BUDGET)?;
+    let (mask, next) = choose_page(None, slots, from, true, LIST_CLIENTS_PAGE_BUDGET, crate::types::MAX_PAYLOAD_SIZE)?;
     encode_slot_list(None, ListShape::Page { slots, mask, next }, true, crate::types::MAX_PAYLOAD_SIZE, with_frame)
 }
 
@@ -1428,7 +1461,9 @@ mod tests {
         let slots = vec![listed_slot(0, &"x".repeat(crate::types::MAX_PAYLOAD_SIZE), false)];
         match encode_usb_slot_list(&slots) {
             Err(ListClientsEncodeError::TooLarge(n)) => {
-                assert_eq!(n, serde_json::to_string(&usb_tree(&slots)).unwrap().len());
+                // Refused on the slot's floor, before it was written out.
+                assert!(n > crate::types::MAX_PAYLOAD_SIZE);
+                assert!(n <= serde_json::to_string(&usb_tree(&slots)).unwrap().len());
             }
             other => panic!("expected TooLarge, got {other:?}"),
         }
@@ -1442,7 +1477,7 @@ mod tests {
         match encode_list_clients_reply("id", &slots) {
             Err(ListClientsEncodeError::TooLarge(n)) => {
                 assert!(n > NIP44_MAX_PLAINTEXT);
-                assert_eq!(n, tree_reply("id", &slots).to_string().len());
+                assert!(n <= tree_reply("id", &slots).to_string().len());
             }
             other => panic!("expected TooLarge, got {other:?}"),
         }

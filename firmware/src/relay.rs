@@ -9481,9 +9481,9 @@ fn encode_list_clients(
     };
     encoded.map_err(|e| match e {
         ListClientsEncodeError::TooLarge(n) => {
-            log::warn!("[relay] list_clients reply would be {n} B, over the NIP-44 limit");
+            log::warn!("[relay] list_clients reply would be at least {n} B, over the NIP-44 limit");
             format!(
-                "client list too large for one reply ({n} bytes; the limit is {})",
+                "client list too large for one reply (at least {n} bytes; the limit is {})",
                 mgmt::NIP44_MAX_PLAINTEXT
             )
         }

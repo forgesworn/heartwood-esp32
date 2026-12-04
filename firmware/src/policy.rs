@@ -224,12 +224,6 @@ pub fn session_to_evict(sessions: impl IntoIterator<Item = (u64, bool)>) -> Opti
         .map(|(idx, _)| idx)
 }
 
-/// Rate limit: requests per window.
-const RATE_LIMIT_MAX: u32 = 60;
-
-/// Rate limit window in seconds.
-const RATE_LIMIT_WINDOW_SECS: u64 = 60;
-
 /// Per-master connection slot store.
 pub struct MasterSlots {
     pub master_slot: u8,
@@ -253,13 +247,14 @@ impl SlotStateSnapshot {
     }
 }
 
-/// Per-client session state (rate limiting + active identity).
+/// Per-client session state, RAM only: which persona the client has
+/// switched in (`heartwood_switch`), and how recently it was heard from.
+/// Nothing else: approvals live on the slot and in the engine's own tables,
+/// and no request rate is counted here.
 pub struct ClientSession {
     pub client_pubkey: [u8; 32],
     pub master_slot: u8,
     pub active_identity: Option<usize>,
-    pub request_count: u32,
-    pub window_start: Instant,
     /// Monotonic recency stamp from `PolicyEngine::session_seq` — drives
     /// least-recently-used eviction when the table is full.
     pub last_seen: u64,
@@ -271,25 +266,32 @@ impl ClientSession {
             client_pubkey,
             master_slot,
             active_identity: None,
-            request_count: 0,
-            window_start: Instant::now(),
             last_seen: 0,
         }
     }
+}
 
-    /// Check and update rate limit. Returns true if within limit.
-    pub fn check_rate_limit(&mut self) -> bool {
-        let now = Instant::now();
-        let elapsed = now.duration_since(self.window_start).as_secs();
-
-        if elapsed >= RATE_LIMIT_WINDOW_SECS {
-            self.request_count = 1;
-            self.window_start = now;
-            return true;
+/// Room in `sessions` for one more, without an allocation that can abort.
+/// Below [`MAX_SESSIONS`] the table grows only through `try_grow` (the
+/// firmware passes `Vec::try_reserve`); when that fails, as when the table
+/// is full, a session is given up by [`session_to_evict`] and the new one
+/// takes its place in the capacity already held. A stranger chooses when
+/// the table grows (a throwaway key per connect), so a failed grow must not
+/// reset the board. False only when there is no room and nothing to evict.
+fn room_for_session(sessions: &mut Vec<ClientSession>, try_grow: impl FnOnce(&mut Vec<ClientSession>) -> bool) -> bool {
+    if sessions.len() < MAX_SESSIONS && (sessions.len() < sessions.capacity() || try_grow(sessions)) {
+        return true;
+    }
+    match session_to_evict(sessions.iter().map(|s| (s.last_seen, s.active_identity.is_some()))) {
+        Some(idx) => {
+            let evicted = sessions.swap_remove(idx);
+            log::info!(
+                "Session table full -- evicted least-recent client {}…",
+                &heartwood_common::hex::hex_encode(&evicted.client_pubkey)[..8]
+            );
+            true
         }
-
-        self.request_count += 1;
-        self.request_count <= RATE_LIMIT_MAX
+        None => false,
     }
 }
 
@@ -728,22 +730,14 @@ impl PolicyEngine {
             return Some(session);
         }
 
-        if self.sessions.len() >= MAX_SESSIONS {
-            // Evict a session instead of rejecting the new client: a full
-            // table used to ignore every new client until reboot. Sessions
-            // are per-boot request state (rate window, active identity); the
-            // rate window rebuilds on the evicted client's next request, a
-            // switched persona does not, so `session_to_evict` keeps those
-            // while any session without one is left.
-            if let Some(idx) = session_to_evict(
-                self.sessions.iter().map(|s| (s.last_seen, s.active_identity.is_some())),
-            ) {
-                let evicted = self.sessions.swap_remove(idx);
-                log::info!(
-                    "Session table full -- evicted least-recent client {}…",
-                    &heartwood_common::hex::hex_encode(&evicted.client_pubkey)[..8]
-                );
-            }
+        // A full table, or one that cannot grow, evicts a session instead of
+        // rejecting the new client: a full table used to ignore every new
+        // client until reboot. An evicted session loses only its switched
+        // persona (its app is served as the master until it switches
+        // again), so `session_to_evict` keeps those while any session
+        // without one is left.
+        if !room_for_session(&mut self.sessions, |v| v.try_reserve(1).is_ok()) {
+            return None;
         }
 
         let mut session = ClientSession::new(client_pubkey, master_slot);
@@ -2342,12 +2336,50 @@ mod tests {
     }
 
     #[test]
+    fn a_session_table_that_cannot_grow_evicts_into_what_it_holds() {
+        use super::{room_for_session, ClientSession};
+        let session = |b: u8, seen: u64, switched: bool| {
+            let mut s = ClientSession::new([b; 32], 0);
+            s.last_seen = seen;
+            s.active_identity = switched.then_some(0);
+            s
+        };
+        // Room in the capacity held: no grow asked for, nothing evicted.
+        let mut table = Vec::with_capacity(4);
+        table.push(session(1, 1, false));
+        assert!(room_for_session(&mut table, |_| panic!("no grow while there is room")));
+        assert_eq!(table.len(), 1);
+
+        // At capacity, below the cap, and the grow fails: the oldest
+        // unswitched session goes, and the new one fits what is held.
+        let mut table = Vec::with_capacity(3);
+        table.push(session(1, 1, true));
+        table.push(session(2, 5, false));
+        table.push(session(3, 9, false));
+        let capacity = table.capacity();
+        assert!(table.len() < super::MAX_SESSIONS && table.len() == capacity);
+        assert!(room_for_session(&mut table, |_| false));
+        assert_eq!(table.len(), capacity - 1);
+        assert!(!table.iter().any(|s| s.client_pubkey[0] == 2), "the oldest unswitched goes");
+        table.push(session(4, 10, false));
+        assert_eq!(table.capacity(), capacity, "the new session took the freed place");
+
+        // The grow succeeds: nothing evicted.
+        assert!(room_for_session(&mut table, |v| v.try_reserve(1).is_ok()));
+        assert_eq!(table.len(), capacity);
+
+        // Nothing held and nothing to evict: no room, no session.
+        let mut empty: Vec<ClientSession> = Vec::new();
+        assert!(!room_for_session(&mut empty, |_| false));
+    }
+
+    #[test]
     fn the_session_table_costs_what_it_says() {
-        // Host size of one session. On the ESP32 it is 72 B, aligned to 8
-        // (measured 2026-12-04 from a T-Display build, a const array of the
-        // wrong length naming the size): 4,608 B for a full table of 64, in
-        // one vector, which grows from 32 to 64 places once it passes 32
-        // sessions (2,304 B to 4,608 B, both held while it moves).
+        // Host size of one session. On the ESP32 it is 56 B,
+        // aligned to 8 (measured 2026-12-04 from a T-Display build, a const
+        // array of the wrong length naming the size): 3,584 B for a
+        // full table of 64, in one vector, which grows from 32 to 64 places
+        // once it passes 32 sessions, fallibly (`room_for_session`).
         let size = core::mem::size_of::<super::ClientSession>();
         println!("ClientSession: {size} B on this host; {} B for {} sessions", size * super::MAX_SESSIONS, super::MAX_SESSIONS);
         assert!(size <= 96, "{size}");

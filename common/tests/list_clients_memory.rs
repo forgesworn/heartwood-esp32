@@ -13,6 +13,10 @@
 //! the largest slot) plus a few short-lived strings, and the two are
 //! compared again through NIP-44 encryption.
 //!
+//! Paged (phase C, the cap of 32): each page of `encode_list_clients_page`
+//! is measured the same way, against the whole list, for 32 typical slots
+//! and for 32 of the largest.
+//!
 //! Its own test binary, with one test, so the counting allocator sees nothing
 //! but the code under measurement. Host figures are 64-bit; the ESP32 is
 //! 32-bit, so its `serde_json::Value` nodes and pointers are smaller, but the
@@ -28,7 +32,9 @@ use heartwood_common::client_grants::GrantSnapshot;
 use heartwood_common::hex::hex_encode;
 use heartwood_common::nip44;
 use heartwood_common::mgmt::{
-    client_summary, encode_list_clients_reply, ListClientsEncodeError, NIP44_MAX_PLAINTEXT,
+    client_summary, encode_list_clients_page, encode_list_clients_reply, encode_usb_slot_list,
+    encode_usb_slot_list_page, ListClientsEncodeError,
+    LIST_CLIENTS_PAGE_BUDGET, NIP44_MAX_PLAINTEXT,
 };
 use heartwood_common::policy::{identity_tag, ConnectSlot};
 
@@ -245,7 +251,10 @@ fn list_clients_reply_heap_cost() {
         let (encoded, cost) = measure(|| encode_list_clients_reply(id, slots));
         if tree.len() > NIP44_MAX_PLAINTEXT {
             // Refused after the counting pass, before the reply exists.
-            assert_eq!(encoded, Err(ListClientsEncodeError::TooLarge(tree.len())));
+            assert!(
+                matches!(encoded, Err(ListClientsEncodeError::TooLarge(n)) if n > NIP44_MAX_PLAINTEXT && n <= tree.len()),
+                "{encoded:?}"
+            );
             println!("{name:<34} refused, peak {} B", cost.peak);
             assert!(cost.peak <= scratch_bound + TRANSIENT_ALLOWANCE, "peak {}", cost.peak);
             continue;
@@ -271,4 +280,85 @@ fn list_clients_reply_heap_cost() {
         report(&format!("{name}, one buffer + encrypt"), encoded.len(), &new_pipeline);
         assert!(new_pipeline.peak < old_pipeline.peak);
     }
+    paged(id);
+    control_label(id);
+}
+
+/// A label stored before the 64-byte cap may be any length and any bytes.
+/// One of 20,000 control bytes is 20 KB raw but 120 KB once escaped: every
+/// list refuses it on the slot's escaped floor, never writing it into the
+/// counting scratch buffer (which doubles to hold it), and a page before it
+/// is still served.
+fn control_label(id: &str) {
+    let mut slots: Vec<ConnectSlot> = (0..3).map(typical_slot).collect();
+    slots[1].label = "\u{1}".repeat(20_000);
+    let cases: [(&str, Box<dyn Fn() -> Result<String, ListClientsEncodeError> + '_>); 4] = [
+        ("whole relay list", Box::new(|| encode_list_clients_reply(id, &slots))),
+        ("relay page from 1", Box::new(|| encode_list_clients_page(id, &slots, 1))),
+        ("whole USB list", Box::new(|| encode_usb_slot_list(&slots))),
+        ("USB page from 1", Box::new(|| encode_usb_slot_list_page(&slots, 1))),
+    ];
+    for (name, encode) in &cases {
+        let (encoded, cost) = measure(encode);
+        assert!(matches!(encoded, Err(ListClientsEncodeError::TooLarge(_))), "{name}: {encoded:?}");
+        println!("label of 20,000 control bytes, {name:<18} refused, peak {} B", cost.peak);
+        assert!(cost.peak < 8 * 1024, "{name}: peak {}", cost.peak);
+    }
+    // The page before it is served, and names it as the next.
+    let first = encode_list_clients_page(id, &slots, 0).expect("the slot before is served");
+    let v: serde_json::Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(v["result"]["next"], 1);
+}
+
+/// Every page of `slots`, walked from 0 as a manager walks them: the
+/// largest page, the most pages, and the highest peak through encryption.
+fn walk_pages(id: &str, slots: &[ConnectSlot]) -> (usize, usize, Cost) {
+    let (mut pages, mut largest, mut worst) = (0, 0, Cost { peak: 0, largest: 0 });
+    let mut from = Some(0u8);
+    while let Some(f) = from {
+        let page = encode_list_clients_page(id, slots, f).expect("a page encodes");
+        let v: serde_json::Value = serde_json::from_str(&page).unwrap();
+        from = v["result"]["next"].as_u64().map(|n| n as u8);
+        let n = v["result"]["clients"].as_array().unwrap().len();
+        assert!(page.len() <= LIST_CLIENTS_PAGE_BUDGET || n == 1, "{} B, {n} slots", page.len());
+        largest = largest.max(page.len());
+        drop((page, v));
+        let (_, cost) = measure(|| encrypt(encode_list_clients_page(id, slots, f).unwrap()));
+        if cost.peak > worst.peak {
+            worst = cost;
+        }
+        pages += 1;
+    }
+    (pages, largest, worst)
+}
+
+/// The paged reply against the whole one, at the cap of 32.
+fn paged(id: &str) {
+    // One slot as large as the caps allow (64-byte label): what a page of
+    // one costs, which the budget has to hold.
+    let one_max = vec![max_slot(31)];
+    let (max_page, max_cost) = measure(|| encrypt(encode_list_clients_page(id, &one_max, 0).unwrap()));
+    let max_len = encode_list_clients_page(id, &one_max, 0).unwrap().len();
+    drop(max_page);
+    report("1 max app, one page + encrypt", max_len, &max_cost);
+    assert!(max_len <= LIST_CLIENTS_PAGE_BUDGET, "a maximum slot fits a page: {max_len}");
+
+    let typical: Vec<ConnectSlot> = (0..32).map(typical_slot).collect();
+    let whole = encode_list_clients_reply(id, &typical).expect("32 typical apps fit one NIP-44 message");
+    let whole_len = whole.len();
+    drop(whole);
+    let (_, whole_cost) = measure(|| encrypt(encode_list_clients_reply(id, &typical).unwrap()));
+    report("32 typical apps, whole + encrypt", whole_len, &whole_cost);
+    let (pages, largest, page_cost) = walk_pages(id, &typical);
+    report(&format!("32 typical apps, worst of {pages} pages + encrypt"), largest, &page_cost);
+    assert!(pages >= 3, "{pages} pages");
+    assert!(page_cost.peak * 2 < whole_cost.peak, "a page {} against the whole {}", page_cost.peak, whole_cost.peak);
+
+    let max: Vec<ConnectSlot> = (0..32).map(max_slot).collect();
+    assert!(matches!(encode_list_clients_reply(id, &max), Err(ListClientsEncodeError::TooLarge(_))));
+    let (pages, largest, page_cost) = walk_pages(id, &max);
+    report(&format!("32 max apps, worst of {pages} pages + encrypt"), largest, &page_cost);
+    // A page never costs more through encryption than about three times the
+    // budget, whatever the slots.
+    assert!(page_cost.peak <= 3 * LIST_CLIENTS_PAGE_BUDGET, "{}", page_cost.peak);
 }

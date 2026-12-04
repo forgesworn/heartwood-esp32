@@ -12,6 +12,8 @@ import {
   FIRMWARE_INFO_RESPONSE,
   Ledger,
   MAX_PAIRINGS,
+  OLD_PAIRING_CAP,
+  pairingCap,
   PROVISION_LIST,
   PROVISION_LIST_RESPONSE,
   Report,
@@ -20,6 +22,7 @@ import {
   STORAGE_FULL_PREFIX,
   adoptPending,
   buildReadArgs,
+  readClientsPage,
   checkBenchMaster,
   checkImagePair,
   checkSignedEvent,
@@ -285,6 +288,30 @@ test('other identities are read only: list_clients and get_status, no challenge,
   assert.ok(g.mgmtArgs({ method: 'get_status', master: OTHER }).length)
   assert.throws(() => g.mgmtArgs({ method: 'list_clients', master: OWNER, challenge: true }), /read-only/)
   assert.throws(() => g.mgmtArgs({ method: 'list_clients', master: OWNER, params: { identity: BENCH } }), /unexpected/)
+  // The page cursor, and only on list_clients.
+  const paged = g.mgmtArgs({ method: 'list_clients', master: OWNER, params: { from: 7 } })
+  assert.equal(paged[paged.indexOf('--params') + 1], '{"from":7}')
+  for (const from of [-1, 32, 1.5, '3', null]) {
+    assert.throws(() => g.mgmtArgs({ method: 'list_clients', master: OWNER, params: { from } }), /not a slot index/, String(from))
+  }
+  assert.throws(() => g.mgmtArgs({ method: 'get_status', master: OWNER, params: { from: 0 } }), /unexpected/)
+  assert.throws(() => g.mgmtArgs({ method: 'list_clients', master: OWNER, params: { from: 0, identity: BENCH } }), /unexpected/)
+})
+
+test('list_clients pages are walked to next: null, and an older whole list ends the walk', () => {
+  const c = (i) => ({ slot_index: i })
+  assert.deepEqual(readClientsPage({ clients: [c(0), c(1)], next: 5 }, 0), { clients: [c(0), c(1)], next: 5 })
+  assert.deepEqual(readClientsPage({ clients: [c(5)], next: null }, 5), { clients: [c(5)], next: null })
+  assert.deepEqual(readClientsPage({ clients: [c(3), c(0)] }, 0), { clients: [c(3), c(0)], next: null }, 'older firmware')
+  assert.throws(() => readClientsPage({ clients: [] }, 4), /without next/)
+  for (const next of [4, 3, 32, '5', 5.5]) {
+    assert.throws(() => readClientsPage({ clients: [], next }, 4), /does not move forwards/, String(next))
+  }
+  assert.throws(() => readClientsPage({ next: null }, 0), /no clients/)
+  // The firmware answers this shape and advertises it.
+  assert.ok(read('common/src/mgmt.rs').includes('sink.text(",\\"next\\":");'))
+  assert.match(read('common/src/mgmt.rs'), /LIST_CLIENTS_PAGED_CAPABILITY: &str = "list_clients_paged_v1"/)
+  assert.ok(read('firmware/src/relay.rs').includes('mgmt::LIST_CLIENTS_PAGED_CAPABILITY'))
 })
 
 test('methods outside the four are refused on any identity', () => {
@@ -382,7 +409,8 @@ test('the ledger reports pairings it does not own and entries the board lacks', 
   assert.deepEqual(ledger.unknown(board).map((c) => c.slot_index), [2])
   assert.deepEqual(ledger.missing(board).map((e) => e.slot_index), [1])
   assert.deepEqual(Ledger.fromJSON(JSON.parse(JSON.stringify(ledger))).entries(), ledger.entries())
-  assert.throws(() => ledger.add({ slot_index: 16, label: 'x', fingerprint: fp('1') }), /slot_index/)
+  assert.throws(() => ledger.add({ slot_index: 32, label: 'x', fingerprint: fp('1') }), /slot_index/)
+  ledger.add({ slot_index: 31, label: 'bench-fill-31', fingerprint: fp('3') })
   assert.throws(() => ledger.add({ slot_index: 3, label: 'x', fingerprint: 'short' }), /fingerprint/)
 })
 
@@ -632,6 +660,8 @@ test('flags parse; unknown ones and missing values are usage errors', () => {
   assert.ok(parseFlags(['upgrade', '--no-flash']).noFlash)
   assert.ok(parseFlags(['all', '--with-upgrade']).withUpgrade)
   assert.ok(!parseFlags(['all']).withUpgrade)
+  assert.ok(parseFlags(['fill', '--keep-fills']).keepFills)
+  assert.ok(!parseFlags(['fill']).keepFills)
   assert.equal(parseFlags([]).sub, 'help')
   assert.throws(() => parseFlags(['fill', '--bogus']), /unknown flag/)
   assert.throws(() => parseFlags(['frobnicate']), /unknown subcommand/)
@@ -722,3 +752,24 @@ test('the report stops at the first failure and prints a table', () => {
   assert.match(table, /INFO\s+measured/)
   assert.match(table, /FAIL\s+second\s+wrong/)
 })
+
+test('the cap a board names: max_client_slots, else the old 16', () => {
+  assert.equal(pairingCap({ max_client_slots: 32 }), 32)
+  assert.equal(pairingCap({ max_client_slots: 16 }), 16)
+  for (const info of [{}, null, undefined, { max_client_slots: 0 }, { max_client_slots: 33 }, { max_client_slots: '32' }, { max_client_slots: 31.5 }]) {
+    assert.equal(pairingCap(info), OLD_PAIRING_CAP, JSON.stringify(info))
+  }
+  // The firmware writes the key from the one constant, beside the cap.
+  assert.match(read('firmware/src/main.rs'), /heartwood_common::mgmt::MAX_CLIENT_SLOTS_KEY,\s*heartwood_common::policy::MAX_CONNECT_SLOTS,/)
+  assert.match(read('common/src/mgmt.rs'), /MAX_CLIENT_SLOTS_KEY: &str = "max_client_slots"/)
+})
+
+test('a cap-16 board answering from: 0 with its whole list ends the walk', () => {
+  // Firmware before paging ignores params and answers {"clients":[...]} with
+  // no next: the whole list, taken as complete.
+  const whole = { clients: Array.from({ length: 16 }, (_, i) => ({ slot_index: i, label: `l${i}` })) }
+  const page = readClientsPage(whole, 0)
+  assert.equal(page.clients.length, 16)
+  assert.equal(page.next, null)
+})
+

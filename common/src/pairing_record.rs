@@ -184,9 +184,9 @@ pub enum DecodeError {
     Version,
     /// The CRC-32 does not match the body.
     Checksum,
-    /// A count over the 16-slot cap.
+    /// A count over the cap (`policy::MAX_CONNECT_SLOTS`, 16 before phase C).
     TooManySlots,
-    /// A slot index of 16 or more.
+    /// A slot index at or over the cap.
     SlotIndex,
     /// A presence bit this version does not define.
     PresenceBits,

@@ -13,8 +13,82 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::method_set::MethodSet;
 
-/// Maximum connection slots per master.
-pub const MAX_CONNECT_SLOTS: u8 = 16;
+/// Maximum connection slots per master, and one more than the highest slot
+/// index. 16 until phase C of the compact pairing record (2026-12-04): a
+/// firmware with the old cap refuses a table holding more than 16 slots, or
+/// any slot index of 16 or more, and quarantines that identity (the record
+/// decoder's `TooManySlots` / `SlotIndex`, and `validate_slot_table` for a
+/// JSON table), so a downgrade fails closed. Whether a table fits is still
+/// decided by the NVS growth gate first (`nvs_budget::growth_allowed`).
+pub const MAX_CONNECT_SLOTS: u8 = 32;
+
+/// The longest slot label a new pairing or a rename may set, in bytes of
+/// UTF-8. Set 2026-12-04: before it labels had no limit, so one long label
+/// made a `list_clients` page of its own and one past NIP-44's limit stopped
+/// a paged walk there. Only creation and rename apply it; a stored label of
+/// any length still decodes, lists, exports and imports, and nothing
+/// rewrites it.
+pub const MAX_SLOT_LABEL_LEN: usize = 64;
+
+/// The refusal where the owner or the operator typed the label.
+pub const SLOT_LABEL_TOO_LONG: &str = "label too long: at most 64 bytes";
+
+/// A label the owner or the operator typed: refused, not cut, over
+/// [`MAX_SLOT_LABEL_LEN`] bytes.
+pub fn check_slot_label(label: &str) -> Result<(), &'static str> {
+    if label.len() <= MAX_SLOT_LABEL_LEN {
+        Ok(())
+    } else {
+        Err(SLOT_LABEL_TOO_LONG)
+    }
+}
+
+/// A label an app supplied for itself (a `nostrconnect` name, `connect`
+/// metadata): cut to at most [`MAX_SLOT_LABEL_LEN`] bytes at a character
+/// boundary, so a long name never costs the app its pairing.
+pub fn truncate_slot_label(label: &str) -> &str {
+    if label.len() <= MAX_SLOT_LABEL_LEN {
+        return label;
+    }
+    let mut end = MAX_SLOT_LABEL_LEN;
+    while !label.is_char_boundary(end) {
+        end -= 1;
+    }
+    &label[..end]
+}
+
+/// How many bytes serde_json writes for `s` as a JSON string, quotes
+/// included, counted without writing it: a quote, a backslash and the five
+/// control bytes with a short escape (`\b \t \n \f \r`) take two, every other byte
+/// below 0x20 takes six (`\u00XX`), and everything else is written as is.
+pub fn json_string_len(s: &str) -> usize {
+    2 + s
+        .bytes()
+        .map(|b| match b {
+            b'"' | b'\\' | 0x08 | 0x09 | 0x0a | 0x0c | 0x0d => 2,
+            0..=0x1f => 6,
+            _ => 1,
+        })
+        .sum::<usize>()
+}
+
+/// A floor under one slot's JSON, from the only strings a stored slot can
+/// carry at any length: its label (uncapped before 2026-12-04, and never
+/// rewritten) and its method names (at most 32 of 64 bytes, any UTF-8),
+/// each at its escaped length, less the method names in `skip`, which a
+/// writer leaves out. The JSON carries at least these bytes, so a counter
+/// can refuse on this floor before it writes a slot into a scratch buffer,
+/// and a label of control bytes (six bytes each, escaped) is never written
+/// out only to be refused.
+pub fn slot_json_floor(slot: &ConnectSlot, skip: &[&str]) -> usize {
+    json_string_len(&slot.label)
+        + slot
+            .allowed_methods
+            .iter()
+            .filter(|m| !skip.contains(m))
+            .map(json_string_len)
+            .sum::<usize>()
+}
 
 /// Maximum client pubkeys retained per slot. A slot's secret is a shared
 /// credential, so every device that pairs with it is remembered and stays
@@ -22,7 +96,7 @@ pub const MAX_CONNECT_SLOTS: u8 = 16;
 /// the current one, on both the legacy and the per-client-consent path
 /// (`authorize_pubkey_on_slot`; the consent path refused a ninth key from
 /// 2026-09-22 until 2026-10-09). Keep
-/// this modest: the persisted blob for all 16 slots must fit the NVS read
+/// this modest: the persisted blob for a full table must fit the NVS read
 /// buffer in the firmware's `load_from_nvs`.
 pub const MAX_AUTHORIZED_PUBKEYS: usize = 8;
 
@@ -43,7 +117,7 @@ pub const IDENTITY_TAG_BYTES: usize = 8;
 /// slot (e.g. signet-app on a phone plus a desktop) all sign without prompting.
 #[derive(Debug, Clone)]
 pub struct ConnectSlot {
-    /// Slot index (0-15).
+    /// Slot index (0 to `MAX_CONNECT_SLOTS` - 1).
     pub slot_index: u8,
     /// Human-readable label (e.g. "nostrudel desktop").
     pub label: String,
@@ -1599,7 +1673,8 @@ fn secret_match(slots: &[ConnectSlot], secret: &str) -> Option<usize> {
     matched
 }
 
-/// Find the next available slot index (0-15). Returns None if all 16 are occupied.
+/// The lowest free slot index below `MAX_CONNECT_SLOTS`; None when the table
+/// is full. Lowest first, so a new slot fills a hole a revoked one left.
 pub fn next_slot_index(slots: &[ConnectSlot]) -> Option<u8> {
     for i in 0..MAX_CONNECT_SLOTS {
         if !slots.iter().any(|s| s.slot_index == i) {
@@ -1774,6 +1849,115 @@ pub fn unsaved_key_removal(stored: &[ConnectSlot], ram: &[ConnectSlot], slot_ind
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_path_that_names_a_pairing_applies_the_label_cap() {
+        // Firmware glue, read from its source: where the owner or operator
+        // types a label it is refused before anything is made or a card
+        // goes up; where an app names itself it is cut.
+        fn src(path: &str) -> String {
+            std::fs::read_to_string(std::format!("{}/../{path}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+        }
+        fn between<'a>(text: &'a str, from: &str, to: &str) -> &'a str {
+            let at = text.find(from).unwrap_or_else(|| panic!("{from}"));
+            let rest = &text[at..];
+            &rest[..rest.find(to).unwrap_or_else(|| panic!("{to} after {from}"))]
+        }
+        let relay = src("firmware/src/relay.rs");
+        let create = between(&relay, "\"create_client\" | \"create_client_v2\" => {", "\"nostrconnect\" | \"nostrconnect_v2\" => {");
+        let check = create.find("check_slot_label(&label)?").unwrap();
+        assert!(check < create.find(".create_slot(").unwrap() && check < create.find("create_slot_with_exact_policy(").unwrap());
+        let connect = between(&relay, "\"nostrconnect\" | \"nostrconnect_v2\" => {", "update_slot(");
+        assert!(connect.contains("truncate_slot_label("));
+        let update = between(&relay, "\"update_client\" => {", ".update_slot(master_slot, slot_index");
+        assert!(update.contains("check_slot_label(label)?"));
+        let handler = src("firmware/src/nip46_handler.rs");
+        assert!(between(&handler, "fn connect_app_label(", "\n}\n").contains("truncate_slot_label("));
+        let usb = src("firmware/src/connslot.rs");
+        let usb_create = between(&usb, "pub fn handle_create(", "\n}\n");
+        assert!(usb_create.find("check_slot_label(&label)").unwrap() < usb_create.find(".create_slot(").unwrap());
+        let usb_update = between(&usb, "pub fn handle_update(", "\n}\n");
+        assert!(usb_update.find("check_slot_label").unwrap() < usb_update.find("run_approval_loop(").unwrap());
+        // Site links refuse a label the phone sent over the same cap.
+        assert_eq!(crate::site_link::MAX_LABEL_LEN, MAX_SLOT_LABEL_LEN);
+        // The wallet pairing's own name is cleaned to 24 characters of
+        // printable ASCII, inside the cap.
+        assert!(between(&handler, "fn pair_wallet_label(", "\n}\n").contains(".take(24)"));
+    }
+
+    #[test]
+    fn json_string_len_is_what_serde_json_writes() {
+        // Every ASCII byte alone and in a run, and multi-byte characters.
+        for b in 0u8..0x80 {
+            let one = (b as char).to_string();
+            for text in [one.clone(), one.repeat(7), format!("a{one}b")] {
+                assert_eq!(json_string_len(&text), serde_json::to_string(&text).unwrap().len(), "byte {b:#04x}");
+            }
+        }
+        for text in ["", "caf\u{e9}", "\u{20AC}\u{1F600}", "\u{7f}\u{80}\u{2028}", "\"\\\u{1}\u{1f}"] {
+            assert_eq!(json_string_len(text), serde_json::to_string(text).unwrap().len(), "{text:?}");
+        }
+        // A control byte is six bytes once escaped: the floor sees that.
+        assert_eq!(json_string_len(&"\u{1}".repeat(20_000)), 2 + 6 * 20_000);
+    }
+
+    #[test]
+    fn a_slot_floor_is_never_more_than_the_slot_writes() {
+        let mut slot = ConnectSlot {
+            slot_index: 0,
+            label: "\u{1}\"x\n".repeat(50),
+            secret: [7; 32],
+            current_pubkey: None,
+            allowed_methods: ["sign_event", "\u{2}odd\u{3}", crate::owner_pairing::OWNER_MARK]
+                .iter()
+                .map(|m| m.to_string())
+                .collect(),
+            allowed_kinds: vec![1, 7],
+            auto_approve: false,
+            signing_approved: false,
+            strict_permissions: false,
+            authorized_pubkeys: Vec::new(),
+            escalate: false,
+            petition_on_deny: false,
+            audit_child_wrap: false,
+            guardian_notice_wrap: false,
+            bound_identity: None,
+            approved_identities: String::new(),
+            was_bound: false,
+            client_grants: None,
+        };
+        let whole = serde_json::to_string(&slot).unwrap().len();
+        assert!(slot_json_floor(&slot, &[]) <= whole);
+        // Skipping a name a writer leaves out: still under the stripped slot.
+        let skip = [crate::owner_pairing::OWNER_MARK];
+        let floor = slot_json_floor(&slot, &skip);
+        crate::owner_pairing::strip_owner_names(&mut slot.allowed_methods);
+        assert!(floor <= serde_json::to_string(&slot).unwrap().len());
+        assert_eq!(floor, slot_json_floor(&slot, &[]));
+    }
+
+    #[test]
+    fn slot_labels_are_capped_at_64_bytes_on_a_character_boundary() {
+        assert_eq!(check_slot_label(""), Ok(()));
+        assert_eq!(check_slot_label(&"a".repeat(64)), Ok(()));
+        assert_eq!(check_slot_label(&"a".repeat(65)), Err(SLOT_LABEL_TOO_LONG));
+        assert_eq!(check_slot_label(&"é".repeat(32)), Ok(()), "64 bytes of two-byte characters");
+        assert_eq!(check_slot_label(&"é".repeat(33)), Err(SLOT_LABEL_TOO_LONG));
+        assert_eq!(truncate_slot_label("short"), "short");
+        assert_eq!(truncate_slot_label(&"a".repeat(64)), "a".repeat(64));
+        assert_eq!(truncate_slot_label(&"a".repeat(200)), "a".repeat(64));
+        // 63 bytes, then a four-byte character across the cap: cut before it.
+        let across = format!("{}\u{1F600}tail", "a".repeat(63));
+        assert_eq!(truncate_slot_label(&across), "a".repeat(63));
+        // Three-byte characters: 21 of them are 63 bytes.
+        assert_eq!(truncate_slot_label(&"\u{20AC}".repeat(30)), "\u{20AC}".repeat(21));
+        for n in 0..80 {
+            let label = "\u{00E9}x".repeat(n);
+            let cut = truncate_slot_label(&label);
+            assert!(cut.len() <= MAX_SLOT_LABEL_LEN && label.starts_with(cut));
+            assert!(check_slot_label(cut).is_ok());
+        }
+    }
 
     fn sample_pubkey(c: char) -> String {
         c.to_string().repeat(64)
@@ -4188,8 +4372,10 @@ mod tests {
 
     #[test]
     fn next_slot_index_full() {
-        let slots: Vec<ConnectSlot> = (0..16).map(|i| sample_slot(i, "x")).collect();
+        let slots: Vec<ConnectSlot> = (0..MAX_CONNECT_SLOTS).map(|i| sample_slot(i, "x")).collect();
         assert_eq!(next_slot_index(&slots), None);
+        assert_eq!(next_slot_index(&slots[..31]), Some(31));
+        assert_eq!(next_slot_index(&slots[1..]), Some(0));
     }
 
     #[test]

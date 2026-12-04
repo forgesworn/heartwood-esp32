@@ -524,6 +524,38 @@ mod tests {
     }
 
     #[test]
+    fn a_full_table_of_32_round_trips_and_no_index_past_the_cap_is_written() {
+        // Phase C raised the cap from 16 to 32. A Soft keyfile stores every
+        // migrated slot in the extended (`g4`) shape, and the extended reader
+        // refuses an index at or past the cap (after its projection hash, so
+        // a well-formed slot reaches the check); a refused `g4` slot is never
+        // dropped like a malformed key, it fails the unlock whole
+        // (`a_slot_that_fails_for_any_other_reason_still_refuses_the_unlock`).
+        // So a heartwoodd built before phase C refuses a keyfile holding any
+        // slot at index 16 or more, for every master, until it is upgraded
+        // again. The writer refuses an index past the cap with the same
+        // words, so this heartwoodd never writes what it cannot read.
+        let slots: Vec<Value> = (0..32u8)
+            .map(|i| serde_json::json!({ "slot_index": i, "label": format!("app {i}"), "secret": hex(0x40 + i) }))
+            .collect();
+        let mut table: Vec<ConnectSlot> = serde_json::from_value(Value::Array(slots)).unwrap();
+        heartwood_common::policy::migrate_client_grants(&mut table).unwrap();
+        let mut ks = test_keystore();
+        ks.masters[0].connection_slots = table;
+        let envelope = encrypt_keystore(&ks, "hunter2", M, T, P).unwrap();
+        let (again, _) = decrypt_keystore(&envelope, "hunter2").unwrap();
+        let indices: Vec<u8> = again.masters[0].connection_slots.iter().map(|s| s.slot_index).collect();
+        assert_eq!(indices, (0..32).collect::<Vec<u8>>());
+        let stored = serde_json::to_value(&again.masters[0].connection_slots[16]).unwrap();
+        assert_eq!((stored["slot_index"].as_u64(), stored.get("g4").is_some()), (Some(16), true));
+
+        let mut past = again.masters[0].connection_slots[16].clone();
+        past.slot_index = 32;
+        let err = serde_json::to_value(&past).unwrap_err().to_string();
+        assert!(err.contains("slot_index out of range"), "{err}");
+    }
+
+    #[test]
     fn a_slot_that_fails_for_any_other_reason_still_refuses_the_unlock() {
         for bad in [
             // A malformed key beside another fault.

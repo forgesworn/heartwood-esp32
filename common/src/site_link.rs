@@ -53,9 +53,10 @@ pub const COOLDOWN_MS: u64 = 60_000;
 /// The only methods a site link may carry (design 4.3 rule 6).
 pub const LINK_METHODS: [&str; 4] = ["get_public_key", "sign_event", "nip44_encrypt", "nip44_decrypt"];
 
-/// The longest label a link request may carry. My Signet's
-/// `mysignet:<host>:<8 hex>` is far inside it.
-pub const MAX_LABEL_LEN: usize = 64;
+/// The longest label a link request may carry: every slot label's cap
+/// (`policy::MAX_SLOT_LABEL_LEN`). My Signet's `mysignet:<host>:<8 hex>` is
+/// far inside it.
+pub const MAX_LABEL_LEN: usize = crate::policy::MAX_SLOT_LABEL_LEN;
 
 /// Live inherit entries kept at once. Beyond it the oldest is dropped, which
 /// only costs that link the ordinary `REMEMBER AS` card at its first
@@ -92,7 +93,8 @@ pub enum LinkError {
     AnotherLink,
     /// Inside the minute after a decline or a timeout from this client.
     ShownRecently,
-    /// The identity's master has 16 slots, or NVS cannot hold the table.
+    /// The identity's master has `MAX_CONNECT_SLOTS` slots, or NVS cannot
+    /// hold the table.
     NoRoom,
     /// Rule 1: the asking connection is not an owner pairing.
     NotOwnerPairing,
@@ -1488,7 +1490,7 @@ mod tests {
     fn row_5_a_full_table_or_full_nvs_refuses_before_the_card() {
         let asking = owner(Style::Everyday);
         let mut table = vec![asking.clone()];
-        for i in 1..16 {
+        for i in 1..crate::policy::MAX_CONNECT_SLOTS {
             table.push(base_slot(i, "other"));
         }
         let ledger = LinkLedger::new();
@@ -2044,7 +2046,7 @@ mod tests {
         let mut link = planned_slot(&[asking.clone()], &req.label, &plan.policy).unwrap();
         link.secret = crate::policy::key_of(&"ab".repeat(32));
         let mut full = vec![asking.clone(), link.clone()];
-        for i in 2..16 {
+        for i in 2..crate::policy::MAX_CONNECT_SLOTS {
             full.push(base_slot(i, "other"));
         }
         let none = crate::nvs_room::NvsRoom { free_entries: 0, total_entries: 630, reclaimable_entries: 0 };

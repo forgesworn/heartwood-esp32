@@ -64,8 +64,8 @@ pub const FRAME_TYPE_BUNKER_URI_RESPONSE: u8 = 0x2C;  // device -> host: payload
 // --- Phase 6: per-client connection slots ---
 pub const FRAME_TYPE_CONNSLOT_CREATE: u8 = 0x40;           // host -> device: master_slot (1) + label (JSON string)
 pub const FRAME_TYPE_CONNSLOT_CREATE_RESP: u8 = 0x41;      // device -> host: slot_index (1) + JSON { secret_hex, bunker_uri }
-pub const FRAME_TYPE_CONNSLOT_LIST: u8 = 0x42;             // host -> device: master_slot (1)
-pub const FRAME_TYPE_CONNSLOT_LIST_RESP: u8 = 0x43;        // device -> host: JSON Vec<ConnectSlot> (secrets redacted)
+pub const FRAME_TYPE_CONNSLOT_LIST: u8 = 0x42;             // host -> device: master_slot (1), or master_slot (1) + from (1) for one page
+pub const FRAME_TYPE_CONNSLOT_LIST_RESP: u8 = 0x43;        // device -> host: JSON array of slot summaries (secrets redacted), or a page {"clients":[...],"next":N|null}
 pub const FRAME_TYPE_CONNSLOT_UPDATE: u8 = 0x44;           // host -> device: master_slot (1) + JSON ConnectSlot (partial)
 pub const FRAME_TYPE_CONNSLOT_UPDATE_RESP: u8 = 0x45;      // device -> host: ok/err JSON
 pub const FRAME_TYPE_CONNSLOT_REVOKE: u8 = 0x46;           // host -> device: master_slot (1) + slot_index (1)

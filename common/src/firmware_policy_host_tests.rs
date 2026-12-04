@@ -641,6 +641,16 @@ fn long_label(name: &str) -> String {
     format!("{name} {}", "x".repeat(300))
 }
 
+/// A pairing whose label is stored long, past the 64-byte cap a new pairing
+/// now gets: as older firmware or a restore leaves one, and these storage
+/// tests need a table of several chunks.
+fn create_long_slot(engine: &mut PolicyEngine, m: u8, name: &str, secret: String) -> Option<u8> {
+    let index = engine.create_slot(m, name.to_string(), secret)?;
+    let slot = engine.slots_mut(m).iter_mut().find(|s| s.slot_index == index)?;
+    slot.label = long_label(name);
+    Some(index)
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -1033,7 +1043,7 @@ fn full_storage_drops_the_avatar_cache_before_refusing_pairings() {
     nvs.backend.seed("iman0", b"TheCryptoDonkey");
     nvs.backend.seed("imav3", &vec![0u8; 8194]);
     let mut engine = PolicyEngine::new();
-    engine.create_slot(0, long_label("app"), secret_hex(0x06)).unwrap();
+    create_long_slot(&mut engine, 0, "app", secret_hex(0x06)).unwrap();
     // No room for the table until the avatars go: they are dropped before
     // the write, and the write lands.
     nvs.backend.limit_headroom(20);
@@ -1043,7 +1053,7 @@ fn full_storage_drops_the_avatar_cache_before_refusing_pairings() {
 
     // A write that fails is not retried: a table is several chunks, and a
     // failed multi-chunk write is not repeated in the same boot.
-    engine.create_slot(0, long_label("second"), secret_hex(0x07)).unwrap();
+    create_long_slot(&mut engine, 0, "second", secret_hex(0x07)).unwrap();
     nvs.backend.limit_headroom(10_000);
     nvs.backend.fail_once(NvsOp::SetBlob, CONNSLOTS_0, FaultKind::WriteFailBeforeCommit);
     assert!(!engine.persist_slots(&mut nvs, 0));
@@ -1827,7 +1837,7 @@ fn a_pairing_the_growth_gate_refuses_says_storage_full_and_a_fault_does_not() {
     // With room, a failed write is a fault, not a full board. (Last: the
     // failure blocks the key for the rest of this test thread's "boot".)
     let (mut nvs, mut engine) = full_table(4);
-    engine.create_slot(0, long_label("app 6"), secret_hex(0x78)).unwrap();
+    create_long_slot(&mut engine, 0, "app 6", secret_hex(0x78)).unwrap();
     nvs.backend.fail_once(NvsOp::SetBlob, CONNSLOTS_0, FaultKind::WriteFailBeforeCommit);
     assert_eq!(engine.try_persist_slots(&mut nvs, 0), Err(SlotSaveError::Failed));
 }
@@ -2440,23 +2450,360 @@ fn the_owners_board_migrates_in_place_and_gains_room() {
 
 #[test]
 fn on_the_migrated_board_pairings_fill_to_the_cap() {
-    // The plan's goal for the board: the cap, not storage, now limits one
-    // identity. Beta.38's seventh pairing was refused by the growth gate.
+    // The plan's goal for the board: the cap, not storage, limits one
+    // identity, now at 32 (phase C). Beta.38's seventh pairing was refused
+    // by the growth gate.
     let (mut nvs, mut engine) = the_migrated_board();
-    for i in 6..16 {
+    // The most pairings beside which a 48px and a 64px picture still fit.
+    let (mut last_48, mut last_64) = (0, 0);
+    for i in 6..32 {
         add_typical_pairing(&mut engine, i);
         assert_eq!(engine.try_persist_slots(&mut nvs, 0), Ok(()), "pairing {}", i + 1);
+        if nvs::avatar_allowed(&nvs, "imav0", picture(48).len(), None) {
+            last_48 = i + 1;
+        }
+        if nvs::avatar_allowed(&nvs, "imav0", picture(64).len(), None) {
+            last_64 = i + 1;
+        }
+        if i == 15 {
+            // Beside sixteen pairings, as before the cap moved: a 64px
+            // picture, a persona and a phone.
+            assert!(nvs::avatar_allowed(&nvs, "imav0", picture(64).len(), None));
+            assert!(personas::capacity_check(&nvs, Keep).is_ok());
+            assert!(nvs::growth_allowed(&nvs, "dk_ph", 140));
+        }
     }
-    assert_eq!(engine.list_slots(0).len(), 16);
-    assert!(engine.create_slot(0, "app 16".into(), secret_hex(0x7F)).is_none(), "the cap refuses the 17th");
-    let sixteen = stored_table(&nvs);
-    assert!(sixteen.len() < 2400, "{} bytes", sixteen.len());
+    println!("a 48px picture fits beside up to {last_48} pairings, a 64px one up to {last_64}");
+    assert_eq!(engine.list_slots(0).len(), 32);
+    assert!(engine.create_slot(0, "app 32".into(), secret_hex(0x7F)).is_none(), "the cap refuses the 33rd");
+    let full = stored_table(&nvs);
+    println!("32 typical pairings: {} bytes, {} entries left", full.len(), available(&nvs));
+    assert!(full.len() < 4800, "{} bytes", full.len());
     let reloaded = PolicyEngine::load_from_nvs(&mut nvs, 1);
     assert!(tables_identical(reloaded.list_slots(0), engine.list_slots(0)));
-    // Beside sixteen pairings: a 64px picture, a persona and a phone.
-    assert!(nvs::avatar_allowed(&nvs, "imav0", picture(64).len(), None));
-    assert!(personas::capacity_check(&nvs, Keep).is_ok());
-    assert!(nvs::growth_allowed(&nvs, "dk_ph", 140));
+    // Beside 32: what still fits on the modelled board (one master).
+    let p48 = nvs::avatar_allowed(&nvs, "imav0", picture(48).len(), None);
+    let p64 = nvs::avatar_allowed(&nvs, "imav0", picture(64).len(), None);
+    let persona = personas::capacity_check(&nvs, Keep).is_ok();
+    let phone = nvs::growth_allowed(&nvs, "dk_ph", 140);
+    println!("beside 32: 48px picture {p48}, 64px picture {p64}, persona {persona}, phone {phone}");
+    // A persona and a phone still fit; a cached picture no longer does (a
+    // picture is a cache the board drops to let a pairing grow,
+    // `nvs::make_room_to_grow`, so the pairings win).
+    assert!(persona && phone, "persona {persona}, phone {phone}");
+    assert!(!p48 && !p64, "48px {p48}, 64px {p64}");
+    assert!(last_64 >= 16 && last_48 >= last_64 && last_48 < 32, "{last_48} / {last_64}");
+}
+
+/// A typical pairing on master `m` (bound, signing, one identity grant),
+/// the `i`th on that master. Distinct secrets and keys for up to three
+/// masters of 32. `None` once the cap refuses it.
+fn add_typical_pairing_to(engine: &mut PolicyEngine, m: u8, i: usize) -> Option<u8> {
+    let b = m * 32 + i as u8;
+    let label = format!("{} {i}", BOARD_LABELS[i % 6]);
+    let slot = engine.create_slot(m, label, secret_hex(b))?;
+    let client = pubkey_hex(0x80 + b);
+    assert!(engine.assign_pubkey_to_slot(m, slot, client.clone()));
+    assert!(engine.upgrade_to_signing(m, slot));
+    engine.record_identity(m, Ok(&client), &[0x99; 32]);
+    Some(slot)
+}
+
+/// Typical pairings saved through the real engine and growth gate, round
+/// robin over `masters`, from empty, in `room` NVS entries: how many land
+/// before the first refusal, and that refusal (`None` when every master
+/// reached the cap first).
+fn engine_fill(room: usize, masters: u8) -> (Vec<usize>, Option<engine::SlotSaveError>) {
+    restart();
+    let mut nvs = EspNvs::new();
+    nvs.backend.limit_headroom(room);
+    let mut engine = PolicyEngine::new();
+    let mut counts = vec![0usize; usize::from(masters)];
+    loop {
+        let mut progressed = false;
+        for m in 0..masters {
+            let i = counts[usize::from(m)];
+            if add_typical_pairing_to(&mut engine, m, i).is_none() {
+                continue;
+            }
+            if let Err(e) = engine.try_persist_slots(&mut nvs, m) {
+                return (counts, Some(e));
+            }
+            counts[usize::from(m)] += 1;
+            progressed = true;
+        }
+        if !progressed {
+            return (counts, None);
+        }
+    }
+}
+
+/// The backup export's JSON (frame 0x51) for typical pairings, `per_master`
+/// on each master, built from `exported_slots` as the firmware builds it.
+fn backup_export_len(per_master: &[usize]) -> usize {
+    backup_export_json(per_master).len()
+}
+
+fn backup_export_json(per_master: &[usize]) -> Vec<u8> {
+    serde_json::to_vec(&backup_export_payload(per_master).0).unwrap()
+}
+
+fn backup_export_payload(per_master: &[usize]) -> (heartwood_common::backup::BackupPayload, PolicyEngine) {
+    use heartwood_common::backup::{BackupMaster, BackupPayload, NoteInventory};
+    let mut engine = PolicyEngine::new();
+    for (m, &n) in per_master.iter().enumerate() {
+        for i in 0..n {
+            add_typical_pairing_to(&mut engine, m as u8, i).unwrap();
+        }
+    }
+    let masters = (0..per_master.len() as u8)
+        .map(|m| BackupMaster {
+            slot: m,
+            label: format!("Identity {m}"),
+            mode: 1,
+            derivation_version: 1,
+            pubkey: "ab".repeat(32),
+            connection_slots: engine.exported_slots(m),
+        })
+        .collect();
+    let payload = BackupPayload {
+        created_at: 0,
+        device_id: "cd".repeat(32),
+        masters,
+        bridge_secret: "ef".repeat(32),
+        note_inventory: Some(NoteInventory::Entries(Vec::new())),
+        note_inventory_unreadable: 0,
+    };
+    (payload, engine)
+}
+
+/// The export view the firmware writes (`firmware/src/backup.rs`), over
+/// the same engine and payload.
+#[cfg(feature = "std")]
+fn export_view_bytes(payload: &heartwood_common::backup::BackupPayload, engine: &PolicyEngine, redacted: bool) -> Vec<u8> {
+    use heartwood_common::backup::{ExportMaster, ExportView};
+    let masters: Vec<ExportMaster<'_>> = payload
+        .masters
+        .iter()
+        .map(|m| ExportMaster {
+            slot: m.slot,
+            label: &m.label,
+            mode: m.mode,
+            derivation_version: m.derivation_version,
+            pubkey: &m.pubkey,
+            table: engine.list_slots(m.slot),
+        })
+        .collect();
+    let view = ExportView {
+        device_id: &payload.device_id,
+        masters: &masters,
+        bridge_secret: &payload.bridge_secret,
+        note_inventory: payload.note_inventory.as_ref().map_or(&[][..], |i| i.entries()),
+        note_inventory_unreadable: payload.note_inventory_unreadable,
+        redacted,
+    };
+    serde_json::to_vec(&view).unwrap()
+}
+
+#[cfg(feature = "std")]
+fn export_len_of(payload: &heartwood_common::backup::BackupPayload, engine: &PolicyEngine, redacted: bool) -> usize {
+    use heartwood_common::backup::{export_len, ExportMaster, ExportView};
+    let masters: Vec<ExportMaster<'_>> = payload
+        .masters
+        .iter()
+        .map(|m| ExportMaster {
+            slot: m.slot,
+            label: &m.label,
+            mode: m.mode,
+            derivation_version: m.derivation_version,
+            pubkey: &m.pubkey,
+            table: engine.list_slots(m.slot),
+        })
+        .collect();
+    export_len(&ExportView {
+        device_id: &payload.device_id,
+        masters: &masters,
+        bridge_secret: &payload.bridge_secret,
+        note_inventory: payload.note_inventory.as_ref().map_or(&[][..], |i| i.entries()),
+        note_inventory_unreadable: payload.note_inventory_unreadable,
+        redacted,
+    })
+    .unwrap()
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn the_export_view_writes_the_payload_byte_for_byte() {
+    use heartwood_common::backup::{encode_export, export_len, NoteInventory, NoteInventoryEntry};
+    for per_master in [&[][..], &[0], &[1], &[32], &[5, 0, 7], &[11, 11, 11]] {
+        let (mut payload, mut engine) = backup_export_payload(per_master);
+        // An owner pairing's names are stripped on the way out, an
+        // inventory and an unreadable count ride along.
+        if let Some(slot) = per_master.first().filter(|&&n| n > 0).and_then(|_| engine.slots_mut(0).first_mut()) {
+            slot.allowed_methods.push(heartwood_common::owner_pairing::OWNER_MARK.to_string());
+            payload.masters[0].connection_slots = engine.exported_slots(0);
+        }
+        payload.note_inventory = Some(NoteInventory::Entries(vec![NoteInventoryEntry {
+            id: "a1b2c3".into(),
+            commitment: "11".repeat(32),
+            state: "confirmed".into(),
+            amount_msat: 21_000,
+            host: "mint.example".into(),
+            key_index: None,
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+        }]));
+        payload.note_inventory_unreadable = 2;
+        let whole = serde_json::to_vec(&payload).unwrap();
+        assert_eq!(export_view_bytes(&payload, &engine, false), whole, "{per_master:?}");
+        // Redacted: every slot secret zeroed, the length unchanged.
+        let redacted = export_view_bytes(&payload, &engine, true);
+        assert_eq!(redacted.len(), whole.len());
+        if per_master.iter().sum::<usize>() > 1 {
+            assert_ne!(redacted, whole);
+            // The last pairing's: the fixture's first secret is all zeros.
+            let last = per_master.iter().rposition(|&n| n > 0).unwrap() as u8;
+            let secret = heartwood_common::hex::hex_encode(&engine.list_slots(last).last().unwrap().secret);
+            assert!(core::str::from_utf8(&whole).unwrap().contains(&secret));
+            assert!(!core::str::from_utf8(&redacted).unwrap().contains(&secret));
+        }
+        // The count before the card, slot by slot, is the length to the
+        // byte while it fits, and past the frame once it cannot.
+        let counted = export_len_of(&payload, &engine, true);
+        if heartwood_common::backup::export_fits_one_frame(whole.len()) {
+            assert_eq!(counted, whole.len(), "{per_master:?}");
+        } else {
+            assert!(counted <= whole.len() && !heartwood_common::backup::export_fits_one_frame(counted), "{per_master:?}");
+        }
+        // The encoder writes the same bytes into a buffer with room for the frame.
+        if heartwood_common::backup::export_fits_one_frame(whole.len()) {
+            let masters: Vec<_> = payload
+                .masters
+                .iter()
+                .map(|m| heartwood_common::backup::ExportMaster {
+                    slot: m.slot,
+                    label: &m.label,
+                    mode: m.mode,
+                    derivation_version: m.derivation_version,
+                    pubkey: &m.pubkey,
+                    table: engine.list_slots(m.slot),
+                })
+                .collect();
+            let view = heartwood_common::backup::ExportView {
+                device_id: &payload.device_id,
+                masters: &masters,
+                bridge_secret: &payload.bridge_secret,
+                note_inventory: payload.note_inventory.as_ref().unwrap().entries(),
+                note_inventory_unreadable: 2,
+                redacted: false,
+            };
+            let encoded = encode_export(&view, whole.len()).unwrap();
+            assert_eq!(encoded.as_bytes(), &whole[..]);
+            assert!(encoded.capacity() >= whole.len() + heartwood_common::types::FRAME_OVERHEAD);
+        }
+    }
+}
+
+#[test]
+fn an_export_that_fits_still_fits_once_heartwoodd_stamps_it() {
+    // The largest export the board sends, padded to the last byte the
+    // margin allows, then read and written again as heartwoodd's import does
+    // with a real `created_at` (the largest a u64 can be).
+    use heartwood_common::backup::{export_fits_one_frame, BackupPayload, EXPORT_IMPORT_MARGIN};
+    use heartwood_common::types::MAX_PAYLOAD_SIZE;
+    let (mut payload, _) = backup_export_payload(&[11, 11, 11]);
+    let len = serde_json::to_vec(&payload).unwrap().len();
+    assert!(len < MAX_PAYLOAD_SIZE - EXPORT_IMPORT_MARGIN, "{len}");
+    payload.masters[0].label.push_str(&"x".repeat(MAX_PAYLOAD_SIZE - EXPORT_IMPORT_MARGIN - len));
+    let sent = serde_json::to_vec(&payload).unwrap();
+    assert_eq!(sent.len(), MAX_PAYLOAD_SIZE - EXPORT_IMPORT_MARGIN);
+    assert!(export_fits_one_frame(sent.len()));
+    assert!(!export_fits_one_frame(sent.len() + 1));
+    let mut imported: BackupPayload = serde_json::from_slice(&sent).unwrap();
+    imported.created_at = u64::MAX;
+    let back = serde_json::to_vec(&imported).unwrap();
+    assert_eq!(back.len(), sent.len() + 19, "only the timestamp grew");
+    assert!(back.len() <= MAX_PAYLOAD_SIZE);
+}
+
+#[test]
+fn a_backup_past_sixteen_is_unreadable_to_the_cap_16_firmware() {
+    // Every exported slot carries its grant snapshot, so it is written in
+    // the extended (`g4`) shape, whose reader refuses an index at or past
+    // the cap while it parses. Firmware with the cap of 16 therefore fails
+    // to parse a backup holding any pairing at index 16 or more and answers
+    // refusal code 1 (`Malformed`), before its count check (code 3) is
+    // reached; this firmware reads it.
+    let json = backup_export_json(&[17]);
+    let v: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    let slots = v["masters"][0]["connection_slots"].as_array().unwrap();
+    assert_eq!(slots.len(), 17);
+    assert!(slots.iter().all(|s| s.get("g4").is_some()), "every exported slot is extended");
+    let read: heartwood_common::backup::BackupPayload = serde_json::from_slice(&json).unwrap();
+    assert!(!cap_16_reads(&read.masters[0].connection_slots));
+    assert!(read.masters[0].connection_slots.iter().any(|s| s.slot_index == 16));
+}
+
+#[test]
+fn a_backup_export_is_one_frame_which_holds_fewer_pairings_than_the_board() {
+    // The export (and the import that sends it back) is one USB frame, at
+    // most `MAX_PAYLOAD_SIZE` bytes, for every master's pairings in the JSON
+    // codec. The firmware now refuses an export that does not fit with a
+    // NACK naming it rather than sending nothing; this pins where that
+    // starts, for typical pairings. A chunked backup is a wire change for
+    // the owner to decide.
+    use heartwood_common::types::MAX_PAYLOAD_SIZE;
+    let one_32 = backup_export_len(&[32]);
+    let three_50 = backup_export_len(&[17, 17, 16]);
+    use heartwood_common::backup::export_fits_one_frame;
+    let most = |masters: usize| {
+        (0..=32).take_while(|&n| export_fits_one_frame(backup_export_len(&vec![n; masters]))).last().unwrap() * masters
+    };
+    let (one, three) = (most(1), most(3));
+    println!(
+        "backup export: 32 typical pairings on one master {one_32} B, 50 on three {three_50} B \
+         (frame limit {MAX_PAYLOAD_SIZE}); fits: {one} on one master, {three} over three"
+    );
+    assert!(one_32 <= MAX_PAYLOAD_SIZE, "a full table on one master exports: {one_32}");
+    assert!(three_50 > MAX_PAYLOAD_SIZE, "the family target does not: {three_50}");
+    assert!((30..50).contains(&three), "{three}");
+    assert!(export_fits_one_frame(one_32));
+    assert!(!export_fits_one_frame(three_50));
+}
+
+#[test]
+fn what_the_real_gate_admits_at_the_cap_of_32() {
+    // The modelled T-Display (the plan's "room": 344 entries free for
+    // pairing tables) and a tighter and a looser board, from empty, through
+    // `try_persist_slots` and so the real growth gate. `--nocapture` prints it.
+    let mut rows = Vec::new();
+    for room in [150usize, 250, 344, 500] {
+        let one = engine_fill(room, 1);
+        let three = engine_fill(room, 3);
+        println!(
+            "room {room:>3}: 1 master {:?} ({:?}); 3 masters {:?} = {} ({:?})",
+            one.0, one.1, three.0, three.0.iter().sum::<usize>(), three.1
+        );
+        rows.push((one, three));
+    }
+    // Every row ends in the cap or in `storage_full` (`NoRoom`), never in a
+    // failed write.
+    for (one, three) in &rows {
+        assert!(matches!(one.1, None | Some(engine::SlotSaveError::NoRoom)), "{one:?}");
+        assert_eq!(three.1, Some(engine::SlotSaveError::NoRoom), "{three:?}");
+    }
+    // One master on the modelled board (344) and above: the cap, 32.
+    for (one, _) in &rows[2..] {
+        assert_eq!((one.0[0], one.1), (32, None));
+    }
+    // Below it, storage: 11 at 150, about 23 at 250.
+    assert!((9..=13).contains(&rows[0].0 .0[0]) && (20..=26).contains(&rows[1].0 .0[0]), "{rows:?}");
+    // Three masters on the modelled board: about 50, split evenly, ended by
+    // storage with every table well under the cap.
+    let three = &rows[2].1 .0;
+    let total: usize = three.iter().sum();
+    assert!((45..=55).contains(&total), "three masters at 344: {three:?}");
+    assert!(three.iter().all(|&n| n < 32));
 }
 
 #[test]
@@ -2723,6 +3070,98 @@ fn assert_no_record_beside_the_credential(nvs: &EspNvs<NvsDefault>, when: &str) 
     if record {
         assert!(pre_quarantine_loader(nvs).is_empty(), "{when}: beta.12 serves nothing from a record");
     }
+}
+
+/// The cap of 16 as every firmware before phase C applied it, copied by
+/// hand from `5a2d03b`: the record decoder refuses a count over 16
+/// (`TooManySlots`) and a slot index of 16 or more (`SlotIndex`), the JSON
+/// reader an extended slot's index of 16 or more, and `validate_slot_table`,
+/// which every load runs, more than 16 slots and (through `validate_slot`)
+/// any index of 16 or more. Nothing else either reader checks moved with the
+/// cap, so the current decoder stands in for the rest of the old one.
+fn cap_16_reads(slots: &[ConnectSlot]) -> bool {
+    slots.len() <= 16 && slots.iter().all(|s| s.slot_index < 16)
+}
+
+/// 0.18.0-beta.42 (`e87f56b`: the compact record, the cap of 16) and
+/// `5a2d03b` loading `connslots_0`, copied by hand from `load_from_nvs`: a
+/// present table that does not read is quarantined and the legacy credential
+/// is never read; an absent one takes the legacy path, which is unchanged
+/// from `pre_record_loader`. `None` is a quarantined identity.
+fn cap_16_loader(nvs: &EspNvs<NvsDefault>) -> Option<Vec<ConnectSlot>> {
+    match nvs.blob_len(CONNSLOTS_0) {
+        Ok(Some(len)) if len <= 64 * 1024 => {
+            let mut buf = vec![0u8; len];
+            match nvs.get_blob(CONNSLOTS_0, &mut buf) {
+                Ok(Some(data)) => pairing_record::decode_stored(data)
+                    .ok()
+                    .map(|(slots, _)| slots)
+                    .filter(|slots| cap_16_reads(slots)),
+                _ => None,
+            }
+        }
+        Ok(Some(_)) | Err(_) => None,
+        Ok(None) => pre_record_loader(nvs),
+    }
+}
+
+#[test]
+fn the_cap_16_firmware_quarantines_a_table_past_sixteen_and_the_pairings_return_on_upgrade() {
+    restart();
+    let mut nvs = EspNvs::new();
+    let mut engine = PolicyEngine::new();
+    for i in 0..16 {
+        add_typical_pairing(&mut engine, i);
+    }
+    assert!(engine.persist_slots(&mut nvs, 0));
+    // Sixteen at indices 0 to 15: the same version 1 record beta.42 writes,
+    // so a downgrade serves every pairing.
+    let sixteen = stored_table(&nvs);
+    assert_eq!(&sixteen[..3], &[pairing_record::MAGIC, 1, 16]);
+    assert_eq!(pairing_record::VERSION, 1, "the cap moved without a version bump");
+    assert!(tables_identical(&cap_16_loader(&nvs).unwrap(), engine.list_slots(0)));
+
+    // The seventeenth: quarantined on the old firmware, the legacy
+    // credential beside it not even read, and back on re-upgrade.
+    add_typical_pairing(&mut engine, 16);
+    assert_eq!(engine.try_persist_slots(&mut nvs, 0), Ok(()));
+    let seventeen = stored_table(&nvs);
+    let downgraded = |table: &[u8]| {
+        let nvs = EspNvs::new();
+        nvs.backend.seed(CONNSLOTS_0, table);
+        nvs.backend.seed(MASTER_0_CONN, &legacy_secret_bytes(0x5E));
+        let read = cap_16_loader(&nvs);
+        let log = nvs.backend.take_log();
+        assert!(!log.iter().any(|(k, _)| k == MASTER_0_CONN), "the legacy credential is not read");
+        read
+    };
+    assert!(downgraded(&seventeen).is_none(), "seventeen pairings: quarantined");
+    let mut upgraded_nvs = EspNvs::new();
+    upgraded_nvs.backend.seed(CONNSLOTS_0, &seventeen);
+    let upgraded = PolicyEngine::load_from_nvs(&mut upgraded_nvs, 1);
+    assert!(upgraded.storage_ready(0));
+    assert!(tables_identical(upgraded.list_slots(0), engine.list_slots(0)));
+    assert_eq!(stored_table(&upgraded_nvs), seventeen, "nothing rewritten");
+
+    // Revoking down to sixteen is not enough: a pairing still holds index
+    // 16. A new pairing would fill the hole (lowest free index first) and
+    // take the count back to seventeen.
+    assert!(engine.revoke_slot(0, 3));
+    assert_eq!(engine.try_persist_slots(&mut nvs, 0), Ok(()));
+    assert_eq!(engine.list_slots(0).len(), 16);
+    assert!(downgraded(&stored_table(&nvs)).is_none(), "sixteen, one at index 16: quarantined");
+    // Only once every index is under 16 does the old firmware read it.
+    assert!(engine.revoke_slot(0, 16));
+    assert_eq!(engine.try_persist_slots(&mut nvs, 0), Ok(()));
+    assert!(tables_identical(&downgraded(&stored_table(&nvs)).unwrap(), engine.list_slots(0)));
+
+    // A table still stored as JSON (beside the legacy credential, or one the
+    // record cannot hold) is refused by the same rule.
+    add_typical_pairing(&mut engine, 3);
+    add_typical_pairing(&mut engine, 16);
+    let json = serde_json::to_vec(engine.list_slots(0)).unwrap();
+    assert!(!pairing_record::is_record(&json));
+    assert!(downgraded(&json).is_none(), "seventeen as JSON: quarantined");
 }
 
 #[test]
@@ -3068,30 +3507,51 @@ fn record_sizes_and_capacity_with_the_real_codec() {
         assert!(json >= 3 * record, "{name}: {json} against {record}");
     }
 
-    // Tables of n typical pairings, measured up to the cap of 16;
+    // Tables of n typical pairings, measured up to the cap of 32;
     // extrapolated past it for "what storage alone allows".
+    let cap = usize::from(heartwood_common::policy::MAX_CONNECT_SLOTS);
+    assert_eq!(cap, 32);
     let mut e = PolicyEngine::new();
     let mut key = 0;
     let mut sizes = vec![pairing_record::empty_table().len()];
-    for i in 0..16 {
+    for i in 0..cap {
         add_app(&mut e, i, 1, 1, &mut key);
         sizes.push(record_len(e.list_slots(0)));
     }
-    let per = (sizes[16] - sizes[0]) as f64 / 16.0;
-    let table = |n: usize| if n <= 16 { sizes[n] } else { sizes[0] + (per * n as f64).ceil() as usize };
-    println!("six typical apps: {} bytes; sixteen: {} bytes ({per:.0} per pairing)", sizes[6], sizes[16]);
-    println!("{:>6} | {:>8} {:>8} | {:>9} {:>9}", "room", "1 id", "3 ids", "uncapped", "uncapped");
+    let per = (sizes[cap] - sizes[0]) as f64 / cap as f64;
+    let table = |n: usize| if n <= cap { sizes[n] } else { sizes[0] + (per * n as f64).ceil() as usize };
+    println!(
+        "six typical apps: {} bytes; sixteen: {} bytes; 32: {} bytes ({per:.0} per pairing)",
+        sizes[6], sizes[16], sizes[32]
+    );
+    println!("{:>6} | {:>8} {:>8} | {:>8} {:>8} | {:>9} {:>9}", "room", "1 id/16", "3 ids/16", "1 id/32", "3 ids/32", "uncapped", "uncapped");
     let mut rows = Vec::new();
-    for room in [150usize, 250, 344, 500] {
-        let row = (fill(room, 1, 16, &table), fill(room, 3, 16, &table), fill(room, 1, 255, &table), fill(room, 3, 255, &table));
-        println!("{room:>6} | {:>8} {:>8} | {:>9} {:>9}", row.0, row.1, row.2, row.3);
+    for room in [150usize, 250, 344, 500, 1000] {
+        let row = (
+            fill(room, 1, 16, &table),
+            fill(room, 3, 16, &table),
+            fill(room, 1, cap, &table),
+            fill(room, 3, cap, &table),
+            fill(room, 1, 255, &table),
+            fill(room, 3, 255, &table),
+        );
+        println!(
+            "{room:>6} | {:>8} {:>8} | {:>8} {:>8} | {:>9} {:>9}",
+            row.0, row.1, row.2, row.3, row.4, row.5
+        );
         rows.push(row);
     }
-    // The plan's sizing: 11/16 at 150, the cap of 16 for one identity from
-    // 250, 33 for three at 250, 48 (the cap) at 344 and 500.
+    // The plan's sizing under the old cap: 11/16 at 150, the cap of 16 for
+    // one identity from 250, 33 for three at 250, 48 (the cap) at 344 and 500.
     assert!((9..=13).contains(&rows[0].0) && (13..=19).contains(&rows[0].1), "{:?}", rows[0]);
     assert!(rows[1].0 == 16 && (28..=38).contains(&rows[1].1), "{:?}", rows[1]);
     assert!(rows[2].0 == 16 && rows[2].1 >= 44, "{:?}", rows[2]);
     assert!(rows[3].0 == 16 && rows[3].1 == 48, "{:?}", rows[3]);
-    assert!((28..=40).contains(&rows[2].2) && (42..=58).contains(&rows[2].3), "uncapped at 344: {:?}", rows[2]);
+    // Under the cap of 32 storage binds first wherever it bound before the
+    // cap did; the cap only ever lifts a count, never lowers one.
+    for row in &rows {
+        assert!(row.2 >= row.0 && row.3 >= row.1, "{row:?}");
+        assert!(row.2 <= row.4 && row.3 <= row.5, "{row:?}");
+    }
+    assert!((28..=40).contains(&rows[2].4) && (42..=58).contains(&rows[2].5), "uncapped at 344: {:?}", rows[2]);
 }

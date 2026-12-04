@@ -251,7 +251,8 @@ pub fn firmware_info_json(
          \"rng\":\"{}\",\"rng_cause\":\"{}\",\
          \"max_sign_bytes\":{},\"max_sign_bytes_object\":{},\
          \"free_heap\":{},\"largest_block\":{},\"display_flip\":{},\
-         \"at_rest\":\"{}\",\"unlock_phone_count\":{},\"phone_relays\":\"{}\"{}{}{}{}}}",
+         \"at_rest\":\"{}\",\"unlock_phone_count\":{},\"phone_relays\":\"{}\",\
+         \"{}\":{}{}{}{}{}}}",
         env!("CARGO_PKG_VERSION"),
         board::BOARD,
         uptime_s(),
@@ -266,6 +267,9 @@ pub fn firmware_info_json(
         at_rest.wire(),
         json_usize_or_null(unlock_phones),
         phone_relays.wire(),
+        // The per-identity pairing cap: the cable has no `capabilities`.
+        heartwood_common::mgmt::MAX_CLIENT_SLOTS_KEY,
+        heartwood_common::policy::MAX_CONNECT_SLOTS,
         crash,
         crash_detail,
         nvs_stats,

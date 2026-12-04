@@ -9374,10 +9374,13 @@ fn handle_mgmt_event(
         // `list_clients` is serialised straight into one buffer of its exact
         // size rather than built as a `Value` tree and wrapped again: on the
         // no-PSRAM T-Display that tree was many times the reply, and a board
-        // reset under this method's breadcrumb.
+        // reset under this method's breadcrumb. `params.from` asks for one
+        // page instead (`mgmt::list_clients_request`); either way the list is
+        // the routed master's own table, behind the same operator gate.
         if method == "list_clients" {
             let master_slot = ctx.masters[master_idx].slot;
-            return encode_list_clients(&id, ctx.policy_engine.list_slots(master_slot))
+            let request = mgmt::list_clients_request(req.get("params")).map_err(str::to_string)?;
+            return encode_list_clients(&id, ctx.policy_engine.list_slots(master_slot), request)
                 .map(|reply| Some(MgmtReply::Encoded(reply)));
         }
         dispatch_mgmt(
@@ -9467,13 +9470,20 @@ enum MgmtReply {
 fn encode_list_clients(
     id: &str,
     slots: &[heartwood_common::policy::ConnectSlot],
+    request: mgmt::ListClientsRequest,
 ) -> Result<String, String> {
-    use heartwood_common::mgmt::{encode_list_clients_reply, ListClientsEncodeError};
-    encode_list_clients_reply(id, slots).map_err(|e| match e {
+    use heartwood_common::mgmt::{
+        encode_list_clients_page, encode_list_clients_reply, ListClientsEncodeError, ListClientsRequest,
+    };
+    let encoded = match request {
+        ListClientsRequest::Whole => encode_list_clients_reply(id, slots),
+        ListClientsRequest::Page { from } => encode_list_clients_page(id, slots, from),
+    };
+    encoded.map_err(|e| match e {
         ListClientsEncodeError::TooLarge(n) => {
-            log::warn!("[relay] list_clients reply would be {n} B, over the NIP-44 limit");
+            log::warn!("[relay] list_clients reply would be at least {n} B, over the NIP-44 limit");
             format!(
-                "client list too large for one reply ({n} bytes; the limit is {})",
+                "client list too large for one reply (at least {n} bytes; the limit is {})",
                 mgmt::NIP44_MAX_PLAINTEXT
             )
         }
@@ -10371,6 +10381,8 @@ fn dispatch_mgmt(
                 .and_then(|v| v.as_str())
                 .unwrap_or("relay-client")
                 .to_string();
+            // The operator typed it: refused, not cut.
+            heartwood_common::policy::check_slot_label(&label)?;
 
             // Fresh secrets need fresh entropy — fail closed like the USB
             // connslot path if the boot-time RNG self-test didn't pass.
@@ -10511,11 +10523,14 @@ fn dispatch_mgmt(
                 .pointer("/params/created_at")
                 .and_then(|v| v.as_u64())
                 .ok_or("nostrconnect requires params.created_at")?;
-            let label = req
-                .pointer("/params/label")
-                .and_then(|v| v.as_str())
-                .unwrap_or("nostrconnect app")
-                .to_string();
+            // The app's own name (the manager copies it from the
+            // nostrconnect URI): cut to the cap, never a refused pairing.
+            let label = heartwood_common::policy::truncate_slot_label(
+                req.pointer("/params/label")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("nostrconnect app"),
+            )
+            .to_string();
             let auto_sign = exact_policy
                 .as_ref()
                 .map(|policy| policy.signing_approved)
@@ -11267,6 +11282,11 @@ fn dispatch_mgmt(
                 .pointer("/params/label")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
+            // A rename the operator typed: refused, not cut. An update that
+            // names no label leaves a stored one of any length alone.
+            if let Some(label) = &label {
+                heartwood_common::policy::check_slot_label(label)?;
+            }
             let methods = if target.strict_permissions {
                 match req.pointer("/params/allowed_methods") {
                     None => None,
@@ -11637,7 +11657,11 @@ fn dispatch_mgmt(
                     // WiFi relay loop: each live session must have its own
                     // probe delivered back or it is redialled; get_status
                     // reports `delivery_selfcheck`.
-                    "relay_delivery_selfcheck_v1"
+                    "relay_delivery_selfcheck_v1",
+                    // Up to 32 pairings per identity, and list_clients (and
+                    // the USB slot list) answer one page at a time when
+                    // asked (`params.from`), with `next` naming the next.
+                    mgmt::LIST_CLIENTS_PAGED_CAPABILITY
             ]);
             // A delegate (per-identity operator) sees only what it needs to
             // feature-detect and manage its own identity — never the
@@ -11750,6 +11774,8 @@ fn dispatch_mgmt(
             // `json!` they cost about 1.1 KB more app image than here.
             status["min_free_heap"] = unsafe { esp_idf_svc::sys::esp_get_minimum_free_heap_size() }.into();
             status["relay_connects"] = RELAY_CONNECTS.load(Ordering::Relaxed).into();
+            // The pairing cap, for a manager to read rather than infer.
+            status[mgmt::MAX_CLIENT_SLOTS_KEY] = heartwood_common::policy::MAX_CONNECT_SLOTS.into();
             status[heartwood_common::task_stacks::STACK_FREE_KEY] = stack_free();
             // Stored lengths of the largest hot blob and each cached picture
             // (`nvs_budget::BlobSizes`): lengths only, full reply only.

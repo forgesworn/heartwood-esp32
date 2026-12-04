@@ -65,6 +65,11 @@ pub fn handle_create(
         } else {
             "unnamed".to_string()
         };
+        // The owner typed it: refused, not cut.
+        if let Err(why) = heartwood_common::policy::check_slot_label(&label) {
+            protocol::write_frame(usb, FRAME_TYPE_NACK, why.as_bytes());
+            return;
+        }
 
         // Generate secret via hardware RNG, with a guaranteed entropy source
         // (the radio may be off in USB mode).
@@ -115,17 +120,32 @@ pub fn handle_create(
 }
 
 /// 0x42 — list connection slots (secrets redacted). No bridge auth required.
+/// `[master]` lists every slot as before; `[master, from]` one page of them
+/// (`mgmt::usb_slot_list_request`), as `{"clients":[...],"next":N|null}`.
 pub fn handle_list(usb: &mut SerialPort<'_>, frame: &Frame, policy_engine: &mut PolicyEngine) {
+    use heartwood_common::mgmt::{
+        encode_usb_slot_list, encode_usb_slot_list_page, usb_slot_list_request, ListClientsEncodeError,
+        ListClientsRequest,
+    };
     if frame.payload.is_empty() {
         protocol::write_frame(usb, FRAME_TYPE_NACK, &[]);
     } else {
-        let ms = frame.payload[0];
+        let (ms, request) = match usb_slot_list_request(&frame.payload) {
+            Ok(parsed) => parsed,
+            Err(reason) => {
+                protocol::write_frame(usb, FRAME_TYPE_NACK, reason.as_bytes());
+                return;
+            }
+        };
         let slots = policy_engine.list_slots(ms);
         // Written straight from the slots into one buffer with room for the
         // frame (the same bytes as the summary trees this used to build, a
         // fraction of their heap), then framed in place.
-        use heartwood_common::mgmt::{encode_usb_slot_list, ListClientsEncodeError};
-        match encode_usb_slot_list(slots) {
+        let encoded = match request {
+            ListClientsRequest::Whole => encode_usb_slot_list(slots),
+            ListClientsRequest::Page { from } => encode_usb_slot_list_page(slots, from),
+        };
+        match encoded {
             Ok(json) => {
                 protocol::write_owned_frame(usb, FRAME_TYPE_CONNSLOT_LIST_RESP, json);
             }
@@ -201,6 +221,17 @@ pub fn handle_update(
                         Ok(Err(reason)) => protocol::write_frame(usb, FRAME_TYPE_NACK, reason.as_bytes()),
                         Err(reason) => protocol::write_frame(usb, FRAME_TYPE_NACK, reason.as_bytes()),
                     }
+                    return;
+                }
+
+                // A rename the owner typed: refused before the card, not
+                // cut. No label leaves a stored one of any length alone.
+                if let Some(Err(why)) = v
+                    .get("label")
+                    .and_then(|l| l.as_str())
+                    .map(heartwood_common::policy::check_slot_label)
+                {
+                    protocol::write_frame(usb, FRAME_TYPE_NACK, why.as_bytes());
                     return;
                 }
 

@@ -253,8 +253,10 @@ pub const NIP44_MAX_PLAINTEXT: usize = 65_535;
 #[cfg(all(feature = "nip46", any(test, feature = "std")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListClientsEncodeError {
-    /// The reply would be this many bytes, more than its transport can carry
-    /// in one message. Retrying cannot help; only fewer or smaller slots can.
+    /// The reply would be at least this many bytes, more than its transport
+    /// can carry in one message: the exact length once counted, or a floor
+    /// past the limit when counting stopped at a slot that certainly could
+    /// not fit. Retrying cannot help; only fewer or smaller slots can.
     TooLarge(usize),
     /// The one buffer, this many bytes, could not be reserved.
     OutOfMemory(usize),
@@ -277,6 +279,10 @@ struct Sink {
     out: Vec<u8>,
     counting: bool,
     len: usize,
+    /// While counting, the most the reply may come to: a slot whose
+    /// [`crate::policy::slot_json_floor`] would carry the count past it is
+    /// refused before it is written into the scratch buffer.
+    cap: usize,
 }
 
 #[cfg(all(feature = "nip46", any(test, feature = "std")))]
@@ -287,6 +293,20 @@ impl Sink {
         } else {
             self.out.extend_from_slice(t.as_bytes());
         }
+    }
+
+    /// One slot's summary. While counting, refused as
+    /// [`ListClientsEncodeError::TooLarge`] (with the floor as its length)
+    /// when the floor alone passes `cap`: a stored label of control bytes,
+    /// six bytes each once escaped, is never written out only to be refused.
+    fn slot(&mut self, slot: &ConnectSlot, usb: bool) -> Result<(), ListClientsEncodeError> {
+        if self.counting {
+            let floor = self.len.saturating_add(crate::policy::slot_json_floor(slot, &[]));
+            if floor > self.cap {
+                return Err(ListClientsEncodeError::TooLarge(floor));
+            }
+        }
+        self.json(&ClientSummaryView { slot, usb })
     }
 
     fn json<T: serde::Serialize + ?Sized>(&mut self, value: &T) -> Result<(), ListClientsEncodeError> {
@@ -301,30 +321,80 @@ impl Sink {
     }
 }
 
+/// Which slots a list carries: every slot in table order (the reply as it
+/// has always been), or one page of [`ListClientsRequest::Page`], whose
+/// slots are the table's slots whose index is in `mask`, in index order,
+/// followed by `next`.
+#[cfg(all(feature = "nip46", any(test, feature = "std")))]
+#[derive(Clone, Copy)]
+enum ListShape<'a> {
+    Whole(&'a [ConnectSlot]),
+    Page { slots: &'a [ConnectSlot], mask: u32, next: Option<u8> },
+}
+
+#[cfg(all(feature = "nip46", any(test, feature = "std")))]
+impl ListShape<'_> {
+    /// The slots, in the order the list writes them. A page walks slot
+    /// indices upwards and finds each in the table, so no sorted copy of the
+    /// table is made (at most 32 x 32 comparisons).
+    fn for_each(&self, mut f: impl FnMut(&ConnectSlot) -> Result<(), ListClientsEncodeError>) -> Result<(), ListClientsEncodeError> {
+        match *self {
+            ListShape::Whole(slots) => slots.iter().try_for_each(f),
+            ListShape::Page { slots, mask, .. } => {
+                for index in 0..crate::policy::MAX_CONNECT_SLOTS {
+                    if mask & (1u32 << index) != 0 {
+                        if let Some(slot) = slots.iter().find(|s| s.slot_index == index) {
+                            f(slot)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// The relay reply `{"id":…,"result":{"clients":[…]}}` when `id` is given,
-/// else the USB list's bare `[…]`, as compact JSON, piece by piece.
+/// else the USB list's bare `[…]`, as compact JSON, piece by piece. A page
+/// adds `"next"` after the list: `{"id":…,"result":{"clients":[…],"next":N}}`
+/// on the relay, `{"clients":[…],"next":N}` on USB (an object, so a host can
+/// tell it from an older firmware's bare array).
 #[cfg(all(feature = "nip46", any(test, feature = "std")))]
 fn emit_slot_list(
     sink: &mut Sink,
     id: Option<&str>,
-    slots: &[ConnectSlot],
+    shape: ListShape<'_>,
     usb: bool,
 ) -> Result<(), ListClientsEncodeError> {
+    let page = matches!(shape, ListShape::Page { .. });
     match id {
         Some(id) => {
             sink.text("{\"id\":");
             sink.json(id)?;
             sink.text(",\"result\":{\"clients\":[");
         }
+        None if page => sink.text("{\"clients\":["),
         None => sink.text("["),
     }
-    for (i, slot) in slots.iter().enumerate() {
-        if i > 0 {
+    let mut first = true;
+    shape.for_each(|slot| {
+        if !first {
             sink.text(",");
         }
-        sink.json(&ClientSummaryView { slot, usb })?;
+        first = false;
+        sink.slot(slot, usb)
+    })?;
+    sink.text("]");
+    // A page closes its object (the relay's `result`, or USB's whole reply)
+    // after `next`; the relay reply then closes its envelope.
+    if let ListShape::Page { next, .. } = shape {
+        sink.text(",\"next\":");
+        sink.json(&next)?;
+        sink.text("}");
     }
-    sink.text(if id.is_some() { "]}}" } else { "]" });
+    if id.is_some() {
+        sink.text(if page { "}" } else { "}}" });
+    }
     Ok(())
 }
 
@@ -335,13 +405,13 @@ fn emit_slot_list(
 #[cfg(all(feature = "nip46", any(test, feature = "std")))]
 fn encode_slot_list(
     id: Option<&str>,
-    slots: &[ConnectSlot],
+    shape: ListShape<'_>,
     usb: bool,
     limit: usize,
     capacity: fn(usize) -> usize,
 ) -> Result<String, ListClientsEncodeError> {
-    let mut count = Sink { out: Vec::new(), counting: true, len: 0 };
-    emit_slot_list(&mut count, id, slots, usb)?;
+    let mut count = Sink { out: Vec::new(), counting: true, len: 0, cap: limit };
+    emit_slot_list(&mut count, id, shape, usb)?;
     let len = count.len;
     drop(count);
     if len > limit {
@@ -351,8 +421,8 @@ fn encode_slot_list(
     let mut out: Vec<u8> = Vec::new();
     out.try_reserve_exact(capacity)
         .map_err(|_| ListClientsEncodeError::OutOfMemory(capacity))?;
-    let mut write = Sink { out, counting: false, len: 0 };
-    emit_slot_list(&mut write, id, slots, usb)?;
+    let mut write = Sink { out, counting: false, len: 0, cap: usize::MAX };
+    emit_slot_list(&mut write, id, shape, usb)?;
     String::from_utf8(write.out).map_err(|_| ListClientsEncodeError::Encode)
 }
 
@@ -384,7 +454,7 @@ pub fn encode_list_clients_reply(
         let len = crate::nip44::owned_capacity(len).unwrap_or(len);
         len
     }
-    encode_slot_list(Some(id), slots, false, NIP44_MAX_PLAINTEXT, for_nip44)
+    encode_slot_list(Some(id), ListShape::Whole(slots), false, NIP44_MAX_PLAINTEXT, for_nip44)
 }
 
 /// The USB slot list (frame 0x43's payload): a JSON array of each slot's
@@ -397,7 +467,159 @@ pub fn encode_usb_slot_list(slots: &[ConnectSlot]) -> Result<String, ListClients
     fn with_frame(len: usize) -> usize {
         len + crate::types::FRAME_OVERHEAD
     }
-    encode_slot_list(None, slots, true, crate::types::MAX_PAYLOAD_SIZE, with_frame)
+    encode_slot_list(None, ListShape::Whole(slots), true, crate::types::MAX_PAYLOAD_SIZE, with_frame)
+}
+
+/// `get_status.capabilities` entry for firmware that pages `list_clients`
+/// and the USB slot list, and holds up to 32 pairings per identity.
+pub const LIST_CLIENTS_PAGED_CAPABILITY: &str = "list_clients_paged_v1";
+
+/// FIRMWARE_INFO and the device operator's full `get_status` name the
+/// per-identity pairing cap under this key, so a manager on the cable alone
+/// (which has no `capabilities`) can tell 32 from 16. Device-wide like the
+/// other operator fields, so neither delegate status shape carries it; a
+/// delegate reads the capability above instead. A host that finds neither
+/// assumes 16.
+pub const MAX_CLIENT_SLOTS_KEY: &str = "max_client_slots";
+
+/// The most bytes a page of `list_clients` or of the USB slot list is
+/// filled to, the whole reply included (id, envelope and `next`), unless its
+/// one slot alone is larger. 8 KB: 32 typical pairings take five pages (the
+/// largest 7,270 bytes, 19.3 KB peak through NIP-44 on the host), and a page
+/// needs no contiguous block above the 16 KB floor `relay.rs`'s
+/// `response_transportable` asks of any reply. The largest slot the caps
+/// allow with a 64-byte label is a 6,609-byte page
+/// (`tests/list_clients_memory.rs`), so it pages alone, within the budget.
+/// A label stored before the 64-byte cap may be any length, so a slot with
+/// a label of tens of KB makes a page of its own over the budget, and one
+/// over NIP-44's limit is refused as [`ListClientsEncodeError::TooLarge`], as
+/// the whole list always was, on its floor and before it is written out.
+pub const LIST_CLIENTS_PAGE_BUDGET: usize = 8 * 1024;
+
+#[cfg(feature = "nip46")]
+const _: () = assert!(crate::policy::MAX_CONNECT_SLOTS as u32 <= u32::BITS, "a page's mask holds every slot index");
+
+/// What a `list_clients` request, or a USB slot list frame, asks for.
+#[cfg(feature = "nip46")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListClientsRequest {
+    /// Every slot in one reply, exactly as before paging existed.
+    Whole,
+    /// The page of slots whose index is `from` or more, in index order.
+    Page { from: u8 },
+}
+
+/// The refusal for a `from` that is not a slot index.
+#[cfg(feature = "nip46")]
+pub const LIST_CLIENTS_BAD_FROM: &str = "invalid params.from: expected a slot index from 0 to 31";
+
+/// `list_clients`'s `params`. Paging is opt in: only a `from` key asks for
+/// a page, so a request without one (an older manager's `{}`, no params at
+/// all, or params that are not an object, which were ignored before) gets
+/// the whole list as it always did. `from` must be an integer slot index
+/// (0 to 31); anything else, `null` included, is refused, never read as the
+/// whole list.
+#[cfg(feature = "nip46")]
+pub fn list_clients_request(params: Option<&serde_json::Value>) -> Result<ListClientsRequest, &'static str> {
+    let Some(from) = params.and_then(|p| p.as_object()).and_then(|p| p.get("from")) else {
+        return Ok(ListClientsRequest::Whole);
+    };
+    from.as_u64()
+        .filter(|&n| n < u64::from(crate::policy::MAX_CONNECT_SLOTS))
+        .map(|n| ListClientsRequest::Page { from: n as u8 })
+        .ok_or(LIST_CLIENTS_BAD_FROM)
+}
+
+/// The USB slot list request (frame 0x42): `[master]` for the whole list as
+/// before, `[master, from]` for a page. Firmware before paging reads only the
+/// first byte, so it answers `[master, from]` with its whole bare array.
+/// Returns the master and the request.
+#[cfg(feature = "nip46")]
+pub fn usb_slot_list_request(payload: &[u8]) -> Result<(u8, ListClientsRequest), &'static str> {
+    match *payload {
+        [master] => Ok((master, ListClientsRequest::Whole)),
+        [master, from] if from < crate::policy::MAX_CONNECT_SLOTS => Ok((master, ListClientsRequest::Page { from })),
+        [_, _] => Err("bad slot list cursor"),
+        _ => Err("bad slot list request"),
+    }
+}
+
+/// Choose the slots of the page that starts at `from`: index order, filled
+/// while the whole reply stays within `budget`, at least one slot. Returns
+/// the index mask and `next`, the index of the first slot left for the next
+/// page (`None` when there is none). Counts each slot through a scratch
+/// buffer as the encoder does, so it costs what the counting pass costs.
+#[cfg(all(feature = "nip46", any(test, feature = "std")))]
+fn choose_page(
+    id: Option<&str>,
+    slots: &[ConnectSlot],
+    from: u8,
+    usb: bool,
+    budget: usize,
+    limit: usize,
+) -> Result<(u32, Option<u8>), ListClientsEncodeError> {
+    // The envelope with no slots and the longest `next` ("null" is longer
+    // than any index up to 255).
+    let mut sink = Sink { out: Vec::new(), counting: true, len: 0, cap: usize::MAX };
+    emit_slot_list(&mut sink, id, ListShape::Page { slots: &[], mask: 0, next: None }, usb)?;
+    let mut total = sink.len;
+    let mut mask = 0u32;
+    for index in from..crate::policy::MAX_CONNECT_SLOTS {
+        let Some(slot) = slots.iter().find(|s| s.slot_index == index) else { continue };
+        // A slot that certainly does not fit is decided on its floor, never
+        // written into the scratch buffer: left for the next page when this
+        // one has slots, refused when it would be the page's first (alone,
+        // it would pass the transport's limit).
+        let floor = crate::policy::slot_json_floor(slot, &[]) + usize::from(mask != 0);
+        if mask != 0 && total + floor > budget {
+            return Ok((mask, Some(index)));
+        }
+        if mask == 0 && total + floor > limit {
+            return Err(ListClientsEncodeError::TooLarge(total + floor));
+        }
+        sink.len = 0;
+        sink.json(&ClientSummaryView { slot, usb })?;
+        let add = sink.len + usize::from(mask != 0);
+        if mask != 0 && total + add > budget {
+            return Ok((mask, Some(index)));
+        }
+        total += add;
+        mask |= 1u32 << index;
+    }
+    Ok((mask, None))
+}
+
+/// One page of the relay `list_clients` reply:
+/// `{"id","result":{"clients":[...],"next":N|null}}`, slots in index order
+/// from `from`, filled to [`LIST_CLIENTS_PAGE_BUDGET`]. Built in one buffer
+/// sized for NIP-44, as [`encode_list_clients_reply`] builds the whole list,
+/// with the same errors. `next` is the `from` of the following page; `null`
+/// ends the list. A page past the last slot is empty with `next` null.
+#[cfg(all(feature = "nip46", any(test, feature = "std")))]
+pub fn encode_list_clients_page(
+    id: &str,
+    slots: &[ConnectSlot],
+    from: u8,
+) -> Result<String, ListClientsEncodeError> {
+    fn for_nip44(len: usize) -> usize {
+        #[cfg(feature = "nip44")]
+        let len = crate::nip44::owned_capacity(len).unwrap_or(len);
+        len
+    }
+    let (mask, next) = choose_page(Some(id), slots, from, false, LIST_CLIENTS_PAGE_BUDGET, NIP44_MAX_PLAINTEXT)?;
+    encode_slot_list(Some(id), ListShape::Page { slots, mask, next }, false, NIP44_MAX_PLAINTEXT, for_nip44)
+}
+
+/// One page of the USB slot list (frame 0x43): `{"clients":[...],"next":N|null}`,
+/// each slot as [`encode_usb_slot_list`] writes it, filled to
+/// [`LIST_CLIENTS_PAGE_BUDGET`], in one buffer with room for the frame.
+#[cfg(all(feature = "nip46", any(test, feature = "std")))]
+pub fn encode_usb_slot_list_page(slots: &[ConnectSlot], from: u8) -> Result<String, ListClientsEncodeError> {
+    fn with_frame(len: usize) -> usize {
+        len + crate::types::FRAME_OVERHEAD
+    }
+    let (mask, next) = choose_page(None, slots, from, true, LIST_CLIENTS_PAGE_BUDGET, crate::types::MAX_PAYLOAD_SIZE)?;
+    encode_slot_list(None, ListShape::Page { slots, mask, next }, true, crate::types::MAX_PAYLOAD_SIZE, with_frame)
 }
 
 /// Error for revoking a slot's bound identity: the binding is approved without
@@ -1239,7 +1461,9 @@ mod tests {
         let slots = vec![listed_slot(0, &"x".repeat(crate::types::MAX_PAYLOAD_SIZE), false)];
         match encode_usb_slot_list(&slots) {
             Err(ListClientsEncodeError::TooLarge(n)) => {
-                assert_eq!(n, serde_json::to_string(&usb_tree(&slots)).unwrap().len());
+                // Refused on the slot's floor, before it was written out.
+                assert!(n > crate::types::MAX_PAYLOAD_SIZE);
+                assert!(n <= serde_json::to_string(&usb_tree(&slots)).unwrap().len());
             }
             other => panic!("expected TooLarge, got {other:?}"),
         }
@@ -1253,9 +1477,268 @@ mod tests {
         match encode_list_clients_reply("id", &slots) {
             Err(ListClientsEncodeError::TooLarge(n)) => {
                 assert!(n > NIP44_MAX_PLAINTEXT);
-                assert_eq!(n, tree_reply("id", &slots).to_string().len());
+                assert!(n <= tree_reply("id", &slots).to_string().len());
             }
             other => panic!("expected TooLarge, got {other:?}"),
         }
+    }
+
+    // --- paged list_clients and USB slot list (phase C) ---------------------
+
+    /// Walk the relay pages from `from` 0 to `next: null`, as a manager does:
+    /// each page's reply, parsed.
+    #[cfg(feature = "nip46")]
+    fn relay_pages(id: &str, slots: &[ConnectSlot]) -> Vec<(String, serde_json::Value)> {
+        let mut pages = Vec::new();
+        let mut from = Some(0u8);
+        while let Some(f) = from {
+            let page = encode_list_clients_page(id, slots, f).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&page).unwrap();
+            assert_eq!(v["id"], id);
+            from = v["result"]["next"].as_u64().map(|n| n as u8);
+            assert!(from.map_or(true, |n| n > f), "next moves on: {f} to {from:?}");
+            pages.push((page, v));
+            assert!(pages.len() <= 33);
+        }
+        pages
+    }
+
+    #[cfg(feature = "nip46")]
+    fn page_clients(pages: &[(String, serde_json::Value)]) -> Vec<serde_json::Value> {
+        pages.iter().flat_map(|(_, v)| v["result"]["clients"].as_array().unwrap().clone()).collect()
+    }
+
+    #[cfg(feature = "nip46")]
+    fn sorted_by_index(slots: &[ConnectSlot]) -> Vec<ConnectSlot> {
+        let mut sorted = slots.to_vec();
+        sorted.sort_by_key(|s| s.slot_index);
+        sorted
+    }
+
+    #[cfg(feature = "seed-encrypt")]
+    #[test]
+    fn max_client_slots_is_in_neither_delegate_status_shape() {
+        use crate::at_rest_status::{DELEGATE_STATUS_FALLBACK_KEYS, DELEGATE_STATUS_KEYS};
+        assert!(!DELEGATE_STATUS_KEYS.contains(&MAX_CLIENT_SLOTS_KEY));
+        assert!(!DELEGATE_STATUS_FALLBACK_KEYS.contains(&MAX_CLIENT_SLOTS_KEY));
+        // Both surfaces write it from the one constant, and get_status only
+        // after the delegate branch has returned.
+        let main = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../firmware/src/main.rs")).unwrap();
+        let info = &main[main.find("pub fn firmware_info_json(").unwrap()..];
+        assert!(info[..info.find("\n}\n").unwrap()].contains("MAX_CLIENT_SLOTS_KEY"));
+        let relay = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../firmware/src/relay.rs")).unwrap();
+        let delegate_return = relay.find("return Ok(serde_json::Value::Object(fields));").unwrap();
+        let written = relay.find("status[mgmt::MAX_CLIENT_SLOTS_KEY]").unwrap();
+        assert!(delegate_return < written);
+    }
+
+    #[cfg(feature = "nip46")]
+    #[test]
+    fn list_clients_pages_concatenate_to_the_whole_list() {
+        let id = "page-id";
+        let full: Vec<ConnectSlot> = (0..32).map(|i| listed_slot(i, "app", true)).collect();
+        let cases: Vec<Vec<ConnectSlot>> = vec![
+            vec![],
+            vec![identity_slot()],
+            (0..5).map(|i| listed_slot(i, "app", i % 2 == 0)).collect(),
+            full.clone(),
+        ];
+        for slots in &cases {
+            let pages = relay_pages(id, slots);
+            let whole: serde_json::Value = serde_json::from_str(&encode_list_clients_reply(id, slots).unwrap()).unwrap();
+            // Index order is table order here, so the pages are the whole
+            // list cut up, byte for byte.
+            let joined: Vec<String> = page_clients(&pages).iter().map(|c| c.to_string()).collect();
+            let expected = format!("{{\"id\":\"{id}\",\"result\":{{\"clients\":[{}]}}}}", joined.join(","));
+            assert_eq!(encode_list_clients_reply(id, slots).unwrap(), expected);
+            assert_eq!(page_clients(&pages), *whole["result"]["clients"].as_array().unwrap());
+            for (page, v) in &pages {
+                let n = v["result"]["clients"].as_array().unwrap().len();
+                assert!(page.len() <= LIST_CLIENTS_PAGE_BUDGET || n == 1, "{} B with {n} slots", page.len());
+                // Built for NIP-44 in place, as the whole reply is.
+                #[cfg(feature = "nip44")]
+                assert_eq!(page.capacity(), crate::nip44::owned_capacity(page.len()).unwrap());
+            }
+        }
+        // An empty table: one empty page.
+        assert_eq!(encode_list_clients_page("x", &[], 0).unwrap(), r#"{"id":"x","result":{"clients":[],"next":null}}"#);
+        // Thirty-two slots take several pages, each within the budget.
+        let pages = relay_pages(id, &full);
+        assert!(pages.len() >= 3, "{} pages", pages.len());
+        // Starting past the last slot: empty, and the end.
+        assert_eq!(encode_list_clients_page("x", &full[..3], 3).unwrap(), r#"{"id":"x","result":{"clients":[],"next":null}}"#);
+        // The last index alone.
+        let last: serde_json::Value = serde_json::from_str(&encode_list_clients_page("x", &full, 31).unwrap()).unwrap();
+        assert_eq!(last["result"]["clients"].as_array().unwrap().len(), 1);
+        assert_eq!(last["result"]["clients"][0]["slot_index"], 31);
+        assert_eq!(last["result"]["next"], serde_json::Value::Null);
+    }
+
+    #[cfg(feature = "nip46")]
+    #[test]
+    fn a_page_is_in_index_order_whatever_the_table_order() {
+        // `next_slot_index` fills the lowest hole, so the table is not in
+        // index order after a revoke and a new pairing. The whole list keeps
+        // table order (unchanged bytes); pages walk indices upwards.
+        let mut slots: Vec<ConnectSlot> = [7u8, 2, 30, 0, 15, 16, 3].iter().map(|&i| listed_slot(i, "app", true)).collect();
+        slots.extend((20..28).rev().map(|i| listed_slot(i, "app", false)));
+        let pages = relay_pages("id", &slots);
+        let indices: Vec<u64> = page_clients(&pages).iter().map(|c| c["slot_index"].as_u64().unwrap()).collect();
+        let mut want: Vec<u64> = slots.iter().map(|s| u64::from(s.slot_index)).collect();
+        want.sort_unstable();
+        assert_eq!(indices, want);
+        let whole: serde_json::Value =
+            serde_json::from_str(&encode_list_clients_reply("id", &sorted_by_index(&slots)).unwrap()).unwrap();
+        assert_eq!(page_clients(&pages), *whole["result"]["clients"].as_array().unwrap());
+    }
+
+    #[cfg(feature = "nip46")]
+    #[test]
+    fn the_cursor_survives_a_pairing_added_or_revoked_between_pages() {
+        let mut slots: Vec<ConnectSlot> = (0..32).filter(|&i| i != 4).map(|i| listed_slot(i, "app", true)).collect();
+        let first: serde_json::Value = serde_json::from_str(&encode_list_clients_page("id", &slots, 0).unwrap()).unwrap();
+        let next = first["result"]["next"].as_u64().unwrap() as u8;
+        let seen: Vec<u8> = first["result"]["clients"].as_array().unwrap().iter().map(|c| c["slot_index"].as_u64().unwrap() as u8).collect();
+        assert!(seen.contains(&3) && !seen.contains(&4) && next > 4, "{seen:?}, next {next}");
+
+        // Between pages: the slot the cursor names is revoked, one already
+        // listed is revoked, and a new pairing takes the lowest free index,
+        // the hole at 4, below the cursor.
+        slots.retain(|s| s.slot_index != next && s.slot_index != 0);
+        let added = crate::policy::next_slot_index(&slots).unwrap();
+        assert_eq!(added, 0, "the lowest hole");
+        slots.push(listed_slot(added, "new", true));
+        let added_too = crate::policy::next_slot_index(&slots).unwrap();
+        assert_eq!(added_too, 4);
+        slots.push(listed_slot(added_too, "new", true));
+
+        let mut rest = Vec::new();
+        let mut from = Some(next);
+        while let Some(f) = from {
+            let v: serde_json::Value = serde_json::from_str(&encode_list_clients_page("id", &slots, f).unwrap()).unwrap();
+            rest.extend(v["result"]["clients"].as_array().unwrap().iter().map(|c| c["slot_index"].as_u64().unwrap() as u8));
+            from = v["result"]["next"].as_u64().map(|n| n as u8);
+        }
+        // The walk resumes at the first index above the revoked one: nothing
+        // shifted, nothing twice, every listed index strictly rising.
+        assert_eq!(rest.first(), Some(&(next + 1)));
+        let all: Vec<u8> = seen.iter().chain(rest.iter()).copied().collect();
+        assert!(all.windows(2).all(|w| w[0] < w[1]), "{all:?}");
+        // What the manager then holds: the revoked slot 0 still (listed before
+        // its revoke), not the two new pairings below the cursor, and every
+        // other slot once. A manager refreshes after its own changes; another
+        // manager's change mid-walk shows on the next full walk.
+        assert!(all.contains(&0) && !all.contains(&4) && !all.contains(&next));
+        let expected: Vec<u8> = (0..32).filter(|&i| i != 4 && i != next).collect();
+        assert_eq!(all, expected);
+    }
+
+    #[cfg(feature = "nip46")]
+    #[test]
+    fn a_slot_over_the_budget_makes_a_page_of_its_own() {
+        let big = "x".repeat(LIST_CLIENTS_PAGE_BUDGET);
+        let slots = vec![listed_slot(0, "a", true), listed_slot(1, &big, true), listed_slot(2, "c", true)];
+        let pages = relay_pages("id", &slots);
+        let counts: Vec<usize> = pages.iter().map(|(_, v)| v["result"]["clients"].as_array().unwrap().len()).collect();
+        assert_eq!(counts, [1, 1, 1]);
+        assert!(pages[1].0.len() > LIST_CLIENTS_PAGE_BUDGET);
+        // One NIP-44 cannot carry is refused as the whole list always was.
+        let huge = vec![listed_slot(0, &"x".repeat(NIP44_MAX_PLAINTEXT), true)];
+        assert!(matches!(encode_list_clients_page("id", &huge, 0), Err(ListClientsEncodeError::TooLarge(_))));
+    }
+
+    #[cfg(feature = "nip46")]
+    #[test]
+    fn list_clients_params_page_only_when_asked_and_refuse_a_bad_cursor() {
+        use serde_json::json;
+        for whole in [None, Some(json!({})), Some(json!({"page": true})), Some(json!([])), Some(json!("x")), Some(json!(null))] {
+            assert_eq!(list_clients_request(whole.as_ref()), Ok(ListClientsRequest::Whole), "{whole:?}");
+        }
+        assert_eq!(list_clients_request(Some(&json!({"from": 0}))), Ok(ListClientsRequest::Page { from: 0 }));
+        assert_eq!(list_clients_request(Some(&json!({"from": 31, "page": 1}))), Ok(ListClientsRequest::Page { from: 31 }));
+        for bad in [json!(32), json!(255), json!(256), json!(-1), json!(1.5), json!("3"), json!(null), json!(true), json!([0])] {
+            assert_eq!(list_clients_request(Some(&json!({"from": bad}))), Err(LIST_CLIENTS_BAD_FROM), "{bad}");
+        }
+        assert!(LIST_CLIENTS_BAD_FROM.ends_with(&format!("0 to {}", crate::policy::MAX_CONNECT_SLOTS - 1)));
+
+        assert_eq!(usb_slot_list_request(&[2]), Ok((2, ListClientsRequest::Whole)));
+        assert_eq!(usb_slot_list_request(&[2, 0]), Ok((2, ListClientsRequest::Page { from: 0 })));
+        assert_eq!(usb_slot_list_request(&[2, 31]), Ok((2, ListClientsRequest::Page { from: 31 })));
+        assert_eq!(usb_slot_list_request(&[2, 32]), Err("bad slot list cursor"));
+        assert_eq!(usb_slot_list_request(&[]), Err("bad slot list request"));
+        assert_eq!(usb_slot_list_request(&[2, 0, 0]), Err("bad slot list request"));
+    }
+
+    #[test]
+    fn a_delegate_cannot_read_another_identitys_page() {
+        // `relay.rs` answers a page, as it does the whole list, only after
+        // this gate passes for the master the event is routed to (its #p
+        // tag, the `--target`), and builds it from that master's table alone:
+        // nothing in the params names a master. A delegate of identity A
+        // asking B's route is dropped before decryption.
+        let (owner, delegate_a, delegate_b) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        assert!(is_authorised_operator(&delegate_a, Some(&delegate_a), Some(&owner)), "A's own pages");
+        assert!(!is_authorised_operator(&delegate_a, Some(&delegate_b), Some(&owner)), "not B's");
+        assert!(!is_authorised_operator(&delegate_a, None, Some(&owner)), "nor an undelegated identity's");
+        #[cfg(feature = "nip46")]
+        {
+            let params = serde_json::json!({"from": 0, "master": 1, "identity": "b"});
+            assert_eq!(list_clients_request(Some(&params)), Ok(ListClientsRequest::Page { from: 0 }));
+        }
+
+        // The relay path, read from its source: in `handle_mgmt_event` the
+        // gate runs on the routed master before anything is decrypted, and
+        // the `list_clients` arm reads that master's table and nothing the
+        // params could name.
+        let relay = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../firmware/src/relay.rs")).unwrap();
+        let handler = &relay[relay.find("fn handle_mgmt_event(").unwrap()..];
+        let handler = &handler[..handler.find("\nfn ").unwrap()];
+        let gate = handler.find("mgmt::is_authorised_operator(&author, identity_op.as_ref(), device_op.as_ref())").unwrap();
+        let decrypt = handler.find("nip44::decrypt(").unwrap();
+        let arm_at = handler.find("if method == \"list_clients\" {").unwrap();
+        assert!(gate < decrypt && decrypt < arm_at);
+        assert!(handler[..gate].contains("let identity_op = ctx.masters[master_idx].operator;"));
+        let arm = &handler[arm_at..];
+        let arm = &arm[..arm.find("\n        }\n").unwrap()];
+        assert!(arm.contains("let master_slot = ctx.masters[master_idx].slot;"), "{arm}");
+        assert!(arm.contains("ctx.policy_engine.list_slots(master_slot)"), "{arm}");
+        assert_eq!(arm.matches("req.").count(), 1, "params are read once, for the cursor: {arm}");
+        assert!(arm.contains("mgmt::list_clients_request(req.get(\"params\"))"), "{arm}");
+    }
+
+    #[cfg(feature = "nip46")]
+    #[test]
+    fn usb_slot_list_pages_concatenate_to_the_whole_list() {
+        // Thirty-two of these do not fit one frame whole: the reason the
+        // USB list pages too.
+        let full: Vec<ConnectSlot> = (0..32).map(|i| listed_slot(i, "app", true)).collect();
+        assert!(matches!(encode_usb_slot_list(&full), Err(ListClientsEncodeError::TooLarge(n)) if n > crate::types::MAX_PAYLOAD_SIZE));
+        let mut from = Some(0u8);
+        let mut count = 0;
+        while let Some(f) = from {
+            let v: serde_json::Value = serde_json::from_str(&encode_usb_slot_list_page(&full, f).unwrap()).unwrap();
+            count += v["clients"].as_array().unwrap().len();
+            from = v["next"].as_u64().map(|n| n as u8);
+        }
+        assert_eq!(count, 32);
+
+        let slots: Vec<ConnectSlot> = (0..20).map(|i| listed_slot(i, "app", true)).collect();
+        let whole = encode_usb_slot_list(&slots).unwrap();
+        let mut joined = Vec::new();
+        let mut from = Some(0u8);
+        let mut pages = 0;
+        while let Some(f) = from {
+            let page = encode_usb_slot_list_page(&slots, f).unwrap();
+            assert_eq!(page.capacity(), page.len() + crate::types::FRAME_OVERHEAD);
+            let v: serde_json::Value = serde_json::from_str(&page).unwrap();
+            assert!(v.is_object(), "an object, unlike the bare array of the whole list");
+            assert!(page.len() <= LIST_CLIENTS_PAGE_BUDGET);
+            joined.extend(v["clients"].as_array().unwrap().iter().map(|c| c.to_string()));
+            from = v["next"].as_u64().map(|n| n as u8);
+            pages += 1;
+        }
+        assert!(pages >= 3);
+        assert_eq!(whole, format!("[{}]", joined.join(",")));
+        assert_eq!(encode_usb_slot_list_page(&[], 0).unwrap(), r#"{"clients":[],"next":null}"#);
     }
 }

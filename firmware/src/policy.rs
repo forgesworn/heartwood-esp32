@@ -191,14 +191,38 @@ fn legacy_connection_absent(nvs: &EspNvs<NvsDefault>, slot: u8) -> bool {
     matches!(nvs.blob_len(&format!("master_{slot}_conn")), Ok(None))
 }
 
-/// Maximum concurrent client sessions.
-pub const MAX_SESSIONS: usize = 32;
+/// A new or renamed slot's label, cut to the cap at a character boundary.
+/// A backstop: every caller that takes a label from the owner or the
+/// operator has refused an over-long one already, and every caller that
+/// takes an app's own name has cut it. Stored labels never pass through
+/// here, so one of any length stays as it is until it is renamed.
+fn capped_label(label: String) -> String {
+    match heartwood_common::policy::truncate_slot_label(&label) {
+        cut if cut.len() == label.len() => label,
+        cut => cut.to_string(),
+    }
+}
 
-/// Rate limit: requests per window.
-const RATE_LIMIT_MAX: u32 = 60;
+/// Maximum concurrent client sessions (device-wide, RAM only). 64, twice
+/// the per-identity pairing cap, so three identities' worth of apps (about
+/// 50 on the family board) each keep their session; past it the table
+/// evicts by [`session_to_evict`].
+pub const MAX_SESSIONS: usize = 64;
 
-/// Rate limit window in seconds.
-const RATE_LIMIT_WINDOW_SECS: u64 = 60;
+/// Which session a full table gives up for a new client: the least recently
+/// used of those with no persona switched in (`active_identity`, set by
+/// `heartwood_switch`), and only when every session has one, the least
+/// recently used of all. An evicted session's app is served as the master
+/// on its next request until it switches again (`resolve_active_context`
+/// finds no session), so a switched one goes last. Each item is a session's
+/// (`last_seen`, switched).
+pub fn session_to_evict(sessions: impl IntoIterator<Item = (u64, bool)>) -> Option<usize> {
+    sessions
+        .into_iter()
+        .enumerate()
+        .min_by_key(|(_, (last_seen, switched))| (*switched, *last_seen))
+        .map(|(idx, _)| idx)
+}
 
 /// Per-master connection slot store.
 pub struct MasterSlots {
@@ -223,13 +247,14 @@ impl SlotStateSnapshot {
     }
 }
 
-/// Per-client session state (rate limiting + active identity).
+/// Per-client session state, RAM only: which persona the client has
+/// switched in (`heartwood_switch`), and how recently it was heard from.
+/// Nothing else: approvals live on the slot and in the engine's own tables,
+/// and no request rate is counted here.
 pub struct ClientSession {
     pub client_pubkey: [u8; 32],
     pub master_slot: u8,
     pub active_identity: Option<usize>,
-    pub request_count: u32,
-    pub window_start: Instant,
     /// Monotonic recency stamp from `PolicyEngine::session_seq` — drives
     /// least-recently-used eviction when the table is full.
     pub last_seen: u64,
@@ -241,25 +266,32 @@ impl ClientSession {
             client_pubkey,
             master_slot,
             active_identity: None,
-            request_count: 0,
-            window_start: Instant::now(),
             last_seen: 0,
         }
     }
+}
 
-    /// Check and update rate limit. Returns true if within limit.
-    pub fn check_rate_limit(&mut self) -> bool {
-        let now = Instant::now();
-        let elapsed = now.duration_since(self.window_start).as_secs();
-
-        if elapsed >= RATE_LIMIT_WINDOW_SECS {
-            self.request_count = 1;
-            self.window_start = now;
-            return true;
+/// Room in `sessions` for one more, without an allocation that can abort.
+/// Below [`MAX_SESSIONS`] the table grows only through `try_grow` (the
+/// firmware passes `Vec::try_reserve`); when that fails, as when the table
+/// is full, a session is given up by [`session_to_evict`] and the new one
+/// takes its place in the capacity already held. A stranger chooses when
+/// the table grows (a throwaway key per connect), so a failed grow must not
+/// reset the board. False only when there is no room and nothing to evict.
+fn room_for_session(sessions: &mut Vec<ClientSession>, try_grow: impl FnOnce(&mut Vec<ClientSession>) -> bool) -> bool {
+    if sessions.len() < MAX_SESSIONS && (sessions.len() < sessions.capacity() || try_grow(sessions)) {
+        return true;
+    }
+    match session_to_evict(sessions.iter().map(|s| (s.last_seen, s.active_identity.is_some()))) {
+        Some(idx) => {
+            let evicted = sessions.swap_remove(idx);
+            log::info!(
+                "Session table full -- evicted least-recent client {}…",
+                &heartwood_common::hex::hex_encode(&evicted.client_pubkey)[..8]
+            );
+            true
         }
-
-        self.request_count += 1;
-        self.request_count <= RATE_LIMIT_MAX
+        None => false,
     }
 }
 
@@ -698,25 +730,14 @@ impl PolicyEngine {
             return Some(session);
         }
 
-        if self.sessions.len() >= MAX_SESSIONS {
-            // Evict the least-recently-used session instead of rejecting the
-            // new client. Sessions are per-boot request state (rate window,
-            // active identity) that rebuilds transparently on the evicted
-            // client's next request; rejecting here left a full table
-            // silently ignoring every new client until reboot.
-            if let Some(idx) = self
-                .sessions
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, s)| s.last_seen)
-                .map(|(idx, _)| idx)
-            {
-                let evicted = self.sessions.swap_remove(idx);
-                log::info!(
-                    "Session table full -- evicted least-recent client {}…",
-                    &heartwood_common::hex::hex_encode(&evicted.client_pubkey)[..8]
-                );
-            }
+        // A full table, or one that cannot grow, evicts a session instead of
+        // rejecting the new client: a full table used to ignore every new
+        // client until reboot. An evicted session loses only its switched
+        // persona (its app is served as the master until it switches
+        // again), so `session_to_evict` keeps those while any session
+        // without one is left.
+        if !room_for_session(&mut self.sessions, |v| v.try_reserve(1).is_ok()) {
+            return None;
         }
 
         let mut session = ClientSession::new(client_pubkey, master_slot);
@@ -847,13 +868,15 @@ impl PolicyEngine {
     }
 
     /// Create a new connection slot with the given label and secret.
-    /// Returns the new slot index, or None if all 16 slots are occupied.
+    /// Returns the new slot index, or None if all `MAX_CONNECT_SLOTS` are
+    /// occupied.
     /// New slots are granted CONNECT_SAFE_METHODS with auto_approve=true,
     /// signing_approved=false.
     pub fn create_slot(&mut self, master_slot: u8, label: String, secret: String) -> Option<u8> {
         // The secret arrives as the hex the bunker URI carries; a slot holds
         // its bytes. Every caller generates it, so it always parses.
         let secret = parse_key_hex(&secret)?;
+        let label = capped_label(label);
         let slot_index = {
             let slots = self.list_slots(master_slot);
             next_slot_index(slots)?
@@ -895,6 +918,7 @@ impl PolicyEngine {
         policy: ExactSlotPolicy,
     ) -> Option<u8> {
         let secret = parse_key_hex(&secret)?;
+        let label = capped_label(label);
         let slot_index = {
             let slots = self.list_slots(master_slot);
             next_slot_index(slots)?
@@ -1022,7 +1046,7 @@ impl PolicyEngine {
             let allowed_kinds = allowed_kinds
                 .map(|kinds| heartwood_common::owner_pairing::update_slot_kinds(slot, kinds));
             if let Some(l) = label {
-                slot.label = l;
+                slot.label = capped_label(l);
             }
             if let Some(methods) = allowed_methods {
                 // Security: the management API cannot grant sign_event.
@@ -2253,6 +2277,112 @@ mod tests {
         engine.restore_slot_state(snapshot);
         assert!(engine.list_slots(3).is_empty());
         assert!(!engine.slots_dirty);
+    }
+
+    #[test]
+    fn a_new_or_renamed_label_is_capped_and_a_stored_one_is_left_alone() {
+        use heartwood_common::policy::MAX_SLOT_LABEL_LEN;
+        let mut engine = PolicyEngine::new();
+        let long = "\u{20AC}".repeat(40); // 120 bytes
+        let index = engine.create_slot(0, long.clone(), "55".repeat(32)).unwrap();
+        let cut = "\u{20AC}".repeat(21);
+        assert_eq!(engine.list_slots(0)[0].label, cut);
+        let exact = validate_exact_slot_policy(vec!["nip44_encrypt".into()], vec![], true).unwrap();
+        let strict = engine.create_slot_with_exact_policy(0, "x".repeat(65), "66".repeat(32), exact).unwrap();
+        assert_eq!(engine.list_slots(0)[1].label.len(), MAX_SLOT_LABEL_LEN);
+        assert!(engine.update_slot(0, index, Some("y".repeat(200)), None, None, None));
+        assert_eq!(engine.list_slots(0)[0].label, "y".repeat(64));
+        // A label stored long (by older firmware, or a restore) stays long
+        // through an update that does not rename it.
+        engine.slots_mut(0)[1].label = "z".repeat(200);
+        assert!(engine.update_slot(0, strict, None, None, None, None));
+        assert_eq!(engine.list_slots(0)[1].label.len(), 200);
+    }
+
+    #[test]
+    fn a_full_session_table_keeps_switched_personas_while_it_can() {
+        use super::session_to_evict;
+        assert_eq!(session_to_evict(core::iter::empty()), None);
+        // Least recent of the unswitched, whatever the switched ones' age.
+        assert_eq!(session_to_evict([(1, true), (9, false), (5, false), (2, true)]), Some(2));
+        // All switched: least recent of all.
+        assert_eq!(session_to_evict([(7, true), (3, true), (8, true)]), Some(1));
+        // None switched: least recent of all, as before.
+        assert_eq!(session_to_evict([(7, false), (3, false), (8, false)]), Some(1));
+
+        // Through the engine at 64: the oldest session has a persona
+        // switched in, so the oldest without one goes instead.
+        let mut engine = PolicyEngine::new();
+        for i in 0..super::MAX_SESSIONS {
+            let mut pk = [0u8; 32];
+            pk[0] = i as u8;
+            engine.get_or_create_session(pk, 0).unwrap().active_identity = (i % 2 == 0).then_some(0);
+        }
+        assert_eq!(super::MAX_SESSIONS, 64);
+        assert!(engine.get_or_create_session([0xFF; 32], 0).is_some());
+        assert_eq!(engine.sessions.len(), super::MAX_SESSIONS);
+        let present = |b: u8| engine.sessions.iter().any(|s| s.client_pubkey[0] == b && s.client_pubkey[1] == 0);
+        assert!(present(0), "the oldest, switched, is kept");
+        assert!(!present(1), "the oldest unswitched goes");
+        // Fill the table with switched sessions only: the oldest of all goes.
+        let mut engine = PolicyEngine::new();
+        for i in 0..super::MAX_SESSIONS {
+            let mut pk = [0u8; 32];
+            pk[0] = i as u8;
+            engine.get_or_create_session(pk, 0).unwrap().active_identity = Some(1);
+        }
+        assert!(engine.get_or_create_session([0xFF; 32], 0).is_some());
+        assert!(!engine.sessions.iter().any(|s| s.client_pubkey == [0u8; 32]));
+    }
+
+    #[test]
+    fn a_session_table_that_cannot_grow_evicts_into_what_it_holds() {
+        use super::{room_for_session, ClientSession};
+        let session = |b: u8, seen: u64, switched: bool| {
+            let mut s = ClientSession::new([b; 32], 0);
+            s.last_seen = seen;
+            s.active_identity = switched.then_some(0);
+            s
+        };
+        // Room in the capacity held: no grow asked for, nothing evicted.
+        let mut table = Vec::with_capacity(4);
+        table.push(session(1, 1, false));
+        assert!(room_for_session(&mut table, |_| panic!("no grow while there is room")));
+        assert_eq!(table.len(), 1);
+
+        // At capacity, below the cap, and the grow fails: the oldest
+        // unswitched session goes, and the new one fits what is held.
+        let mut table = Vec::with_capacity(3);
+        table.push(session(1, 1, true));
+        table.push(session(2, 5, false));
+        table.push(session(3, 9, false));
+        let capacity = table.capacity();
+        assert!(table.len() < super::MAX_SESSIONS && table.len() == capacity);
+        assert!(room_for_session(&mut table, |_| false));
+        assert_eq!(table.len(), capacity - 1);
+        assert!(!table.iter().any(|s| s.client_pubkey[0] == 2), "the oldest unswitched goes");
+        table.push(session(4, 10, false));
+        assert_eq!(table.capacity(), capacity, "the new session took the freed place");
+
+        // The grow succeeds: nothing evicted.
+        assert!(room_for_session(&mut table, |v| v.try_reserve(1).is_ok()));
+        assert_eq!(table.len(), capacity);
+
+        // Nothing held and nothing to evict: no room, no session.
+        let mut empty: Vec<ClientSession> = Vec::new();
+        assert!(!room_for_session(&mut empty, |_| false));
+    }
+
+    #[test]
+    fn the_session_table_costs_what_it_says() {
+        // Host size of one session. On the ESP32 it is 56 B,
+        // aligned to 8 (measured 2026-12-04 from a T-Display build, a const
+        // array of the wrong length naming the size): 3,584 B for a
+        // full table of 64, in one vector, which grows from 32 to 64 places
+        // once it passes 32 sessions, fallibly (`room_for_session`).
+        let size = core::mem::size_of::<super::ClientSession>();
+        println!("ClientSession: {size} B on this host; {} B for {} sessions", size * super::MAX_SESSIONS, super::MAX_SESSIONS);
+        assert!(size <= 96, "{size}");
     }
 
     #[test]

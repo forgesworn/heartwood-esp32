@@ -711,6 +711,102 @@ on the M4, over its 2,097,152-byte slot: this widens the overflow #317
 already caused, while Heltec releases are paused. The cap of 16 is
 unchanged.
 
+Cap of 32 pairings per identity, and paged slot lists (2026-12-04, phase C,
+NOT YET BENCH-RUN; checklist section 49; wire contract and Sapwood's list in
+docs/2026-12-04-pairing-cap-32-and-paged-lists.md). `MAX_CONNECT_SLOTS`, the
+JSON codec's `MAX_SLOT_INDEX` and the record's `MAX_SLOTS` are one constant,
+32; the record stays version 1, so a table of at most 16 slots at indices
+below 16 is the bytes beta.42 writes. The growth gate is unchanged: through
+the real engine on the modelled T-Display (344 entries for pairing tables),
+one identity reaches 32 and three hold 50 between them (17/17/16) before
+`storage_full`; beside 32 on one identity a persona and a phone still fit,
+a cached picture does not (`what_the_real_gate_admits_at_the_cap_of_32`,
+`on_the_migrated_board_pairings_fill_to_the_cap`). Heap at 32 typical
+pairings, host 64-bit (`common/tests/pairing_heap.rs`): 14,365 B held (448 B
+a pairing); the save reserves the 4,356-byte record, `validate_slot_table`
+peaks at 192 B, `migrate_client_grants` at about 5.4 KB (a candidate per
+slot, even on a migrated table). `list_clients` takes an opt-in
+`params.from` (a slot index, 0 to 31; anything else, `null` included, is
+`invalid params.from: expected a slot index from 0 to 31`) and answers one
+page, `{"clients":[...],"next":N|null}`, slots in index order from `from`,
+filled to 8 KB of reply (`mgmt::LIST_CLIENTS_PAGE_BUDGET`), one slot at
+least; without `from` it answers exactly as before. The USB slot list takes
+`[master, from]` for the same page as a JSON object (older firmware reads
+only the master byte and answers its bare array, so a host tells them apart
+by shape); heartwoodd's Hard-mode `list_slots` walks it. Advertised as
+`list_clients_paged_v1`. Measured (`common/tests/list_clients_memory.rs`): 32
+typical pairings whole are 32,940 B, peaking at 95.7 KB through NIP-44; paged,
+5 pages, the worst 7,270 B at 19.3 KB; the largest slot the caps allow
+(64-byte label) is a 6,609-byte page at 16.9 KB. New and renamed slot
+labels are capped at 64 bytes (`policy::MAX_SLOT_LABEL_LEN`, at a character
+boundary): refused `label too long: at most 64 bytes` where the owner or
+operator typed it (`create_client`/`_v2`, `update_client`, USB 0x40/0x44
+before the card, Soft mode as HTTP 422), cut where an app named itself
+(`nostrconnect`, `connect` metadata; `policy::truncate_slot_label`), and cut
+again by the engine's create and rename as a backstop. A stored label of any
+length still loads, lists, exports and imports, and nothing rewrites it, so
+one of tens of KB still pages alone, and one over NIP-44's limit still stops
+the walk there. FIRMWARE_INFO and the device operator's full `get_status`
+carry `max_client_slots` (32; `mgmt::MAX_CLIENT_SLOTS_KEY`), in neither
+delegate shape; a host reads it, else the capability, else 16. The
+device-wide session table holds 64 (`MAX_SESSIONS`, was 32). A session holds
+only the persona its client switched in and a recency stamp (the unwired
+60-a-minute rate counter and its fields are gone): 56 B on the ESP32
+(measured from a T-Display build), 3,584 B full, one vector that grows by
+`try_reserve` (`room_for_session`; a stranger decides when, with a
+throwaway key per connect), and evicts into the capacity it holds when the
+grow fails. A full table evicts the least recently used session with no
+persona switched in (`session_to_evict`), and one with a persona only when
+every session has one: an evicted switched session's app is served as the
+master on its next request until it switches again, as after a reboot.
+heartwoodd passes a NACK's reason through (`BackendError::Refused`, HTTP
+422) instead of 500 `ESP32 sent NACK`, except the owner saying no: `denied`
+(provision, derive, network config) is 403 and a declined backup export 409,
+as a declined slot update and import always were. Downgrade: every release up to beta.43 holds 16. Those
+that read the record quarantine an identity whose table holds more than 16
+slots or any index of 16 or more (record or JSON alike; pinned against a
+hand copy of the old rule,
+`the_cap_16_firmware_quarantines_a_table_past_sixteen_and_the_pairings_return_on_upgrade`),
+as does beta.13 onwards before the record; beta.12 and older read it as no
+table and overwrite it at the next pairing. A quarantined table returns on
+re-upgrade unless a backup is restored on the old firmware first: that runs
+`recover_pairings_for_backup_restore`, which empties it after the hold, and
+the pairings past 16 are gone. Revoking down to 16 is not enough while a
+pairing holds index 16 or more. Such firmware answers a backup with any
+pairing at index 16 or more as code 1 (`Malformed`): every exported slot is
+extended (`g4`), whose reader refuses the index while parsing (read from the
+old code; the test pins the shape and the rule, not the old parser).
+heartwoodd before this refuses a Soft keyfile with an extended slot at index
+16 or more, failing the whole unlock. A backup export is still one
+32,768-byte frame for every identity, now with 64 bytes spare for
+heartwoodd's `created_at` (`backup::EXPORT_IMPORT_MARGIN`): 32 typical
+pairings on one identity fit, about 36 over three (30 persona-bound family
+apps). The board sizes it before the card by counting a borrowing,
+secret-redacted `backup::ExportView` (`export_len`: the view with no tables,
+then one slot at a time in a scratch buffer, through the same `Vec<u8>`
+writer, since a counting writer of its own cost about 6 KB of image), never
+by building it, and refuses `backup too large for one frame` before any
+hold: 5.6 KB peak at the family target (17/17/16, 53,002 B) against 130 KB
+with a 64 KB block for building it whole (`common/tests/backup_export_memory.rs`,
+the family fixture of the backup-chunks design). The count adds each slot's
+label and method names at their escaped length (`policy::slot_json_floor`;
+a control byte is six bytes as `\u00XX`) before writing the slot, and stops
+with a lower bound once the frame is passed, so an uncapped stored label is
+never copied for it (40,000 bytes, or 20,000 control bytes: under 5 KB
+peak). The `list_clients` and USB slot list counters stop on the same floor,
+answering `too large` with "at least <n> bytes". A fitting export is written once into one
+buffer reserved fallibly at its counted length plus the frame
+(`backup::encode_export`) and framed in place, NACK `low memory` if there is
+no block; a chunked backup is not built. A pairing request that may change
+slot authority clones its identity's whole table first
+(`snapshot_slot_state`, infallible; only when
+`request_may_mutate_slot_state` says so, and every management mutation):
+14,365 B in 129 blocks at 32 typical pairings on the host, the largest the
+table vector (10,752 B, 336 B a slot), a known peak; a bounded alternative
+would need an error path at a dozen call sites. Image: T-Display
++5,232 B against `origin/main` `4805b5b` (2,321,744 to 2,326,976 of
+3,145,728, M4 release builds of the merged tree); Heltec not built (paused).
+
 Next: bench the note locker (checklist section 13) and the remaining hardware verification of the encrypted-at-rest flows (USB auto-unlock and Hard-mode signing passed on real hardware 2026-08-13; see docs/HARDWARE-TEST-CHECKLIST.md section 7), the 2026-08-14 fixes and features (checklist section 8, not yet bench-run), and the Soft-mode approval path (fixed 2026-08-08: approvals were re-queued and the signed envelope dropped). Task watchdog landed 2026-08-08 (60 s, panic → crash crumb, fed by every blocking loop). JTAG disable is deliberately excluded — it requires eFuse burning, which permanently locks the chip (see docs/memory/feedback_no_efuse.md); physical security is the model. Sapwood tier badge/unlock/approvals/backup UI is in the sapwood repo.
 
 ## Build & flash

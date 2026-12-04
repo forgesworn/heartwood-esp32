@@ -569,7 +569,14 @@ fn build_client_labels(
         let slot = master.get("slot").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
         let slots = match backend.list_slots(slot) {
             Ok(s) => s,
-            Err(_) => continue,
+            // Said, not swallowed: a board whose list one frame cannot carry
+            // (an older firmware past about 30 pairings answers `slot list
+            // too large`) would otherwise leave every client unnamed with
+            // no hint why.
+            Err(e) => {
+                log::warn!("client labels for master slot {slot} unavailable: {e}");
+                continue;
+            }
         };
         let arr = match slots.as_array() {
             Some(a) => a,

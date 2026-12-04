@@ -6,7 +6,7 @@ use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use zeroize::Zeroize;
 
 use heartwood_common::backup::{
-    BackupMaster, BackupPayload, ImportRefusal, BACKUP_NACK_DECLINED,
+    BackupMaster, BackupPayload, ExportEncodeError, ExportMaster, ExportView, ImportRefusal, BACKUP_NACK_DECLINED,
 };
 use heartwood_common::hex::hex_encode;
 use heartwood_common::types::{
@@ -86,6 +86,35 @@ pub fn handle_export(
         }
     };
 
+    // Sized before the card, so an export one frame cannot carry is refused
+    // before anyone holds the button for it. A count, not a build: nothing
+    // the size of the export is allocated to learn that it is too large.
+    let metadata = export_metadata(loaded_masters);
+    let masters = export_masters(&metadata, policy_engine);
+    let bridge_present = session::read_bridge_secret(nvs).map(|mut secret| secret.zeroize()).is_some();
+    let placeholder = if bridge_present { "0".repeat(64) } else { String::new() };
+    let counted = heartwood_common::backup::export_len(&ExportView {
+        device_id: &placeholder,
+        masters: &masters,
+        bridge_secret: &placeholder,
+        note_inventory: &note_inventory,
+        note_inventory_unreadable: unreadable_notes as u32,
+        redacted: true,
+    });
+    let counted = match counted {
+        Ok(len) if heartwood_common::backup::export_fits_one_frame(len) => len,
+        Ok(len) => {
+            log::warn!("Backup export: {len} bytes, over one frame; refused before the card");
+            refuse(usb, display, heartwood_common::backup::EXPORT_TOO_LARGE, "Backup too large\nfor one frame");
+            return;
+        }
+        Err(e) => {
+            log::error!("Backup export could not be sized: {e:?}");
+            refuse(usb, display, b"export failed on the board", "Backup export\nfailed");
+            return;
+        }
+    };
+
     let result = crate::approval::run_approval_loop(
         display,
         buttons,
@@ -102,24 +131,6 @@ pub fn handle_export(
         return;
     }
 
-    // Collect master metadata + unredacted slots.
-    let mut masters = Vec::new();
-    for m in loaded_masters {
-        let pubkey_hex = hex_encode(&m.pubkey);
-        // Without the owner mark (spec 5.2): an older firmware's import
-        // refuses the whole backup over one name it does not know.
-        let slots = policy_engine.exported_slots(m.slot);
-
-        masters.push(BackupMaster {
-            slot: m.slot,
-            label: m.label.clone(),
-            mode: m.mode as u8,
-            derivation_version: m.derivation_version,
-            pubkey: pubkey_hex,
-            connection_slots: slots,
-        });
-    }
-
     // Read bridge secret for the device_id fingerprint and backup payload.
     let bridge_secret = session::read_bridge_secret(nvs);
 
@@ -132,30 +143,42 @@ pub fn handle_export(
         None => String::new(),
     };
 
-    let bridge_hex = bridge_secret
-        .map(|s| hex_encode(&s))
+    let mut bridge_hex = bridge_secret
+        .map(|mut s| {
+            let hex = hex_encode(&s);
+            s.zeroize();
+            hex
+        })
         .unwrap_or_default();
 
     // created_at = 0; heartwoodd sets the real timestamp on the Pi side.
-    let payload = BackupPayload {
-        created_at: 0,
-        device_id,
-        masters,
-        bridge_secret: bridge_hex,
-        note_inventory: Some(heartwood_common::backup::NoteInventory::Entries(
-            note_inventory,
-        )),
-        // Carried in the FILE, not only in the log above: an export taken on
-        // a locked board would otherwise be byte-identical to one taken on an
-        // empty locker, and "I could not see N of them" is a different
-        // statement from "there were none".
-        note_inventory_unreadable: unreadable_notes as u32,
-    };
+    // Written straight from the tables into one buffer reserved fallibly at
+    // the counted length plus the frame (`backup::encode_export`), then
+    // framed in place: no clone of any table, no second copy for the frame.
+    let encoded = heartwood_common::backup::encode_export(
+        &ExportView {
+            device_id: &device_id,
+            masters: &masters,
+            bridge_secret: &bridge_hex,
+            note_inventory: &note_inventory,
+            // Carried in the FILE, not only in the log above: an export
+            // taken on a locked board would otherwise be byte-identical to
+            // one taken on an empty locker, and "I could not see N of them"
+            // is a different statement from "there were none".
+            note_inventory_unreadable: unreadable_notes as u32,
+            redacted: false,
+        },
+        counted,
+    );
+    bridge_hex.zeroize();
 
-    match serde_json::to_vec(&payload) {
+    match encoded {
         Ok(json) => {
-            log::info!("Backup export: {} masters, {} bytes", payload.masters.len(), json.len());
-            protocol::write_frame(usb, FRAME_TYPE_BACKUP_EXPORT_RESPONSE, &json);
+            if json.len() != counted {
+                log::warn!("Backup export: {} bytes against {counted} counted", json.len());
+            }
+            log::info!("Backup export: {} masters, {} bytes", masters.len(), json.len());
+            protocol::write_owned_frame(usb, FRAME_TYPE_BACKUP_EXPORT_RESPONSE, json);
             // Repaint, or the OLED is left on the approval card forever: the
             // operator sees "approved" and nothing else, reads the device as
             // hung, and reaches for the power. handle_import has always closed
@@ -163,13 +186,49 @@ pub fn handle_export(
             crate::oled::show_change_done(display, "Backup exported", &summary);
             esp_idf_hal::delay::FreeRtos::delay_ms(1200);
         }
-        Err(e) => {
-            log::error!("Backup export serialisation failed: {e}");
-            protocol::write_frame(usb, FRAME_TYPE_NACK, b"export failed on the board");
-            crate::oled::show_error(display, "Backup export\nfailed");
-            esp_idf_hal::delay::FreeRtos::delay_ms(1500);
+        // A backstop: the count before the card refuses these already.
+        Err(ExportEncodeError::TooLarge) => {
+            log::warn!("Backup export: over one frame after the hold; refused");
+            refuse(usb, display, heartwood_common::backup::EXPORT_TOO_LARGE, "Backup too large\nfor one frame");
+        }
+        Err(ExportEncodeError::LowMemory) => {
+            log::warn!("Backup export: no {counted}-byte block; refused");
+            refuse(usb, display, b"low memory", "Backup export\nlow memory");
+        }
+        Err(ExportEncodeError::Encode) => {
+            log::error!("Backup export serialisation failed");
+            refuse(usb, display, b"export failed on the board", "Backup export\nfailed");
         }
     }
+}
+
+/// Every loaded master's metadata for an export, its public key as hex.
+fn export_metadata(loaded_masters: &[LoadedMaster]) -> Vec<(&LoadedMaster, String)> {
+    loaded_masters.iter().map(|m| (m, hex_encode(&m.pubkey))).collect()
+}
+
+/// The export's masters, each borrowing its pairing table from the engine.
+fn export_masters<'a>(
+    metadata: &'a [(&'a LoadedMaster, String)],
+    policy_engine: &'a PolicyEngine,
+) -> Vec<ExportMaster<'a>> {
+    metadata
+        .iter()
+        .map(|(m, pubkey)| ExportMaster {
+            slot: m.slot,
+            label: &m.label,
+            mode: m.mode as u8,
+            derivation_version: m.derivation_version,
+            pubkey,
+            table: policy_engine.list_slots(m.slot),
+        })
+        .collect()
+}
+
+fn refuse(usb: &mut SerialPort<'_>, display: &mut crate::oled::Display<'_>, reason: &[u8], screen: &str) {
+    protocol::write_frame(usb, FRAME_TYPE_NACK, reason);
+    crate::oled::show_error(display, screen);
+    esp_idf_hal::delay::FreeRtos::delay_ms(1500);
 }
 
 /// Handle BACKUP_IMPORT_REQUEST (0x52).
@@ -257,9 +316,10 @@ pub fn handle_import(
     let mut masters = backup.masters;
     let mut signing_stripped = 0usize;
     for bm in &mut masters {
-        if bm.connection_slots.len() > 16 {
+        let cap = heartwood_common::policy::MAX_CONNECT_SLOTS as usize;
+        if bm.connection_slots.len() > cap {
             log::warn!(
-                "Backup import refused: {} slots for one master exceeds the 16-slot capacity",
+                "Backup import refused: {} slots for one master exceeds the {cap}-slot capacity",
                 bm.connection_slots.len()
             );
             protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &ImportRefusal::TooManySlots.response());

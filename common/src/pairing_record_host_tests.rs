@@ -136,10 +136,12 @@ fn corpus() -> Vec<Vec<ConnectSlot>> {
         vec![typical(0)],
         (0..6).map(typical).collect(),
         (0..16).map(typical).collect(),
+        (0..32).map(typical).collect(),
         migrated(vec![legacy_unmigrated(3)]),
         migrated(vec![legacy_unmigrated(0), fresh(5)]),
         vec![kitchen_sink(7)],
         vec![at_the_caps(15), typical(2)],
+        vec![at_the_caps(31), typical(16)],
     ]
 }
 
@@ -571,7 +573,7 @@ fn the_header_is_checked() {
     raw.count = 2;
     refused(&raw, DecodeError::Truncated, "count larger than the slots present");
     let (mut raw, _) = Raw::base();
-    raw.count = 17;
+    raw.count = 33;
     refused(&raw, DecodeError::TooManySlots, "count over the cap");
     assert_eq!(decode(&[MAGIC, VERSION, 0]).err(), Some(DecodeError::Truncated));
 }
@@ -746,8 +748,11 @@ fn the_snapshot_is_checked_as_its_own_decoder_checks_it() {
 #[test]
 fn slot_codec_invariants_are_enforced() {
     let (mut raw, _) = Raw::base();
-    raw.index = 16;
+    raw.index = 32;
     refused(&raw, DecodeError::SlotIndex, "slot index out of range");
+    let (mut raw, _) = Raw::base();
+    raw.index = 31;
+    assert!(decode(&raw.bytes()).is_ok(), "the highest index under the cap of 32");
     let (mut raw, _) = Raw::base();
     raw.label = vec![0xC3];
     raw.label_len = leb(1);
@@ -814,4 +819,29 @@ fn a_stored_table_is_compared_in_its_own_format() {
     assert!(!slot_table_unsaved(Some(b"[]"), &[]));
     assert!(!slot_table_unsaved(None, &[]));
     assert!(slot_table_unsaved(Some(b"garbage"), &table));
+}
+
+#[test]
+fn a_stored_label_past_the_cap_still_loads_lists_and_imports() {
+    // The 64-byte cap (`policy::MAX_SLOT_LABEL_LEN`) is a creation and
+    // rename rule only. A table older firmware stored with a 200-byte label
+    // still decodes from the record and from JSON, validates, lists and
+    // passes a restore's checks, unchanged.
+    use crate::policy::{sanitise_imported_slot, validate_slot_table, MAX_SLOT_LABEL_LEN};
+    let mut slot = typical(3);
+    slot.label = "z".repeat(200);
+    assert!(slot.label.len() > MAX_SLOT_LABEL_LEN);
+    let table = vec![typical(0), slot.clone()];
+    let record = encode(&table, usize::MAX).unwrap();
+    let decoded = decode(&record).unwrap();
+    assert_eq!(decoded[1].label, slot.label);
+    assert_eq!(validate_slot_table(&decoded), Ok(()));
+    let json = serde_json::to_vec(&table).unwrap();
+    let read: Vec<ConnectSlot> = serde_json::from_slice(&json).unwrap();
+    assert_eq!(read[1].label, slot.label);
+    let mut imported = slot.clone();
+    assert!(sanitise_imported_slot(&mut imported).is_ok());
+    assert_eq!(imported.label, slot.label);
+    let listed = crate::mgmt::encode_list_clients_page("1", &decoded, 0).unwrap();
+    assert!(listed.contains(&slot.label));
 }

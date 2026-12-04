@@ -810,9 +810,14 @@ pub trait HeapRoom {
 
 /// Room the board wants before it accepts an import's BEGIN: about half the
 /// declared bytes (staged tables are 0.41 to 0.49 of the records' JSON,
-/// measured in `tests/backup_memory.rs`, since signing and kind lists are
-/// stripped), plus this. An estimate, not bench-run.
-pub const IMPORT_ADMISSION_RESERVE: usize = 16 * 1024;
+/// measured in `tests/backup_memory.rs` on a 64-bit host, less on the
+/// board's 32-bit one, since signing and kind lists are stripped), plus
+/// this, for one import chunk's frame and a record's parse. The firmware's
+/// [`HeapRoom`] keeps its own floor for everything else on top, so this is
+/// not a second margin for that. At the family target (about 46 KB of
+/// records) BEGIN asks for about 27 KB, and with the firmware's 12 KiB floor
+/// wants about 39 KB free. An estimate, not bench-run.
+pub const IMPORT_ADMISSION_RESERVE: usize = 4 * 1024;
 
 /// What BEGIN asks [`HeapRoom::room_for`] for, for `declared_bytes` of
 /// records.

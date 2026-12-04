@@ -3767,17 +3767,30 @@ fn a_restore_over_a_quarantined_table_beside_the_credential_never_brings_back_th
                 for boot in 0..2 {
                     let reloaded = reload_three(&mut nvs);
                     assert_no_default_pairing(&reloaded, &format!("{when}, boot {boot}"));
+                    let mut erased = 0;
                     for m in [1usize, 2] {
                         let got = reloaded.list_slots(m as u8);
+                        if tables_identical(got, &old[m]) || tables_identical(got, &new[m]) {
+                            continue;
+                        }
                         // With no room for a second copy a table is erased
                         // before its rewrite (`nvs::ReplaceBlob`), so a cut
-                        // there leaves it empty, as every save on a full
-                        // partition does; never the legacy pairing.
-                        let erased = headroom == Some(0) && got.is_empty();
+                        // between the two leaves it empty, as any save on a
+                        // full partition would; never the legacy pairing.
+                        // Only a real cut does it (the answer is then 9,
+                        // never "back as it was"), and only to the one
+                        // table being rewritten when the power went.
                         assert!(
-                            tables_identical(got, &old[m]) || tables_identical(got, &new[m]) || erased,
-                            "{when}, boot {boot}, master {m}"
+                            headroom == Some(0) && got.is_empty() && outcome == BackupApply::StorageFault,
+                            "{when}, boot {boot}, master {m}: {outcome:?}"
                         );
+                        erased += 1;
+                    }
+                    assert!(erased <= 1, "{when}, boot {boot}: {erased} tables erased");
+                    if outcome == BackupApply::StorageFailed {
+                        for m in [1usize, 2] {
+                            assert!(tables_identical(reloaded.list_slots(m as u8), &old[m]), "{when}: code 8, master {m}");
+                        }
                     }
                     if reloaded.storage_ready(0) {
                         let got = reloaded.list_slots(0);

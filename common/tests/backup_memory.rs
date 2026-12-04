@@ -261,8 +261,8 @@ fn inventory() -> Vec<NoteInventoryEntry> {
         .collect()
 }
 
-const DEVICE_ID: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
-const BRIDGE: &str = "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef";
+const DEVICE_ID: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"; // pragma: allow-secret
+const BRIDGE: &str = "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef"; // pragma: allow-secret
 
 fn master_pubkey(m: usize) -> String {
     hex_encode(&key(m as u8, 0xaa))

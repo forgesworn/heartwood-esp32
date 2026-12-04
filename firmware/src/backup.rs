@@ -558,6 +558,7 @@ fn write_import_reply(usb: &mut SerialPort<'_>, reply: stream::ImportReply) {
 /// as declared (records, bytes, SHA-256), and in the one-frame import's
 /// shape. Then the same checks, RESTORE card and apply as 0x52
 /// (`restore_staged`), answering 0x53. The session ends either way.
+#[allow(clippy::too_many_arguments)]
 pub fn handle_import_commit(
     usb: &mut SerialPort<'_>,
     payload: &[u8],

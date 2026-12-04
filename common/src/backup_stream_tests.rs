@@ -762,13 +762,14 @@ fn an_import_session_binds_its_chunks_and_commits_once() {
 }
 
 /// The bench driver's library (`scripts/lib/backup-stream.mjs`) is tested
-/// against this codec's own bytes: an export stream walked in small chunks,
-/// its manifest and the v1 payload it rebuilds to, and the import stream
-/// and chunks a host sends for that payload. Regenerate with
+/// against this codec's own bytes (`common/tests/fixtures/backup-stream.json`,
+/// beside the other fixtures the Node bench library reads): an export stream
+/// walked in small chunks, its manifest and the v1 payload it rebuilds to,
+/// and the import stream and chunks a host sends for that payload. Regenerate with
 /// `HEARTWOOD_WRITE_FIXTURES=1` after a deliberate wire change.
 #[test]
 fn the_script_fixture_is_this_codecs_output() {
-    const PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/lib/fixtures/backup-stream.json");
+    const PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/backup-stream.json");
     const BUDGET: usize = 600;
     let b = board(&[3, 1]);
     let masters = b.masters();
@@ -810,6 +811,6 @@ fn the_script_fixture_is_this_codecs_output() {
     if std::env::var_os("HEARTWOOD_WRITE_FIXTURES").is_some() {
         std::fs::write(PATH, &text).unwrap();
     }
-    let on_disk = std::fs::read_to_string(PATH).expect("scripts/lib/fixtures/backup-stream.json");
+    let on_disk = std::fs::read_to_string(PATH).expect("common/tests/fixtures/backup-stream.json");
     assert_eq!(on_disk, text, "the script fixture is stale: regenerate it with HEARTWOOD_WRITE_FIXTURES=1");
 }

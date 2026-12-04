@@ -20,7 +20,7 @@ import {
 } from './backup-stream.mjs'
 
 // Written by common/src/backup_stream_tests.rs from the firmware's codec.
-const fixture = JSON.parse(readFileSync(new URL('./fixtures/backup-stream.json', import.meta.url), 'utf8'))
+const fixture = JSON.parse(readFileSync(new URL('../../common/tests/fixtures/backup-stream.json', import.meta.url), 'utf8'))
 const hex = (h) => Buffer.from(h, 'hex')
 const payload = JSON.parse(fixture.export.payload_json)
 const manifestOf = (m) => ({ records: m.records, bytes: m.bytes, sha256: hex(m.sha256) })

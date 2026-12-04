@@ -1147,6 +1147,12 @@ fn main() {
                 Some(f) => {
                     // A frame arrived — mark activity and ensure the display is on.
                     last_activity = Instant::now();
+                    // A backup session idle past its 30 s ends before this
+                    // frame is served, however long the last handler held
+                    // the loop (the idle tick below never ran meanwhile).
+                    if backup_sessions.expire(backup::now_ms()) {
+                        log::info!("Backup transfer idle; session ended");
+                    }
                     if !display_on {
                         oled::wake_display(&mut display);
                         display_on = true;

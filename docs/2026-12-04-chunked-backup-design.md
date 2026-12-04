@@ -646,10 +646,15 @@ All recommendations accepted:
   inventory. The board shape-checks it for the log and drops it, as the one
   frame does; the restore never reads it.
 - **Every staging step asks the heap first** (`backup_stream::HeapRoom`):
-  BEGIN asks for half the declared bytes plus 16 KiB, each identity's table
+  BEGIN asks for half the declared bytes plus 4 KiB (one chunk and a
+  parse), each identity's table
   is reserved fallibly at its declared count, and every record's parse asks
   for twice its JSON. The firmware's answer (`backup.rs` `BoardHeap`) wants
   12 KiB free beside the step and a largest block for it (capped at 16 KiB).
+  At the family target (about 46 KB of records) BEGIN so wants about 39 KB
+  free, against the roughly 60 KB section 2 estimates for the owner's
+  T-Display at the family target; a live secondary session may take that
+  below it, and the import is then refused code 11 with nothing changed.
   serde's own allocations inside a parse remain infallible. Figures not
   bench-run.
 - **Both transfer kinds hold off the secondary and home-return dials** in
@@ -715,16 +720,18 @@ remain estimates.
 - heartwoodd: the walk against a board built from common's codec
   (`backend/backup_stream_tests.rs`).
 - scripts: `scripts/lib/backup-stream.test.mjs` against
-  `scripts/lib/fixtures/backup-stream.json`, which a Rust test writes from the
+  `common/tests/fixtures/backup-stream.json`, which a Rust test writes from the
   codec and checks is current.
 - T-Display release image on the M4: 2,349,536 bytes, against 2,326,624 for
-  phase C's head built the same way (+22,912). Heltec images not built (D9).
+  phase C's head (170cbca) built the same way (+22,912). The delta includes
+  phase C's own escaped-floor fix, carried on this branch ahead of the
+  rebase. Heltec images not built (D9).
 
 ### 13.5 Compatibility as tested
 
 | Host | Board | Tested in |
 | --- | --- | --- |
-| old host (0x50 empty, 0x52) | new | one-frame paths unchanged in shape: the 0x52 import runs `stage_one_frame_import` then the shared commit (`backup_stream_tests.rs`, heartwoodd's fake board) |
+| old host (0x50 empty, 0x52) | new | not host-tested end to end: the firmware's one-frame arms are compiled, not run. Their shared halves are: `stage_one_frame_import` and `plan_restore` (`backup_stream_tests.rs`, heartwoodd's fake board), the apply (`firmware_policy_host_tests.rs`). Bench: checklist section 50 step 4 |
 | new heartwoodd | old (no capability) | export takes 0x51 as complete; import sends 0x52 when it fits and refuses by name when it does not, sending nothing (`backend/backup_stream_tests.rs`) |
 | new heartwoodd | new | stream both ways, value-equal to the one frame (same) |
 | bench driver | new | `scripts/backup-stream.mjs`, checklist section 50 |
@@ -757,7 +764,11 @@ Sapwood follows the same contract as heartwoodd (`heartwoodd/src/backend/backup_
 
 - Nothing is bench-run (checklist section 50).
 - The image grew 22.9 KB on the T-Display, above the 8 to 14 KB estimate.
-- The heap thresholds (16 KiB admission reserve, 12 KiB floor) are unbenched.
+- The heap thresholds (4 KiB admission reserve, 12 KiB floor) are unbenched.
+- On a full partition, where a table is erased before it is rewritten, a
+  power cut mid-restore can leave the identity being rewritten with no
+  pairings (neither old nor new; never the legacy pairing), answered code 9.
+  The host sweep allows exactly that and nothing else.
 - Heltec V4 is out of scope (owner decision 5); its image is not built.
 - Sapwood is a follow-up in its own repository.
 

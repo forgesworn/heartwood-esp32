@@ -608,7 +608,7 @@ documentation.
   load and entries whose master is not loaded both count.
 - **Trim scope** (narrowed by the review, 7.9). A rolled-back restore
   clears exactly the chunks it wrote (`clear_restored`, from the count's
-  chunk to the last addition's). The boot trim (after the fail-closed
+  chunk to the last one that holds what it wrote, none if it wrote none). The boot trim (after the fail-closed
   recovery loop, best-effort, logged) cuts back only the chunk the count
   ends inside, does nothing with no `pcnt`, and nothing while a removal
   journal is pending or the registry is still in the legacy layout. A
@@ -798,14 +798,15 @@ top of the chunked backup's contract (chunked design 13.6):
 
 - Nothing is bench-run (checklist section 51), including the time to
   re-derive 64 personas after the hold on a T-Display.
-- Images (M4 release builds at the final source): T-Display 2,372,384
-  bytes against 2,354,704 at 6569060 (+17,680), 773,344 spare of
-  3,145,728; C6 2,311,792 bytes, 833,936 spare of its 3 MB slot (no
-  baseline built). Heltec V3 2,140,256 bytes, 43,104 over its 2 MB slot
-  (no baseline built).
-- Heltec V4 (M4 builds only, which run about 30 KB above CI's figures):
-  6569060 is already 2,126,704 bytes, 29,552 over the 2 MB slot, and this
-  branch is 2,141,872 (+15,168). A `backup-personas` feature off on the
+- Images (M4 release builds): T-Display, after the review fixes,
+  2,375,408 bytes against 2,354,704 at 6569060 (+20,704), 770,320 spare of
+  3,145,728 (before them 2,372,384, +17,680). Measured before the review
+  fixes only, so a few hundred bytes low now: C6 2,311,792 bytes, 833,936
+  spare of its 3 MB slot (no baseline built); Heltec V3 2,140,256 bytes,
+  43,104 over its 2 MB slot (no baseline built).
+- Heltec V4 (M4 builds only, which run about 30 KB above CI's figures,
+  before the review fixes): 6569060 is already 2,126,704 bytes, 29,552
+  over the 2 MB slot, and this branch was 2,141,872 (+15,168). A `backup-personas` feature off on the
   Heltec would not make it fit, so none was added; Heltec builds stay out
   of CI and releases as before.
 - Sapwood support is a follow-up in its own repository (7.7).
@@ -823,11 +824,15 @@ top of the chunked backup's contract (chunked design 13.6):
    `pcnt` = 0 in place before its first chunk; the boot trim does nothing
    with no `pcnt` and cuts back only the chunk the count ends inside; only
    a rollback removes whole chunks, and only those it wrote
-   (`chunk_index(base)..=chunk_index(total - 1)`). Host tests: both chains
+   (`chunk_index(base)` up to the last chunk that holds its write, none if
+   the `pcnt` = 0 write or the first chunk failed). Host tests: both chains
    over repeated boots (`pcnt` removed; `pc0` damaged with later chunks
-   intact) leave every chunk byte for byte as it was. Like `add`, a restore
-   over a missing `pcnt` starts chunk 0 afresh, so what it overwrites is
-   what the next `add` would overwrite.
+   intact) leave every chunk byte for byte as it was; a restore that fails
+   at its first count write, its first chunk or its second leaves every
+   chunk it did not write byte for byte; ordinary adds up to the cap, and a
+   later restore, over a stale chunk past the count load exactly what they
+   should. Like `add`, a restore over a missing `pcnt` starts chunk 0
+   afresh, so what it overwrites is what the next `add` would overwrite.
 2. **Code 13 offers the way on**: its words end "restore without personas"
    (common, heartwoodd, the bench library).
 3. **No press-free oracle**: the re-derivation runs after the hold
@@ -841,10 +846,16 @@ top of the chunked backup's contract (chunked design 13.6):
    (`persona_count: null`, `personas_unreadable: true`,
    `persona_lists_unreadable`), not as zero.
 7. **The JavaScript reader matches Rust's** (`validate_purpose`, `name:
-   null`), graded against a fixture both suites read.
+   null`), graded against a fixture both suites read (values and shapes:
+   wrong types, missing fields, extra keys, non-object entries; no
+   key-shaped literal in it). One gap is inherent: `JSON.parse` reads
+   `"index": 1.0` as 1, which serde refuses for a `u32`; no writer emits
+   it.
 8. **Export skips entries a restore would refuse**, counting them
    unreadable.
-9. **One tree root per identity** during the check.
+9. **One tree root per identity** during the check, in a list sized once
+   (never reallocated, so no copy of a root is left behind) and zeroised
+   when it drops.
 10. **A double fault keeps the registry new.** When a table apply fails and
     its rollback fails too (`BackupApply::StorageFault`, code 9), a restored
     table may be the one on flash and bound to the restored personas, so

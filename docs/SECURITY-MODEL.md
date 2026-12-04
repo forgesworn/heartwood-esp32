@@ -1395,15 +1395,25 @@ is always a press on the board, whichever way the request arrives:
   backup, and the cable, under "USB is physical"); nothing is published,
   and the board still never signs a persona in to a relay. The file never
   holds a derived private key, nor the master secret the purposes need. A
-  restore never trusts the file's keys: before the card the board
+  restore never trusts the file's keys, and the check is not a free
+  oracle: before the card the board looks only at counts and at which keys
+  it already serves (PROVISION_LIST's answer anyway), raises the RESTORE
+  card on the declared additions, and only after the owner's hold
   re-derives every carried persona under its own identity, in that
-  identity's mode, and refuses the whole restore (code 12) if one does not
-  match, zeroising what it derived; it then adds only the personas it does
-  not already hold (its own labels stand), and the RESTORE card names how
-  many. The additions are written past the registry count and committed by
-  one count write before any pairing table; a failed table write puts the
-  count back. A restore with no card adds nothing. The one-frame paths
-  carry no personas, as before.
+  identity's mode (one tree root per identity, zeroised), refusing the
+  whole restore (code 12) with nothing written if one does not match or
+  the identity is locked. Run before the card, as first built, any USB
+  host could have learnt with no press whether an arbitrary key was a
+  persona of this board's identity, including a persona the registry no
+  longer lists; moved after the hold on 2026-12-04. The board adds only
+  the personas it does not already hold (its own labels stand). The
+  additions are written past the registry count and committed by one
+  count write before any pairing table; a failed table write puts the
+  count back, unless the tables' own rollback also failed (code 9), when
+  the personas stay so that a restored table on flash is not left deaf.
+  A restore with no card adds nothing and derives nothing. A per-identity
+  delegate's `get_status` does not list the backup capabilities. The
+  one-frame paths carry no personas, as before.
 - **Legacy NIP-04 is a decryption oracle for weak crypto.** Permitting the
   legacy `nip04_decrypt` method in a slot policy makes the device a decryption
   oracle for AES-256-CBC — unauthenticated legacy encryption — so prefer the

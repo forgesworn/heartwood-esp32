@@ -4634,7 +4634,7 @@ and `largest_block` before and after each transfer.
    version 2."; FIRMWARE_INFO `capabilities` lists `backup_stream_v1` and
    `backup_personas_v1`, locked or not; in WiFi mode the operator's
    `get_status` lists both, and a delegate's `get_status` carries no new
-   key.
+   key and no `backup_*` capability.
 2. First, while the backup still fits one frame (a few pairings, a few
    personas): `export --compare`. Expected: "BEGIN: version 2", then the
    one-frame export's hold, and "The streamed export equals the one-frame
@@ -4649,8 +4649,9 @@ and `largest_block` before and after each transfer.
    identities in the same modes, `import --in <file>`. Expected: the
    RESTORE card reads "Restore N slots? / and add 15 personas"; hold;
    PROVISION_LIST lists every persona with its label; a client paired to a
-   persona signs as it. Time from COMMIT to the card (the re-derivation of
-   every persona happens before it). In WiFi mode, a request to a restored
+   persona signs as it. Time from the hold to the answer (the
+   re-derivation of every persona happens after the hold, before the
+   writes). In WiFi mode, a request to a restored
    persona is answered without a reboot.
 4. Restore again onto the same board. Expected: no persona added; the card
    is the pairings' alone ("Restore N slots? / Renew app consent"); with no
@@ -4661,26 +4662,35 @@ and `largest_block` before and after each transfer.
 6. A mismatched mode: re-provision identity 0's same 32-byte secret under
    the other mode (bunker against a tree mode: the master's pubkey is the
    stored secret's in every mode, but the personas differ). Confirm
-   PROVISION_LIST shows the same npub as before, then restore. Expected: refused before any card, code 12, "backup holds a
-   persona this board's identity does not derive; restore without
-   personas"; nothing changed. (A different master pubkey would be code 6
+   PROVISION_LIST shows the same npub as before, then restore. Expected:
+   the RESTORE card appears as for a good file (the check is after the
+   hold, so it answers nothing without a press); hold; "Restore refused /
+   Personas differ", code 12, "backup holds a persona this board's
+   identity does not derive; restore without personas"; nothing changed.
+   Declining the card instead answers code 7 and tells nothing. (A different master pubkey would be code 6
    instead.) Then `import --in <file> --without-personas`: the pairings
    restore, no persona added.
 7. Room: on a board holding enough personas that the file's would pass the
    cap (64 on the T-Display), restore. Expected: code 13 before any card,
-   nothing changed.
+   "board has no room for the backup's personas; restore without
+   personas", nothing changed; then `--without-personas` restores the
+   pairings.
 8. Locked board: with a PIN or vault set and the board locked, try the
    restore. Expected: the locked loop does not serve the stream frames
    (no BEGIN ACK); unlock, and it restores as step 3. (An identity still
-   locked inside the main loop would refuse code 12; that path is not
-   reachable on the bench and is not host-tested either, since the
-   re-derivation glue is firmware.)
+   locked inside the main loop would refuse code 12 after the hold; that
+   path is not reachable on the bench, and the glue is firmware, though
+   `verify_personas` refusing an identity that cannot derive is
+   host-tested.)
 9. Power cuts, timed by hand (record where each landed): pull the cable
    (USB power) during the "Restoring" screen after the hold, on a wiped
    board and on a board with a few personas. Expected after boot: the
    registry is either as before the restore or with every addition, never
-   some; the log shows the boot trim when it ran; FIRMWARE_INFO's `nvs`
-   free entries are not lower than after a clean restore.
+   some; the log shows the boot trim when it ran; every persona the board
+   held before is still listed with its label. A chunk wholly past the
+   count may stay on flash (the boot trim no longer removes one), so
+   FIRMWARE_INFO's `nvs` free entries may be a chunk lower than after a
+   clean restore; one ordinary derive afterwards must still succeed.
 10. A beta.45 board (or a board flashed with it): `info`, `export`,
     `import --in <file>` with a version 2 file. Expected: version 1 both
     ways, "N personas left out (the board does not list
@@ -4692,10 +4702,13 @@ and `largest_block` before and after each transfer.
 12. heartwoodd in Hard mode, if to hand: `POST /api/backup/export`, then
     `/api/backup/import` onto a wiped board. Expected: the answer carries
     `personas_left_out: 0`, each master's `persona_count`, and
-    `persona_registry_unreadable`; within about 5 s heartwoodd logs
+    `persona_lists_unreadable: 0`, `persona_registry_unreadable`; within
+    about 5 s heartwoodd logs
     "Subscribed to N new master pubkey(s)" and a request to a restored
     persona through it is answered without a restart.
-    `?without_personas=true` restores the pairings alone.
+    `?without_personas=true` restores the pairings alone, and the same
+    import run twice reads no identity list the second time (nothing new
+    to add; heartwoodd logs no "Subscribed").
 13. Delete every plaintext file and revoke the bench pairings and personas.
 
 On failure: record the step, the driver's output, `last_reset`,

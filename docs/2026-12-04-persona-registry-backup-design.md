@@ -482,10 +482,20 @@ Each recommendation of section 4 was taken, with one addition:
    failed slot apply puts the count back and trims, and boot trims too.
    After any cut each identity's registry is wholly old or wholly new, with
    no new journal.
-3. A check value that does not re-derive refuses the whole restore before
-   the card, code 12; the host offers "restore without personas".
+3. A check value that does not re-derive refuses the whole restore,
+   code 12; the host offers "restore without personas". Changed the same
+   day (owner, 2026-12-04, after the PR #327 review): the check runs after
+   the RESTORE card's hold and before any write, not before the card. Run
+   before the card, any USB host could ask "is this key a persona of this
+   board's identity?" and read the answer from code 12 with no press, an
+   oracle linking a persona to its identity (3.8). The card is now raised
+   on the declared additions; after the hold every carried persona is
+   re-derived, and a mismatch or a locked identity writes nothing and
+   answers 12.
 4. A registry cap or flash that cannot take the additions refuses before
-   the card, code 13.
+   the card, code 13 (it reveals only counts); the host offers "restore
+   without personas" here too, so a larger board's backup still restores
+   its pairings onto a smaller one.
 5. Personas travel only on the stream; the one-frame export and import stay
    byte-identical to beta.45.
 6. The pubkey is carried as the check value.
@@ -596,28 +606,35 @@ documentation.
 - **Unreadable count on export.** `H.personas_unreadable` is the stored
   `pcnt` less the entries exported, so entries in a chunk that does not
   load and entries whose master is not loaded both count.
-- **Trim scope.** `trim_past_count` runs after a rolled-back restore and at
-  boot (after the fail-closed recovery loop, best-effort, logged), and does
-  nothing while a removal journal is pending or the registry is still in
-  the legacy layout.
+- **Trim scope** (narrowed by the review, 7.9). A rolled-back restore
+  clears exactly the chunks it wrote (`clear_restored`, from the count's
+  chunk to the last addition's). The boot trim (after the fail-closed
+  recovery loop, best-effort, logged) cuts back only the chunk the count
+  ends inside, does nothing with no `pcnt`, and nothing while a removal
+  journal is pending or the registry is still in the legacy layout. A
+  chunk wholly past the count may stay: it is never loaded, and `add` or a
+  restore starts it afresh.
 - **Heap before the card.** The list of additions, and their places in
   `loaded_personas`, are reserved fallibly before the card (code 11 if the
   heap cannot), so nothing proportional to the backup is allocated
   infallibly and nothing can fail for want of heap after the commit.
 - **No `secp` context is passed**: re-derivation uses
-  `derive::persona_root` and `derive::derives_to` (the latter also requires
-  the derived index to be the requested one), which zeroise what they
-  derive. A locked master answers "does not derive", so a restore carrying
-  personas for a locked identity is refused code 12, not skipped.
+  `derive::persona_root` (once per identity, zeroised when the check ends)
+  and `derive::derives_to` (which also requires the derived index to be the
+  requested one). A locked master answers "does not derive", so a restore
+  carrying personas for a locked identity is refused code 12, not skipped.
+  Since the review the check runs after the hold (decision 3).
 - **heartwoodd** probes FIRMWARE_INFO before an export as well as an
   import (a beta.45 board answers `[0x02]` with its one-frame export), and
   reports what it left out rather than warning in a log only (7.4).
 
 ### 7.2 Wire as built
 
-- FIRMWARE_INFO `capabilities` and `get_status.capabilities`:
-  `["backup_stream_v1","backup_personas_v1"]`. Neither delegate reply
-  shape changes beyond that string.
+- FIRMWARE_INFO `capabilities` and the device operator's
+  `get_status.capabilities`: `["backup_stream_v1","backup_personas_v1"]`.
+  A per-identity delegate's `get_status.capabilities` carries no
+  `backup_*` entry (`at_rest_status::delegate_capability`): the cable's
+  backup is the owner's alone.
 - Export: 0x50 `[0x02]` answers 0x68 with version byte 2 (still 49 bytes);
   `[0x01]` is version 1 exactly as beta.45; anything else is the one frame.
 - Records, version 2: `H` gains `"personas_unreadable":u` (omitted when 0);
@@ -632,8 +649,13 @@ documentation.
   `persona_registry_unreadable`; v1 envelope unchanged. A `personas` value
   that is not an array of well-formed entries (at most 64) reads as
   unreadable, and `null` as absent.
-- 0x53 codes: 12 `PersonaMismatch`, 13 `PersonaRoom`. Code 8 or 9 for a
-  registry write that fails, as for the tables.
+- 0x53 codes: 12 `PersonaMismatch` (after the RESTORE card's hold, nothing
+  written), 13 `PersonaRoom` (before the card). Code 8 or 9 for a registry
+  write that fails, as for the tables.
+- Export: an entry whose purpose or label a restore would refuse (one
+  registered before purposes were validated, 2026-04-10) is not written
+  but counted in `personas_unreadable` (`backup::exportable_persona`), so
+  it cannot make the whole export refuse to import.
 - One-frame import: the board parses 0x52 through a mirror of the payload
   that skips `personas` (`OneFramePayload`), so a nested list costs
   serde's skip and nothing else, and is never restored.
@@ -655,7 +677,8 @@ would have asked:
 | 32 pairings, no personas | 15,646 | 17,340 | 17,340 |
 
 The old formula under-asked in two cases; the new one covers every case
-measured. The check before the card (plan and re-derivation) peaks at
+measured. The plan before the card and the re-derivation after the hold
+(measured together) peak at
 5,376 bytes for the family's 15 personas and 6,256 for 64 at the cap
 lengths. The one-frame import of the family file peaks at 33,674 bytes
 without personas, and 33,682 with 15 or with 192 escaped ones (serde's
@@ -666,17 +689,20 @@ Power cuts (`common/src/firmware_policy_host_tests.rs`, running the real
 `personas.rs` and `apply_backup_restore` over the NVS model): a cut after
 every write of the combined registry and table apply, from four starting
 registries (no count, empty, 3 entries, 14 so the additions cross a chunk),
-leaves the registry wholly old or wholly new and the tables old or new
-together with it, and the boot trim leaves nothing past the count; injected
+leaves the registry wholly old or wholly new, compared entry by entry in
+full, and the tables old or new together with it, and nothing past the
+count in the count's chunk; injected
 slot-apply and registry write failures put the count back; a restore of
 personas alone writes no table; the room check counts the cap and the
-tables' floor; the trim clears only what lies past the count. Two more
+tables' floor; the trim cuts back only the count's chunk. Two more
 sweeps cut inside the rollback (a slot apply that fails, then a cut after
 every later write, so inside the tables' rollback, the count's return and
 its trim) and inside the boot trim (a restore cut before its count, then a
 boot whose trim is cut after every write, then a second boot): the
-registry stays wholly old or wholly new, then nothing is left past the
-count.
+registry stays wholly old or wholly new, the count's chunk is clean, and an
+ordinary `add` afterwards lands after what the registry held. A double
+fault (7.9 item 10) and the two trim chains (7.9 item 1) have their own
+tests.
 
 ### 7.4 heartwoodd
 
@@ -685,13 +711,18 @@ count.
   41-byte BEGIN. Otherwise: `[0x01]` and the file without persona lists, by
   stream or one frame as before.
 - `POST /api/backup/import` answers, beside `ok` and `masters` (now with
-  each identity's `persona_count`), `personas_left_out` (readable personas
+  each identity's `persona_count`, `null` with `personas_unreadable: true`
+  when its list could not be read), `personas_left_out` (readable personas
   of matched identities not restored: asked for, or a board or tier that
-  cannot take them) and `persona_registry_unreadable` (from the file).
+  cannot take them), `persona_lists_unreadable` (matched identities whose
+  list could not be read) and `persona_registry_unreadable` (from the
+  file).
   `?without_personas=true` restores without them.
-- After a successful Hard-mode import the serial backend reads
-  PROVISION_LIST again on the port it already holds and keeps every key in
-  it; `signing_pubkeys` returns them and the relay loop's refresher, which
+- After a successful Hard-mode import that sent personas, at least one of
+  them not among the keys PROVISION_LIST last named
+  (`restore_may_add_keys`; the import route lists the board just before),
+  the serial backend reads PROVISION_LIST again on the port it already
+  holds and keeps every key in it; `signing_pubkeys` returns them and the relay loop's refresher, which
   polls it every 5 s, subscribes any it does not know. A failed read is a
   warning, not an error: the restore is done.
 - Soft mode keeps no persona registry: its restore reports every persona
@@ -708,7 +739,8 @@ count.
 | new heartwoodd, Soft | none | no personas | personas reported left out |
 
 The heartwoodd rows run against a mock board built from common's real
-stager, `plan_restore` and `check_personas`
+stager, `plan_restore`, `plan_personas` and `verify_personas`, with the
+card between them
 (`heartwoodd/src/backend/backup_stream_tests.rs`); the old-host rows are
 common's v1 tests and fixture, unchanged. The JavaScript codec is graded
 byte for byte against `common/tests/fixtures/backup-stream-v2.json`.
@@ -747,16 +779,25 @@ top of the chunked backup's contract (chunked design 13.6):
    them.
 5. Words for code 12, "backup holds a persona this board's identity does
    not derive; restore without personas", and code 13, "board has no room
-   for the backup's personas; nothing was changed". A refusal whose words
-   end in "restore without personas" is the cue to offer that restore:
-   the same file with every persona list dropped.
+   for the backup's personas; restore without personas". A refusal whose
+   words end in "restore without personas" is the cue to offer that
+   restore: the same file with every persona list dropped. Code 12 now
+   arrives after the owner has held the RESTORE card, code 13 before any
+   card.
+8. Read persona entries exactly as the board does: `wellFormedPersona` in
+   `scripts/lib/backup-stream.mjs` (the purpose rules of
+   `validate::validate_purpose` within 128 bytes, `name: null` as no
+   label), graded with the Rust reader against
+   `common/tests/fixtures/persona-entry-cases.json`.
+9. Report a persona list that cannot be read as unreadable, never as zero
+   personas.
 6. The restore preview (`matchBackup`) shows each identity's persona count.
 7. Nothing changes on the one-frame path.
 
 ### 7.8 Open
 
 - Nothing is bench-run (checklist section 51), including the time to
-  re-derive 64 personas before the card on a T-Display.
+  re-derive 64 personas after the hold on a T-Display.
 - Images (M4 release builds at the final source): T-Display 2,372,384
   bytes against 2,354,704 at 6569060 (+17,680), 773,344 spare of
   3,145,728; C6 2,311,792 bytes, 833,936 spare of its 3 MB slot (no
@@ -771,3 +812,46 @@ top of the chunked backup's contract (chunked design 13.6):
 - A restored pairing whose persona the file does not carry is restored
   deaf, as before (3.6); no host names those slots yet.
 - Labels are still unchecked text on the board (risk 6).
+
+### 7.9 Review fixes (PR #327, 2026-12-04)
+
+1. **The boot trim no longer erases ordinary personas.** Erase-first
+   rewrites of `pcnt` and `pc*` (the NVS budget's fallback), and
+   `reconcile_count` over a damaged chunk, can leave `pcnt` missing or low
+   over entries registered the ordinary way; the old trim then removed the
+   intact chunks past it. Now a restore over a board with no count writes
+   `pcnt` = 0 in place before its first chunk; the boot trim does nothing
+   with no `pcnt` and cuts back only the chunk the count ends inside; only
+   a rollback removes whole chunks, and only those it wrote
+   (`chunk_index(base)..=chunk_index(total - 1)`). Host tests: both chains
+   over repeated boots (`pcnt` removed; `pc0` damaged with later chunks
+   intact) leave every chunk byte for byte as it was. Like `add`, a restore
+   over a missing `pcnt` starts chunk 0 afresh, so what it overwrites is
+   what the next `add` would overwrite.
+2. **Code 13 offers the way on**: its words end "restore without personas"
+   (common, heartwoodd, the bench library).
+3. **No press-free oracle**: the re-derivation runs after the hold
+   (decision 3, `RestorePlan::plan_personas` before the card,
+   `verify_personas` after it). A restore with no card writes nothing and
+   derives nothing.
+4. **Delegate capabilities** drop `backup_*`.
+5. **heartwoodd reads the identity list again only when a restore can have
+   added a key** (personas sent, one not already listed).
+6. **heartwoodd reports an unreadable persona list as unreadable**
+   (`persona_count: null`, `personas_unreadable: true`,
+   `persona_lists_unreadable`), not as zero.
+7. **The JavaScript reader matches Rust's** (`validate_purpose`, `name:
+   null`), graded against a fixture both suites read.
+8. **Export skips entries a restore would refuse**, counting them
+   unreadable.
+9. **One tree root per identity** during the check.
+10. **A double fault keeps the registry new.** When a table apply fails and
+    its rollback fails too (`BackupApply::StorageFault`, code 9), a restored
+    table may be the one on flash and bound to the restored personas, so
+    the count is not put back (`personas::TableRollback`) and the personas
+    join `loaded_personas`. An extra persona grants nothing; a pairing bound
+    to a missing one is deaf. A verified rollback (code 8) still puts the
+    registry back.
+11. **Sweeps compare every entry in full** (identity, purpose, index,
+    label, key), seed varied entries, and end each case with an ordinary
+    `add` after the boots.

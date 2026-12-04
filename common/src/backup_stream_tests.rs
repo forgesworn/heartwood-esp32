@@ -1453,7 +1453,7 @@ fn a_file_reads_personas_leniently_and_the_one_frame_import_never_sees_them() {
     let bad_key = format!(r#"[{{"purpose":"x","index":0,"pubkey":"{key0}X"}}]"#);
     for shape in [
         "7", "\"x\"", "{}", "true", "[1]", r#"[{"purpose":"x"}]"#, r#"[{"purpose":"x","index":-1,"pubkey":"00"}]"#,
-        r#"[{"purpose":"a|b","index":0,"pubkey":"4242424242424242424242424242424242424242424242424242424242424242"}]"#,
+        r#"[{"purpose":"a|b","index":0,"pubkey":"4242424242424242424242424242424242424242424242424242424242424242"}]"#, // dummy fill, not a key; pragma: allow-secret
         &bad_key, &too_many,
     ] {
         let p = read(shape);

@@ -4270,6 +4270,92 @@ fn the_boot_trim_leaves_intact_chunks_past_a_damaged_one() {
     }
 }
 
+/// A rollback clears only the chunks the restore wrote (review, second
+/// round): over a board whose `pcnt` is gone (an erase-first rewrite cut)
+/// with personas registered the ordinary way, a restore that fails at its
+/// first count write, its first chunk or its second leaves every chunk it
+/// did not write byte for byte. Like `add`, a restore over a missing count
+/// starts chunk 0 afresh, so a chunk 0 it wrote is its own to clear.
+#[test]
+fn a_rollback_clears_only_the_chunks_it_wrote() {
+    // pc0 full, pc1 partly: 14 additions from entry 0 write pc0 alone, 20
+    // write pc0 and pc1.
+    for (key, kind, adding, untouched) in [
+        ("pcnt", FaultKind::WriteFailBeforeCommit, 20, &[0u8, 1][..]),
+        ("pcnt", FaultKind::WriteCommitsWithError, 20, &[0, 1][..]),
+        ("pc0", FaultKind::WriteFailBeforeCommit, 20, &[0, 1][..]),
+        ("pc1", FaultKind::WriteFailBeforeCommit, 20, &[1][..]),
+        ("pc1", FaultKind::WriteFailBeforeCommit, 14, &[1][..]),
+    ] {
+        let (mut nvs, _engine, _) = three_saved_tables(1);
+        seed_registry(&mut nvs, Base::Entries(personas::MAX_PERSONAS - 2));
+        let before: Vec<Option<Vec<u8>>> = (0..4).map(|c| nvs.backend.get(&format!("pc{c}"))).collect();
+        assert!(before[1].is_some());
+        nvs.remove("pcnt").unwrap();
+        let additions = persona_additions(&vec![0; adding]);
+        nvs.backend.fail_once(NvsOp::SetBlob, key, kind);
+        let outcome = personas::restore_with(&mut nvs, &additions, |_| Ok::<_, ()>(()));
+        let why = format!("{key} {kind:?} adding {adding}");
+        if adding == 14 {
+            // pc1 is never reached, so its fault never fires: applied.
+            assert_eq!(outcome, RegistryRestore::Applied(()), "{why}");
+        } else {
+            assert!(matches!(outcome, RegistryRestore::RegistryFailed { .. }), "{why}: {outcome:?}");
+        }
+        for &c in untouched {
+            assert_eq!(nvs.backend.get(&format!("pc{c}")), before[usize::from(c)], "{why}: pc{c} changed");
+        }
+        for boot in 0..2 {
+            let _ = boot_tolerant(&mut nvs);
+            for &c in untouched {
+                assert_eq!(nvs.backend.get(&format!("pc{c}")), before[usize::from(c)], "{why} boot {boot}: pc{c} changed");
+            }
+        }
+    }
+}
+
+/// The boot trim leaves a cut restore's chunk wholly past the count on
+/// flash. Ordinary adds across it, up to the cap, and a later restore across
+/// it, both load exactly what they should: the stale chunk never shrinks
+/// the room or shows through.
+#[test]
+fn a_stale_chunk_past_the_count_is_never_in_the_way() {
+    let additions = persona_additions(&[0, 1, 2, 0, 1, 2, 0]);
+    let leftovers = |nvs: &mut EspNvs<NvsDefault>| -> Vec<Entry> {
+        let held = seed_registry(nvs, Base::Entries(14));
+        // Every chunk written, the count not: pc0 then pc1, then the cut.
+        nvs.backend.cut_after_writes(2);
+        let _ = personas::restore_with(nvs, &additions, |_| Ok::<_, ()>(()));
+        let loaded = full(&boot_registry(nvs));
+        assert_eq!(loaded, held);
+        assert!(nvs.backend.contains("pc1"), "the cut left pc1 past the count");
+        held
+    };
+    // Adds across the boundary, to the cap.
+    let (mut nvs, _engine, _) = three_saved_tables(1);
+    let mut want = leftovers(&mut nvs);
+    for i in 14..personas::MAX_PERSONAS {
+        let entry = (1u8, format!("nostr:persona:after-{i}"), u32::from(i), Some(format!("after {i}")), persona_key(0xa0 + i));
+        personas::add(&mut nvs, entry.0, &entry.1, entry.2, entry.3.as_deref(), &entry.4, Drop).unwrap();
+        want.push(entry);
+    }
+    assert_eq!(full(&boot_registry(&mut nvs)), want, "adds over a stale chunk");
+    // A restore across the boundary.
+    let (mut nvs, _engine, _) = three_saved_tables(1);
+    let held = leftovers(&mut nvs);
+    let later = persona_additions(&[2, 2, 2, 2]);
+    let later: Vec<(u8, StagedPersona)> =
+        later.into_iter().map(|(m, mut p)| {
+            p.pubkey[0] ^= 0x55;
+            (m, p)
+        }).collect();
+    assert!(personas::restore_room(&nvs, &later, 0).is_ok());
+    assert_eq!(personas::restore_with(&mut nvs, &later, |_| Ok::<_, ()>(())), RegistryRestore::Applied(()));
+    let mut want = held;
+    want.extend(added_entries(&later));
+    assert_eq!(full(&boot_registry(&mut nvs)), want, "a restore over a stale chunk");
+}
+
 /// Personas alone: the registry commits and `then` writes nothing.
 #[test]
 fn a_restore_of_personas_alone_writes_no_table() {

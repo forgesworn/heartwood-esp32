@@ -653,30 +653,40 @@ pub fn restore_with<T, E: TableRollback>(
         // the board serves, and a cut on either side of it is clean.
         if let Err(e) = write_count_in_place(nvs, 0) {
             log::error!("persona restore: count write failed: {e}");
-            return RegistryRestore::RegistryFailed { clean: put_count_back(nvs, base, total, had_count) };
+            return RegistryRestore::RegistryFailed { clean: put_count_back(nvs, base, None, had_count) };
         }
     }
+    // The last chunk known to hold what this restore wrote: a rollback
+    // clears up to it and never further, so a chunk it did not reach keeps
+    // what it held.
+    let mut wrote = None;
     let mut cursor = BatchCursor::new(base);
     loop {
         let written = match cursor.next_chunk(nvs, additions) {
-            Ok(Some((chunk, entries))) => write_chunk_in_place(nvs, chunk, &entries),
+            Ok(Some((chunk, entries))) => {
+                let result = write_chunk_in_place(nvs, chunk, &entries);
+                if result.is_ok() || chunk_holds(nvs, chunk, &entries) {
+                    wrote = Some(chunk);
+                }
+                result
+            }
             Ok(None) => break,
             Err(e) => Err(e),
         };
         if let Err(e) = written {
             log::error!("persona restore: chunk write failed: {e}");
-            return RegistryRestore::RegistryFailed { clean: put_count_back(nvs, base, total, had_count) };
+            return RegistryRestore::RegistryFailed { clean: put_count_back(nvs, base, wrote, had_count) };
         }
     }
     if let Err(e) = write_count_in_place(nvs, total) {
         log::error!("persona restore: count write failed: {e}");
-        return RegistryRestore::RegistryFailed { clean: put_count_back(nvs, base, total, had_count) };
+        return RegistryRestore::RegistryFailed { clean: put_count_back(nvs, base, wrote, had_count) };
     }
     log::info!("persona restore: registered {} persona(s) after entry {base}", additions.len());
     match then(nvs) {
         Ok(value) => RegistryRestore::Applied(value),
         Err(value) if value.rolled_back() => {
-            RegistryRestore::ThenFailed { value, clean: put_count_back(nvs, base, total, had_count) }
+            RegistryRestore::ThenFailed { value, clean: put_count_back(nvs, base, wrote, had_count) }
         }
         Err(value) => {
             log::error!("persona restore: the tables could not be put back; the restored personas stay registered");
@@ -687,11 +697,11 @@ pub fn restore_with<T, E: TableRollback>(
 
 /// Undo a restore's registry write: the count back to `base` (absent stays
 /// absent when it was and still is; 0 reads the same), verified, then a
-/// best-effort clear of what this restore wrote past it, entries `base` to
-/// `total - 1`: the chunk `base` falls inside cut back to it, the chunks
-/// after it up to `total - 1`'s removed. Nothing else is touched. True when
-/// the count is verified as it was.
-fn put_count_back(nvs: &mut EspNvs<NvsDefault>, base: u8, total: u8, had_count: bool) -> bool {
+/// best-effort clear of the chunks this restore wrote, `chunk_index(base)`
+/// to `wrote` (none when it wrote none): the first cut back to `base`, the
+/// rest removed. Nothing else is touched. True when the count is verified
+/// as it was.
+fn put_count_back(nvs: &mut EspNvs<NvsDefault>, base: u8, wrote: Option<u8>, had_count: bool) -> bool {
     let restored = match (had_count, blob_present(nvs, COUNT_KEY)) {
         (false, Ok(false)) => true,
         (_, Ok(_)) => write_count_in_place(nvs, base).is_ok(),
@@ -701,22 +711,21 @@ fn put_count_back(nvs: &mut EspNvs<NvsDefault>, base: u8, total: u8, had_count: 
         log::error!("persona restore: the registry count could not be put back to {base}");
         return false;
     }
-    if let Err(e) = clear_restored(nvs, base, total) {
+    if let Err(e) = clear_restored(nvs, base, wrote) {
         log::warn!("persona restore: entries past the count stay on flash: {e}");
     }
     true
 }
 
-/// Clear entries `base..total` a rolled-back restore wrote: the chunk
-/// `base` ends inside cut back to it (in place), each later chunk up to the
-/// one holding `total - 1` removed. Only ever after the count is verified
-/// at `base`, so none of it is loaded.
-fn clear_restored(nvs: &mut EspNvs<NvsDefault>, base: u8, total: u8) -> Result<(), &'static str> {
-    if total <= base {
+/// Clear what a rolled-back restore wrote, chunks `chunk_index(base)` to
+/// `wrote`: the first cut back to `base` (in place), each later one
+/// removed. Only ever after the count is verified at `base`, so none of it
+/// is loaded.
+fn clear_restored(nvs: &mut EspNvs<NvsDefault>, base: u8, wrote: Option<u8>) -> Result<(), &'static str> {
+    let Some(last) = wrote else {
         return Ok(());
-    }
+    };
     let first = chunk_index(base);
-    let last = chunk_index(total - 1);
     for chunk in first..=last {
         let key = chunk_key(chunk);
         let kept = if chunk == first { chunk_offset(base) } else { 0 };
@@ -750,6 +759,15 @@ fn write_count_in_place(nvs: &mut EspNvs<NvsDefault>, count: u8) -> Result<(), &
 
 /// [`write_chunk`] in place or not at all: a chunk holding committed
 /// entries is never erased before its rewrite.
+/// Whether `chunk` holds exactly `entries` (a write that reported failure
+/// may still have landed).
+fn chunk_holds(nvs: &EspNvs<NvsDefault>, chunk: u8, entries: &[PackedPersona]) -> bool {
+    match (encode_chunk(entries), read_blob_bounded(nvs, &chunk_key(chunk), MAX_CHUNK_LEN)) {
+        (Ok(encoded), Ok(Some(stored))) => stored == encoded,
+        _ => false,
+    }
+}
+
 fn write_chunk_in_place(nvs: &mut EspNvs<NvsDefault>, chunk: u8, entries: &[PackedPersona]) -> Result<(), &'static str> {
     let encoded = encode_chunk(entries)?;
     nvs.replace_blob_in_place(&chunk_key(chunk), &encoded)

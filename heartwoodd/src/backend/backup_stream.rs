@@ -337,11 +337,17 @@ pub(crate) fn import_refusal_words(code: u8) -> String {
     words.to_string()
 }
 
+/// How long the identity list read after a restore waits. A timeout
+/// disables the serial session until heartwoodd restarts, so this read,
+/// which the restore does not need, is given far longer than the board
+/// takes (it answers PROVISION_LIST at once once 0x53 is out).
+const LIST_SECS: u64 = 30;
+
 /// Every signing pubkey PROVISION_LIST names (masters and personas), for
 /// the relay loop's subscription after a restore has added personas. A row
 /// whose `npub` does not decode is skipped.
 pub(crate) fn signing_pubkeys(e: &mut dyn Exchange) -> Result<Vec<[u8; 32]>, BackendError> {
-    let reply = e.exchange(FRAME_TYPE_PROVISION_LIST, &[], &[FRAME_TYPE_PROVISION_LIST_RESPONSE], CHUNK_SECS)?;
+    let reply = e.exchange(FRAME_TYPE_PROVISION_LIST, &[], &[FRAME_TYPE_PROVISION_LIST_RESPONSE], LIST_SECS)?;
     let rows: Vec<serde_json::Value> =
         serde_json::from_slice(&reply.payload).map_err(|e| internal(format!("provision list JSON parse failed: {e}")))?;
     Ok(rows

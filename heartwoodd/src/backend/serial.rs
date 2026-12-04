@@ -869,11 +869,14 @@ impl SigningBackend for SerialBackend {
         let board = super::backup_stream::board_backup(&mut exchange)?;
         let outcome = super::backup_stream::import(&mut exchange, payload, board)?;
         // Restored personas are new signing keys: read the list again so
-        // the relay loop subscribes to them. The restore is done whatever
-        // this does, so a failure is logged, never answered as one.
-        match super::backup_stream::signing_pubkeys(&mut exchange) {
-            Ok(keys) => *self.restored_pubkeys.lock().unwrap_or_else(|p| p.into_inner()) = keys,
-            Err(e) => log::warn!("identity list not re-read after the restore: {e}; restart heartwoodd to serve new personas"),
+        // the relay loop subscribes to them. Only a board that took
+        // personas can have new keys. The restore is done whatever this
+        // does, so a failure is logged, never answered as one.
+        if board.personas {
+            match super::backup_stream::signing_pubkeys(&mut exchange) {
+                Ok(keys) => *self.restored_pubkeys.lock().unwrap_or_else(|p| p.into_inner()) = keys,
+                Err(e) => log::warn!("identity list not re-read after the restore: {e}; restart heartwoodd to serve new personas"),
+            }
         }
         Ok(super::BackupImportReport { personas_left_out: outcome.personas_left_out })
     }

@@ -4579,12 +4579,26 @@ in WiFi-standalone mode unless it says otherwise. Read FIRMWARE_INFO's
 10. Pull the cable mid-import (after a few chunks) and plug it back.
     Expected: the board unchanged; after 30 s the staging is gone.
 11. WiFi mode only: start an import, and with a relay card on screen (a
-    signing request from the bench client) send COMMIT. Expected: `approval
-    on screen` and the staging kept; COMMIT again once the relay card is
-    answered restores as step 7. No secondary relay dial while the transfer
-    is open (`runtime.secondary_index` stays null), and one afterwards.
+    signing request from the bench client) let the driver send COMMIT.
+    Expected: `approval on screen`, then "A relay card holds the screen;
+    offering COMMIT again every 2 s."; leave the relay card up for about
+    45 s (past the 30 s idle end), then answer it. The next COMMIT raises
+    the RESTORE card and restores as step 7: each refused COMMIT kept the
+    staging. No secondary relay dial while the transfer is open
+    (`runtime.secondary_index` stays null), and one afterwards.
 12. Decline: hold nothing on the RESTORE card. Expected: code 7, nothing
     changed.
+12a. Emptying: a file holding identity 0 with no pairings (export from a
+    board whose identity 0 has none), imported onto a board whose identity
+    0 has pairings. Expected: the card reads "Empty 1 identity? / backup
+    holds no slots" (with pairings for another identity too, "Restore N
+    slots? / and empty 1 identity"); hold, and identity 0's table is empty.
+    The same file onto a board whose identity 0 is already empty raises no
+    RESTORE card and changes no table (only the bridge-secret card, if the
+    secret differs).
+    (The 3-minute session cap, and that a chunk sent again is not
+    progress, are host-tested only: `only_progress_keeps_a_session_open_and_
+    nothing_keeps_it_past_its_cap`. The driver cannot drive them.)
 13. Low memory: if the board can be brought low (a second relay session and
     a large `list_clients` in flight), an import refused code 11 changes
     nothing. Record whether it could be provoked.

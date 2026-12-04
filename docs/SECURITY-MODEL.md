@@ -1348,17 +1348,36 @@ is always a press on the board, whichever way the request arrives:
   measured before showing them. An export session serves a chunk only while
   the whole stream still counts and hashes to the manifest the card covered,
   under a random 8-byte session id that ends on completion, a new backup
-  request, 30 s idle or a restart. An import is staged in RAM only: nothing is
+  request, a restart, 30 s without progress (a further chunk served or
+  staged; a chunk asked for or sent again, from the wrong place or empty, is
+  answered but is not progress) or 3 minutes after it opened, however it is
+  going: an open session holds off the WiFi loop's second relay and its
+  return home, and anyone who can publish can keep a relay card up, so
+  nothing may keep one open for ever. A COMMIT the WiFi loop refuses because
+  a relay card holds the screen keeps the staging for the host's next one,
+  within those 3 minutes. An import is staged in RAM only: nothing is
   written before COMMIT and its hold, and a short, long, reordered, spliced,
   replayed or abandoned stream (the declared records, bytes and SHA-256 are
   checked at COMMIT, the record cursor is sequential and bound to the
   session) is refused with the board unchanged, as is a stream the heap
-  cannot stage (code 11). The import then runs the one frame's own code
-  (`backup::plan_restore` and the apply with rollback across identities):
-  every slot through `sanitise_imported_slot` as it arrives, the 32-slot cap
-  per identity, grant migration, duplicate identities refused, signing
-  stripped, the bridge secret under its own hold, the note inventory looked at
-  and dropped. Note secrets are never in a backup, streamed or not.
+  cannot stage (code 11). Each record's parse is bounded as well as its heap
+  check: a pairing's lists are read to at most four times their caps and the
+  lenient inventory fields without building a JSON tree, so no record can
+  cost the parse more than about its own size. Staged pairings' secrets are
+  wiped when the staging is dropped unused. The import then runs the one
+  frame's own code (`backup::plan_restore` and the apply with rollback across
+  identities): every slot through `sanitise_imported_slot` as it arrives, the
+  32-slot cap per identity, grant migration, duplicate identities refused,
+  signing stripped, the bridge secret under its own hold, the note inventory
+  looked at and dropped. Note secrets are never in a backup, streamed or not.
+- **No restore changes a pairing without the RESTORE card, on either path.**
+  The card is shown whenever the restore writes a pairing or empties an
+  identity, and says which: a matched identity the backup holds no pairings
+  for is emptied when the board holds pairings for it or cannot read its
+  table (quarantined; the restore's recovery erases it). A restore with no
+  card writes no table at all. A `bridge_secret` that is not 64 hex digits is
+  treated as none, so a file carrying only such a secret has nothing to
+  restore; a good one still installs only under its own hold.
 - **Legacy NIP-04 is a decryption oracle for weak crypto.** Permitting the
   legacy `nip04_decrypt` method in a slot policy makes the device a decryption
   oracle for AES-256-CBC — unauthenticated legacy encryption — so prefer the

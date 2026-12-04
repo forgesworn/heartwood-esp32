@@ -657,6 +657,47 @@ All recommendations accepted:
   below it, and the import is then refused code 11 with nothing changed.
   serde's own allocations inside a parse remain infallible. Figures not
   bench-run.
+- **A record's parse is bounded, not only its heap check** (review,
+  2026-12-04). A pairing's lists (`allowed_methods`, `allowed_kinds`,
+  `authorized_pubkeys`, and the same two lists in its `g4` policy) are read
+  to at most four times their caps (`slot_codec::bounded`): not the caps
+  themselves, because the reader has always taken a legacy table the loader
+  then refuses (the pairing golden corpus pins one with 40 methods), and an
+  imported pairing over a cap is still refused as code 4, not as an
+  unreadable file. The note inventory and the header's unreadable count are
+  read by visitors that accept any well-formed JSON without building a
+  `serde_json::Value`; an inventory of more than 16 entries is counted, not
+  kept (`NoteInventory::OverCap`, which heartwoodd re-serialises as no
+  inventory). `common/tests/backup_record_memory.rs` measures the review's
+  hostile records (about 30 KB each, once 131 KB to 1 MB in one allocation)
+  at 3 KB at most.
+- **The RESTORE card is due whenever a restore changes a pairing** (review).
+  `RestorePlan::prompt` counts the matched identities it empties: none of
+  their pairings in the backup, and the board holds some or cannot read the
+  table (`PolicyEngine::restore_replaces`: a quarantined table, which the
+  restore's recovery erases). The card says so: `Restore N slots? / and
+  empty M identities`, or `Empty M identities? / backup holds no slots`
+  (`backup::restore_card`; ui-preview checks the widest on every panel). A
+  restore with no card writes no table: every table in it is empty over an
+  empty, readable one. A `bridge_secret` that is not 64 hex digits
+  (`backup::bridge_secret_bytes`, which the firmware also decodes the secret
+  it installs with) is treated as none on both paths, so a file carrying
+  only such a secret is code 2.
+- **A session lives on progress, and 3 minutes at most** (review). The 30 s
+  idle end counts from the last progress: an export chunk served from
+  further on than any before it, an import chunk that moved the cursor, or
+  a COMMIT the WiFi loop refused for a relay card. A chunk asked for or sent
+  again, from the wrong place or empty, is answered but is not progress. A
+  session ends 3 minutes after the export's hold or the import's BEGIN
+  whatever arrives (`SESSION_MAX_MS`): it holds off the WiFi loop's second
+  relay and home return, and anyone who can publish can keep a relay card
+  up. Three minutes is the family transfer several times over plus the 90 s
+  a host offers COMMIT under a relay card.
+- **Staged pairings' secrets are wiped** when the staging is dropped unused
+  (`backup::StagedSlots`: expiry, refusal, decline, a new transfer). Not
+  covered: the copies serde makes while parsing (a slot's hex secret string,
+  a one-frame file's `Vec` growth) and the slot codec's projection hash
+  buffer, which predate this change and are dropped unwiped.
 - **Both transfer kinds hold off the secondary and home-return dials** in
   the WiFi loop, not only an import: a chunk buffer and a third TLS session
   should not compete either.
@@ -667,7 +708,11 @@ All recommendations accepted:
 - **Under a relay card**, the stream's frames that raise no card (0x69, 0x6B,
   0x6D) are still served, and the export's closing screen is drawn only once
   the panel is free. COMMIT is refused `approval on screen` before the
-  session is looked at, so its staging stays until the 30 s idle end.
+  session is consumed, and a refusal that names the open import keeps its
+  staging for the next COMMIT (`StreamSessions::commit_deferred`), within
+  the 3-minute cap. heartwoodd and the bench driver offer COMMIT every 2 s
+  for 90 s: a 45 s enrolment card and its 20 s result hold fit, as does a
+  card already queued (queue TTL 90 s).
 - **heartwoodd's import answers** now keep the owner apart from the board,
   as phase C's NACK mapping does: code 7 is 409, every other refusal code is
   422 with its words; a bare answer from older firmware keeps its old 409.
@@ -687,7 +732,9 @@ As section 6, with these details:
   slot <i>`, `backup identity too large: identity <m>`, `approval on screen`
   (WiFi loop, COMMIT), `declined on the board` (the export card).
 - 0x53 codes 10 and 11 as 6.6. A BEGIN the heap cannot take answers 11; a
-  record or byte past the declaration answers 10 at once.
+  record or byte past the declaration answers 10 at once. Hosts word code 8
+  "board could not save the pairings; nothing was changed": a failed save
+  with a verified rollback, not always a full partition.
 - FIRMWARE_INFO: `"capabilities":["backup_stream_v1"]`, beside
   `max_client_slots`. `get_status.capabilities` lists it too.
 
@@ -722,10 +769,15 @@ remain estimates.
 - scripts: `scripts/lib/backup-stream.test.mjs` against
   `common/tests/fixtures/backup-stream.json`, which a Rust test writes from the
   codec and checks is current.
-- T-Display release image on the M4: 2,349,520 bytes, against 2,326,624 for
-  phase C's head (170cbca) built the same way (+22,896). The delta includes
-  phase C's own escaped-floor fix, carried on this branch ahead of the
-  rebase. Heltec images not built (D9).
+- T-Display release image on the M4: 2,353,968 bytes, against 2,327,344 for
+  main at this branch's base (3ca3e20) built the same way (+26,624). The
+  branch before the review fixes (6af85ff) was 2,349,616 (+22,272); the
+  fixes (bounded readers, the lenient visitors, the card count, the session
+  cap) add 4,352. Heltec images not built (D9), though the stream code is
+  compiled into them: CI's Heltec V4 size decides whether it still fits.
+- `common/tests/backup_record_memory.rs`: the review's hostile records and
+  the same shapes in a pairing's `g4` policy, its client keys and a one-frame
+  file, each at most 3 KB in one allocation.
 
 ### 13.5 Compatibility as tested
 
@@ -753,8 +805,9 @@ Sapwood follows the same contract as heartwoodd (`heartwoodd/src/backend/backup_
 3. Import: decrypt, match, build the stream (`H`, `M` and `S` per identity,
    `I` optional), send 0x6B, then 0x6D chunks of whole records within the
    board's budget, resuming from the `next` of each 0x6C, then 0x6E and wait
-   for 0x53 as for 0x52 (two cards, 90 s). Send 0x6E again after `approval
-   on screen`, within the board's 30 s idle end.
+   for 0x53 as for 0x52 (two cards, 90 s). After `approval on screen`, send
+   0x6E again every 2 s for up to 90 s: each one keeps the staging, within
+   the board's 3-minute session cap.
 4. Messages for codes 10 and 11 and the NACK reasons in 13.2; code 3's text
    says 32 on a board with `max_client_slots` 32.
 5. A board without the capability and a backup past one frame: say the
@@ -763,7 +816,7 @@ Sapwood follows the same contract as heartwoodd (`heartwoodd/src/backend/backup_
 ### 13.7 Open
 
 - Nothing is bench-run (checklist section 50).
-- The image grew 22.9 KB on the T-Display, above the 8 to 14 KB estimate.
+- The image grew 26.6 KB on the T-Display, above the 8 to 14 KB estimate.
 - The heap thresholds (4 KiB admission reserve, 12 KiB floor) are unbenched.
 - On a full partition, where a table is erased before it is rewritten, a
   power cut mid-restore can leave the identity being rewritten with no

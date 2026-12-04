@@ -231,7 +231,7 @@ fn gate<'c>(
 /// The same link again, answered as the hold answered it.
 fn retry_reply(ctx: &SignCtx, create: &sl::CreateRequest, made: &heartwood_common::policy::ConnectSlot) -> Value {
     let identity = hex_encode(&create.identity);
-    let uri = mgmt::bunker_uri(&identity, &ctx.relays, Some(&made.secret));
+    let uri = mgmt::bunker_uri(&identity, &ctx.relays, Some(&heartwood_common::policy::key_hex(&made.secret)));
     sl::create_reply(made, &identity, &uri)
 }
 

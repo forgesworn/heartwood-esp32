@@ -370,7 +370,7 @@ pub fn drop_owner_mark(slot: &mut ConnectSlot) -> bool {
 /// method itself. True when anything went. For a backup import (done for you
 /// in `policy::sanitise_imported_slot`) and a backup export (spec 5.2: omit
 /// the mark so new backups import on older firmware).
-pub fn strip_owner_names(methods: &mut Vec<String>) -> bool {
+pub fn strip_owner_names(methods: &mut crate::method_set::MethodSet) -> bool {
     let before = methods.len();
     methods.retain(|m| m != OWNER_MARK && m != BUNDLE_METHOD);
     methods.len() != before
@@ -661,15 +661,10 @@ pub fn parse_bundle(json: &str) -> Result<BundleRequest, BundleError> {
 // ---------------------------------------------------------------------------
 
 /// Every client key a slot authorises, from all three places one can live.
-fn authorised_client_keys(slot: &ConnectSlot) -> Vec<String> {
-    let mut keys: Vec<String> = slot
-        .current_pubkey
-        .iter()
-        .chain(slot.authorized_pubkeys.iter())
-        .map(|key| key.to_ascii_lowercase())
-        .collect();
+fn authorised_client_keys(slot: &ConnectSlot) -> Vec<[u8; 32]> {
+    let mut keys: Vec<[u8; 32]> = slot.current_pubkey.iter().chain(slot.authorized_pubkeys.iter()).copied().collect();
     if let Some(grants) = &slot.client_grants {
-        keys.extend(grants.client_keys().iter().map(|key| crate::hex::hex_encode(key)));
+        keys.extend(grants.client_keys());
     }
     keys.sort_unstable();
     keys.dedup();
@@ -700,7 +695,7 @@ pub fn check_bundle_slot(slot: Option<&ConnectSlot>, client_hex: &str) -> Result
         return Err(BundleError::Unauthorised);
     };
     let keys = authorised_client_keys(slot);
-    if keys.len() != 1 || decode_client_key(&keys[0]) != Some(client) {
+    if keys.len() != 1 || keys[0] != client {
         return Err(BundleError::SharedPairing);
     }
     if !slot.auto_approve {
@@ -806,7 +801,7 @@ pub fn slot_grant_count(slot: &ConnectSlot) -> usize {
 pub fn bundle_methods_to_add(slot: &ConnectSlot) -> usize {
     BUNDLE_GRANTED_METHODS
         .iter()
-        .filter(|name| !slot.allowed_methods.iter().any(|m| m == *name))
+        .filter(|name| !slot.allowed_methods.contains(name))
         .count()
 }
 
@@ -1474,14 +1469,14 @@ mod tests {
         ConnectSlot {
             slot_index: 0,
             label: "My Signet".to_string(),
-            secret: "ab".repeat(32),
-            current_pubkey: Some(CLIENT.to_string()),
-            allowed_methods: vec!["nip44_encrypt".into(), "nip44_decrypt".into(), "get_public_key".into()],
+            secret: crate::policy::key_of(&"ab".repeat(32)),
+            current_pubkey: Some(crate::policy::key_of(&CLIENT)),
+            allowed_methods: vec!["nip44_encrypt".into(), "nip44_decrypt".into(), "get_public_key".into()].into(),
             allowed_kinds: vec![],
             auto_approve: true,
             signing_approved: false,
             strict_permissions: false,
-            authorized_pubkeys: vec![CLIENT.to_string()],
+            authorized_pubkeys: vec![crate::policy::key_of(&CLIENT)],
             escalate: false,
             petition_on_deny: false,
             audit_child_wrap: false,
@@ -1993,10 +1988,10 @@ mod tests {
         assert_eq!(BundleError::DeviceApprovalRequired.message(), crate::escalate::DEVICE_APPROVAL_REQUIRED);
 
         let mut shared = everything_slot();
-        shared.authorized_pubkeys.push(OTHER.to_string());
+        shared.authorized_pubkeys.push(crate::policy::key_of(&OTHER));
         assert_eq!(check_bundle_slot(Some(&shared), CLIENT), Err(BundleError::SharedPairing));
         let mut other_current = everything_slot();
-        other_current.current_pubkey = Some(OTHER.to_string());
+        other_current.current_pubkey = Some(crate::policy::key_of(&OTHER));
         assert_eq!(check_bundle_slot(Some(&other_current), CLIENT), Err(BundleError::SharedPairing));
         let mut grant_member = everything_slot();
         let mut snapshot = crate::client_grants::GrantSnapshot::from_legacy(&grant_member).unwrap();
@@ -2124,8 +2119,8 @@ mod tests {
                 if i > 0 {
                     let other = crate::hex::hex_encode(&[0x50 + i; 32]);
                     slot.label = format!("App {i}");
-                    slot.current_pubkey = Some(other.clone());
-                    slot.authorized_pubkeys = vec![other];
+                    slot.current_pubkey = Some(crate::policy::key_of(&other));
+                    slot.authorized_pubkeys = vec![crate::policy::key_of(&other)];
                 }
                 slot
             })
@@ -2391,7 +2386,7 @@ mod tests {
         for name in BUNDLE_GRANTED_METHODS {
             assert!(slot.allowed_methods.iter().any(|m| m == name), "{name}");
         }
-        assert_eq!(slot.allowed_methods[0], "sign_event");
+        assert_eq!(slot.allowed_methods.iter().next(), Some("sign_event"));
         assert!(slot.signing_approved);
         assert!(slot.allowed_kinds.is_empty());
         assert!(client_identity_approved(&slot, Some(CLIENT), &PERSONA));
@@ -2404,7 +2399,7 @@ mod tests {
     #[test]
     fn running_it_again_adds_and_never_removes() {
         let mut slot = owner_slot();
-        slot.allowed_methods.push("heartwood_derive_persona".into());
+        slot.allowed_methods.push("heartwood_derive_persona");
         let before = slot.clone();
         assert!(!apply_bundle_press(&mut slot, CLIENT, &[PERSONA], Style::Everyday).unwrap(), "a no-op re-run");
         assert_eq!(slot.allowed_methods, before.allowed_methods);
@@ -2636,7 +2631,7 @@ mod tests {
         assert!(!slot_has_owner_mark(&slot));
         assert!(!slot.allowed_methods.iter().any(|m| m == BUNDLE_METHOD));
         assert!(slot.allowed_kinds.is_empty());
-        let mut methods = vec![OWNER_MARK.to_string(), "nip44_encrypt".into(), BUNDLE_METHOD.to_string()];
+        let mut methods: crate::method_set::MethodSet = vec![OWNER_MARK.to_string(), "nip44_encrypt".into(), BUNDLE_METHOD.to_string()].into();
         assert!(strip_owner_names(&mut methods));
         assert_eq!(methods, vec!["nip44_encrypt".to_string()]);
     }

@@ -70,12 +70,21 @@ pub fn is_authorised_operator(
 /// different app after revoke + index reuse. Valid slot secrets hash their raw
 /// 32 bytes; malformed legacy state hashes its stored bytes deterministically.
 pub fn credential_fingerprint(secret_hex: &str) -> String {
+    if let Some(secret) = crate::hex::parse_key_hex(secret_hex) {
+        return secret_fingerprint(&secret);
+    }
     let mut hasher = Sha256::new();
     match hex_decode(secret_hex) {
         Ok(secret) => hasher.update(&secret),
         Err(_) => hasher.update(secret_hex.as_bytes()),
     }
     hex_encode(&hasher.finalize())
+}
+
+/// [`credential_fingerprint`] of a slot's secret as held (its raw bytes,
+/// hashed as the hex form's valid case always was).
+pub fn secret_fingerprint(secret: &[u8; 32]) -> String {
+    hex_encode(&Sha256::digest(secret))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,12 +138,12 @@ pub fn client_summary(slot: &ConnectSlot) -> serde_json::Value {
     serde_json::json!({
         "slot_index": slot.slot_index,
         "label": slot.label.clone(),
-        "secret_fingerprint": credential_fingerprint(&slot.secret),
+        "secret_fingerprint": secret_fingerprint(&slot.secret),
         "auto_approve": slot.auto_approve,
         "signing_approved": slot.signing_approved,
         "strict_permissions": slot.strict_permissions,
-        "current_pubkey": slot.current_pubkey.clone(),
-        "authorized_pubkeys": slot.authorized_pubkeys.clone(),
+        "current_pubkey": slot.current_pubkey.as_ref().map(crate::policy::key_hex),
+        "authorized_pubkeys": slot.authorized_pubkeys.iter().map(crate::policy::key_hex).collect::<Vec<_>>(),
         "allowed_kinds": slot.allowed_kinds.clone(),
         "allowed_methods": slot.allowed_methods.clone(),
         "escalate": slot.escalate,
@@ -168,11 +177,11 @@ impl serde::Serialize for ClientSummaryView<'_> {
         m.serialize_entry("allowed_methods", &slot.allowed_methods)?;
         m.serialize_entry("approved_identities", &crate::policy::approved_identity_tags(slot))?;
         m.serialize_entry("audit_child_wrap", &slot.audit_child_wrap)?;
-        m.serialize_entry("authorized_pubkeys", &slot.authorized_pubkeys)?;
+        m.serialize_entry("authorized_pubkeys", &crate::policy::HexKeys(&slot.authorized_pubkeys))?;
         m.serialize_entry("auto_approve", &slot.auto_approve)?;
         m.serialize_entry("bound_identity", &slot.bound_identity)?;
         m.serialize_entry("client_approvals", &ClientApprovalsView(slot))?;
-        m.serialize_entry("current_pubkey", &slot.current_pubkey)?;
+        m.serialize_entry("current_pubkey", &slot.current_pubkey.as_ref().map(crate::policy::HexKey))?;
         m.serialize_entry("escalate", &slot.escalate)?;
         m.serialize_entry("guardian_notice_wrap", &slot.guardian_notice_wrap)?;
         if self.usb {
@@ -183,7 +192,7 @@ impl serde::Serialize for ClientSummaryView<'_> {
         if self.usb {
             m.serialize_entry("secret", "")?;
         }
-        m.serialize_entry("secret_fingerprint", &credential_fingerprint(&slot.secret))?;
+        m.serialize_entry("secret_fingerprint", &secret_fingerprint(&slot.secret))?;
         m.serialize_entry("signing_approved", &slot.signing_approved)?;
         m.serialize_entry("slot_index", &slot.slot_index)?;
         m.serialize_entry("strict_permissions", &slot.strict_permissions)?;
@@ -429,7 +438,7 @@ pub fn identity_revocation_result(
 ) -> serde_json::Value {
     serde_json::json!({
         "slot_index": slot.slot_index,
-        "secret_fingerprint": credential_fingerprint(&slot.secret),
+        "secret_fingerprint": secret_fingerprint(&slot.secret),
         "changed": list_changed || verdicts_dropped > 0,
         "verdicts_dropped": verdicts_dropped,
         "approved_identities": crate::policy::approved_identity_tags(slot),
@@ -975,14 +984,14 @@ mod tests {
         let slot = ConnectSlot {
             slot_index: 7,
             label: "exact signer".into(),
-            secret: "41".repeat(32),
-            current_pubkey: Some("42".repeat(32)),
-            allowed_methods: vec!["sign_event".into()],
+            secret: crate::policy::key_of(&"41".repeat(32)),
+            current_pubkey: Some(crate::policy::key_of(&"42".repeat(32))),
+            allowed_methods: vec!["sign_event".into()].into(),
             allowed_kinds: vec![1],
             auto_approve: true,
             signing_approved: true,
             strict_permissions: true,
-            authorized_pubkeys: vec!["43".repeat(32)],
+            authorized_pubkeys: vec![crate::policy::key_of(&"43".repeat(32))],
             escalate: false,
             petition_on_deny: false,
             audit_child_wrap: false,
@@ -998,7 +1007,7 @@ mod tests {
         assert_eq!(summary["guardian_notice_wrap"], false);
         assert_eq!(
             summary["secret_fingerprint"],
-            credential_fingerprint(&slot.secret),
+            secret_fingerprint(&slot.secret),
         );
         assert!(summary.get("secret").is_none());
     }
@@ -1008,14 +1017,14 @@ mod tests {
         ConnectSlot {
             slot_index: 3,
             label: "phone".into(),
-            secret: "41".repeat(32),
-            current_pubkey: Some("42".repeat(32)),
-            allowed_methods: vec!["sign_event".into()],
+            secret: crate::policy::key_of(&"41".repeat(32)),
+            current_pubkey: Some(crate::policy::key_of(&"42".repeat(32))),
+            allowed_methods: vec!["sign_event".into()].into(),
             allowed_kinds: vec![1],
             auto_approve: true,
             signing_approved: true,
             strict_permissions: true,
-            authorized_pubkeys: vec!["42".repeat(32)],
+            authorized_pubkeys: vec![crate::policy::key_of(&"42".repeat(32))],
             escalate: false,
             petition_on_deny: false,
             audit_child_wrap: false,
@@ -1084,7 +1093,7 @@ mod tests {
         let result = identity_revocation_result(&slot, false, 0);
         assert_eq!(result["changed"], false);
         assert_eq!(result["approved_identities"], serde_json::json!(["aaaaaaaaaaaaaaaa"]));
-        assert_eq!(result["secret_fingerprint"], credential_fingerprint(&slot.secret));
+        assert_eq!(result["secret_fingerprint"], secret_fingerprint(&slot.secret));
         assert!(result.get("secret").is_none());
 
         assert!(clear_approved_identities(&mut slot));
@@ -1133,11 +1142,11 @@ mod tests {
         let mut slot = identity_slot();
         slot.slot_index = index;
         slot.label = label.into();
-        slot.secret = hex_encode(&[0x50 + index; 32]);
-        slot.current_pubkey = Some(hex_encode(&client));
-        slot.authorized_pubkeys = vec![hex_encode(&client), "43".repeat(32)];
+        slot.secret = crate::policy::key_of(&hex_encode(&[0x50 + index; 32]));
+        slot.current_pubkey = Some(crate::policy::key_of(&hex_encode(&client)));
+        slot.authorized_pubkeys = vec![crate::policy::key_of(&hex_encode(&client)), crate::policy::key_of(&"43".repeat(32))];
         slot.allowed_kinds = vec![0, 1, 7, 1059, 30023, u64::MAX];
-        slot.allowed_methods = vec!["sign_event".into(), "nip44_encrypt".into()];
+        slot.allowed_methods = vec!["sign_event".into(), "nip44_encrypt".into()].into();
         assert!(record_approved_identity(&mut slot, &[0xaa; 32]));
         if grants {
             let mut g = crate::client_grants::GrantSnapshot::from_legacy(&slot).unwrap();

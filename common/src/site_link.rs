@@ -26,7 +26,7 @@ use alloc::{
 
 use serde_json::Value;
 
-use crate::mgmt::{classify_credential_fingerprint, credential_fingerprint, CredentialFingerprintMatch};
+use crate::mgmt::{classify_credential_fingerprint, credential_fingerprint, secret_fingerprint, CredentialFingerprintMatch};
 use crate::owner_pairing::is_owner_pairing;
 use crate::policy::{
     client_identity_approved, evaluate_slot_policy_for_event, find_slot_by_pubkey, next_slot_index,
@@ -684,6 +684,8 @@ pub fn cable_nacks(method: &str, relay_loop: bool) -> bool {
 /// A stand-in for a 64-hex secret or client key, where only its length
 /// counts.
 const STAND_IN: &str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+/// [`STAND_IN`] as bytes, for the secret held in a planned slot.
+const STAND_IN_KEY: [u8; 32] = [0xff; 32];
 
 /// The slot the hold will create, as `create_slot_with_exact_policy` builds
 /// it (strict, an empty grant snapshot), with a stand-in secret.
@@ -691,9 +693,9 @@ pub fn planned_slot(table: &[ConnectSlot], label: &str, policy: &ExactSlotPolicy
     Some(ConnectSlot {
         slot_index: next_slot_index(table)?,
         label: label.to_string(),
-        secret: STAND_IN.to_string(),
+        secret: STAND_IN_KEY,
         current_pubkey: None,
-        allowed_methods: policy.allowed_methods.clone(),
+        allowed_methods: policy.allowed_methods.as_slice().into(),
         allowed_kinds: policy.allowed_kinds.clone(),
         auto_approve: policy.auto_approve,
         signing_approved: policy.signing_approved,
@@ -789,7 +791,7 @@ pub fn find_target<'a>(
     let Some(slot) = served.table.iter().find(|s| s.slot_index == slot_index) else {
         return Ok(Found::Missing);
     };
-    Ok(match classify_credential_fingerprint(Some(&fingerprint), &credential_fingerprint(&slot.secret)) {
+    Ok(match classify_credential_fingerprint(Some(&fingerprint), &secret_fingerprint(&slot.secret)) {
         CredentialFingerprintMatch::Match => Found::Slot(slot),
         _ if matches!(request.target, LinkTarget::Label(_)) => Found::Missing,
         _ => Found::Mismatch,
@@ -844,7 +846,7 @@ pub fn plan_revoke(found: Found<'_>, by_label: bool) -> Result<RevokePlan, LinkE
             if by_label && slot_is_bound(slot) {
                 return Ok(RevokePlan::Keep(flag_reply("revoked", false, true)));
             }
-            Ok(RevokePlan::Remove { slot_index: slot.slot_index, fingerprint: credential_fingerprint(&slot.secret) })
+            Ok(RevokePlan::Remove { slot_index: slot.slot_index, fingerprint: secret_fingerprint(&slot.secret) })
         }
         Found::Missing if by_label => Ok(RevokePlan::Keep(flag_reply("revoked", false, false))),
         Found::Missing => Err(LinkError::UnknownLink),
@@ -862,8 +864,8 @@ pub fn create_reply(slot: &ConnectSlot, npub_hex: &str, bunker_uri: &str) -> Val
     serde_json::json!({
         "slot_index": slot.slot_index,
         "label": slot.label,
-        "secret": slot.secret,
-        "secret_fingerprint": credential_fingerprint(&slot.secret),
+        "secret": crate::policy::key_hex(&slot.secret),
+        "secret_fingerprint": secret_fingerprint(&slot.secret),
         "npub_hex": npub_hex,
         "bunker_uri": bunker_uri,
         "allowed_methods": slot.allowed_methods,
@@ -1190,7 +1192,7 @@ pub fn retry_target<'a>(
     table.iter().find(|s| {
         s.slot_index == entry.slot_index
             && !slot_is_bound(s)
-            && entry.fingerprint == credential_fingerprint(&s.secret)
+            && entry.fingerprint == secret_fingerprint(&s.secret)
     })
 }
 
@@ -1213,14 +1215,14 @@ mod tests {
         ConnectSlot {
             slot_index: index,
             label: label.to_string(),
-            secret: format!("{index:02x}").repeat(32),
-            current_pubkey: Some(PHONE.to_string()),
-            allowed_methods: vec!["nip44_encrypt".into(), "nip44_decrypt".into(), "get_public_key".into()],
+            secret: crate::policy::key_of(&format!("{index:02x}").repeat(32)),
+            current_pubkey: Some(crate::policy::key_of(&PHONE)),
+            allowed_methods: vec!["nip44_encrypt".into(), "nip44_decrypt".into(), "get_public_key".into()].into(),
             allowed_kinds: vec![],
             auto_approve: true,
             signing_approved: false,
             strict_permissions: false,
-            authorized_pubkeys: vec![PHONE.to_string()],
+            authorized_pubkeys: vec![crate::policy::key_of(&PHONE)],
             escalate: false,
             petition_on_deny: false,
             audit_child_wrap: false,
@@ -1351,7 +1353,7 @@ mod tests {
         assert!(check_create(Some(&asking), PHONE, served(1, &strict), &request(MASTER1, vec![])).is_ok());
         // USB-made: non-strict, signing earned by its first held signature.
         let mut usb = base_slot(2, "phone m1 usb");
-        usb.allowed_methods.push("sign_event".into());
+        usb.allowed_methods.push("sign_event");
         usb.signing_approved = true;
         crate::policy::record_client_identity(&mut usb, PHONE, &MASTER1);
         let usb = vec![usb];
@@ -1392,8 +1394,8 @@ mod tests {
         assert_eq!(check_create(Some(&asking), PHONE, served(1, &m1), &req).unwrap_err(), LinkError::NotApprovedForIdentity);
         // Row 17: a key per master. The phone's master-1 slot holds another key.
         let mut other_key = strict_m1(vec![]);
-        other_key.current_pubkey = Some(SITE.into());
-        other_key.authorized_pubkeys = vec![SITE.into()];
+        other_key.current_pubkey = Some(crate::policy::key_of(&SITE));
+        other_key.authorized_pubkeys = vec![crate::policy::key_of(&SITE)];
         let m1 = vec![other_key];
         assert_eq!(check_create(Some(&asking), PHONE, served(1, &m1), &req).unwrap_err(), LinkError::NotApprovedForIdentity);
         // On its own master, the owner pairing must act as the identity too.
@@ -1672,10 +1674,10 @@ mod tests {
         let plan = check_create(Some(&table[0]), PHONE, served(0, &table), &request(PERSONA, vec![])).unwrap();
         let req = request(PERSONA, vec![]);
         let mut link = planned_slot(&table, &req.label, &plan.policy).unwrap();
-        link.secret = "ab".repeat(32);
+        link.secret = crate::policy::key_of(&"ab".repeat(32));
         let table = vec![table[0].clone(), link.clone()];
         let mut ledger = LinkLedger::new();
-        ledger.record(0, link.slot_index, credential_fingerprint(&link.secret), PERSONA, PHONE, &req.label, 1_000);
+        ledger.record(0, link.slot_index, secret_fingerprint(&link.secret), PERSONA, PHONE, &req.label, 1_000);
         assert_eq!(retry_target(&ledger, PHONE, &req, 0, &table, 30_000).map(|s| s.slot_index), Some(1));
         // Another client with the same label finds nothing.
         assert!(retry_target(&ledger, SITE, &req, 0, &table, 30_000).is_none());
@@ -1683,7 +1685,7 @@ mod tests {
         assert!(retry_target(&ledger, PHONE, &req, 0, &table, 61_000).is_none());
         // Once bound, a retry is a new ask.
         let mut bound = link.clone();
-        bound.current_pubkey = Some(SITE.into());
+        bound.current_pubkey = Some(crate::policy::key_of(&SITE));
         let table = vec![table[0].clone(), bound];
         assert!(retry_target(&ledger, PHONE, &req, 0, &table, 30_000).is_none());
         // The reply has create_client_v2's fields, less its note.
@@ -2009,9 +2011,9 @@ mod tests {
         assert_eq!(at(Check::Hold { epoch_current: false }, &ledger).unwrap_err(), LinkError::ApprovalChanged);
         // A stale epoch beats a retry and every rule.
         let mut link = planned_slot(&table, &req.label, &check_create(Some(&asking), PHONE, served(0, &table), &req).unwrap().policy).unwrap();
-        link.secret = "ab".repeat(32);
+        link.secret = crate::policy::key_of(&"ab".repeat(32));
         let with_link = vec![asking.clone(), link.clone()];
-        ledger.record(0, link.slot_index, credential_fingerprint(&link.secret), PERSONA, PHONE, &req.label, 1_000);
+        ledger.record(0, link.slot_index, secret_fingerprint(&link.secret), PERSONA, PHONE, &req.label, 1_000);
         let retry = |c| check(c, Some(&asking), PHONE, served(0, &with_link), &req, &ledger, 2_000, None);
         assert!(matches!(retry(Check::Hold { epoch_current: true }), Ok(Gate::Retry(_))));
         assert_eq!(retry(Check::Hold { epoch_current: false }).unwrap_err(), LinkError::ApprovalChanged);
@@ -2040,14 +2042,14 @@ mod tests {
         let plan = check_create(Some(&asking), PHONE, served(0, &[asking.clone()]), &req).unwrap();
         // The link that took the last slot, its reply lost.
         let mut link = planned_slot(&[asking.clone()], &req.label, &plan.policy).unwrap();
-        link.secret = "ab".repeat(32);
+        link.secret = crate::policy::key_of(&"ab".repeat(32));
         let mut full = vec![asking.clone(), link.clone()];
         for i in 2..16 {
             full.push(base_slot(i, "other"));
         }
         let none = crate::nvs_room::NvsRoom { free_entries: 0, total_entries: 630, reclaimable_entries: 0 };
         let mut ledger = LinkLedger::new();
-        ledger.record(0, 1, credential_fingerprint(&link.secret), PERSONA, PHONE, &req.label, 1_000);
+        ledger.record(0, 1, secret_fingerprint(&link.secret), PERSONA, PHONE, &req.label, 1_000);
         // The retry beats a full table, full NVS and a cooldown.
         ledger.start_cooldown(PHONE, 2_000);
         let retry = before_card(Some(&asking), PHONE, served(0, &full), &req, &ledger, 30_000, Some(none));
@@ -2103,7 +2105,7 @@ mod tests {
         let mut slot = strict_m1(vec![]);
         slot.slot_index = index;
         slot.label = "mysignet:kithmoot.com:0123abcd".into();
-        slot.secret = secret.to_string();
+        slot.secret = crate::policy::key_of(&secret);
         slot.current_pubkey = None;
         slot.authorized_pubkeys.clear();
         slot.was_bound = false;
@@ -2131,7 +2133,7 @@ mod tests {
 
         // Bound: status says so, and the label alone does not remove it.
         let mut bound = link_slot(1, &secret);
-        bound.current_pubkey = Some(SITE.into());
+        bound.current_pubkey = Some(crate::policy::key_of(&SITE));
         let bound_table = vec![owner(Style::Everyday), bound];
         let bound_served = ServedIdentity { table: &bound_table, ..served };
         let found = find_target(&ledger, &bound_served, PHONE, &by_label, 1_000).unwrap();
@@ -2154,7 +2156,7 @@ mod tests {
         assert_eq!(revoked_reply(1, &fp)["revoked"], true);
 
         // An owner pairing, or a family slot, is never a target.
-        let owner_fp = credential_fingerprint(&table[0].secret);
+        let owner_fp = secret_fingerprint(&table[0].secret);
         let at_owner = LookupRequest { identity: PERSONA, target: LinkTarget::Fingerprint { slot_index: 0, fingerprint: owner_fp } };
         let found = find_target(&ledger, &served, PHONE, &at_owner, 0).unwrap();
         assert_eq!(plan_revoke(found, false), Err(LinkError::OwnerPairingTarget));

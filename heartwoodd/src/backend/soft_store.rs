@@ -18,7 +18,9 @@ use chacha20poly1305::{
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
-use heartwood_common::policy::ConnectSlot;
+use heartwood_common::hex::parse_key_hex;
+use heartwood_common::policy::{key_hex, slot_authorizes_key, ConnectSlot};
+use serde_json::Value;
 
 // ---------------------------------------------------------------------------
 // KDF constants
@@ -60,6 +62,7 @@ pub struct Keystore {
 
 /// A single master identity held in Soft mode.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "StoredSoftMaster")]
 pub struct SoftMaster {
     pub slot: u8,
     pub label: String,
@@ -75,6 +78,132 @@ impl Drop for SoftMaster {
     fn drop(&mut self) {
         self.secret_key.zeroize();
     }
+}
+
+/// A master as the keyfile holds it, before its pairings are read one at a
+/// time ([`read_connection_slots`]).
+#[derive(Deserialize)]
+struct StoredSoftMaster {
+    slot: u8,
+    label: String,
+    secret_key: String,
+    mode: String,
+    connection_slots: Vec<Value>,
+}
+
+impl Drop for StoredSoftMaster {
+    fn drop(&mut self) {
+        self.secret_key.zeroize();
+    }
+}
+
+impl TryFrom<StoredSoftMaster> for SoftMaster {
+    type Error = String;
+
+    fn try_from(mut stored: StoredSoftMaster) -> Result<Self, String> {
+        let connection_slots = read_connection_slots(stored.slot, &stored.connection_slots)?;
+        Ok(SoftMaster {
+            slot: stored.slot,
+            label: std::mem::take(&mut stored.label),
+            secret_key: std::mem::take(&mut stored.secret_key),
+            mode: std::mem::take(&mut stored.mode),
+            connection_slots,
+        })
+    }
+}
+
+/// A master's pairings as the keyfile holds them, read one slot at a time.
+///
+/// A slot holds its secret and client keys as bytes, so a secret or key that
+/// is not lowercase 64-hex no longer reads. Soft's backup import used to copy
+/// a backup's slots in unchecked, so a keyfile can hold such a legacy-shape
+/// slot; refusing the keyfile would lock every master out. That slot alone is
+/// dropped, with a warning naming the master and slot index (never a secret
+/// or key), and any client key it shared with another slot of this master is
+/// removed from that slot as well, as the firmware treats a key two slots
+/// claim (`remove_ambiguous_pubkeys`). Dropping therefore only ever removes
+/// authority. A slot that fails to read for any other reason, or an extended
+/// (`g4`) slot, whose keys were always checked, fails the unlock as before.
+/// The drop reaches the keyfile at the next save.
+pub(crate) fn read_connection_slots(master: u8, stored: &[Value]) -> Result<Vec<ConnectSlot>, String> {
+    let mut slots = Vec::with_capacity(stored.len());
+    let mut shared: Vec<[u8; 32]> = Vec::new();
+    for value in stored {
+        match ConnectSlot::deserialize(value) {
+            Ok(slot) => slots.push(slot),
+            Err(e) => match malformed_keys_only(value) {
+                Some(keys) => {
+                    let index = value.get("slot_index").and_then(Value::as_u64);
+                    log::warn!(
+                        "Soft unlock: master {master}: pairing slot {} dropped: its secret or a client key \
+                         is not lowercase 64-hex",
+                        index.map_or_else(|| "?".to_string(), |i| i.to_string()),
+                    );
+                    shared.extend(keys);
+                }
+                None => return Err(format!("connection slot: {e}")),
+            },
+        }
+    }
+    for key in &shared {
+        for slot in slots.iter_mut().filter(|s| slot_authorizes_key(s, key)) {
+            log::warn!(
+                "Soft unlock: master {master}: a client key of a dropped slot is also removed from slot {}",
+                slot.slot_index
+            );
+            if slot.current_pubkey.as_ref() == Some(key) {
+                slot.current_pubkey = None;
+            }
+            slot.authorized_pubkeys.retain(|k| k != key);
+            if let Some(grants) = &mut slot.client_grants {
+                let _ = grants.remove_client(key);
+            }
+        }
+    }
+    Ok(slots)
+}
+
+/// For a legacy-shape slot that fails to read only because its secret or a
+/// client key is not lowercase 64-hex: the keys it held that do parse.
+/// `None` for any other failure, which the caller reports as before.
+fn malformed_keys_only(value: &Value) -> Option<Vec<[u8; 32]>> {
+    let object = value.as_object()?;
+    if object.contains_key("g4") {
+        return None;
+    }
+    // Any valid stand-in: it only shows the slot would read with sound keys.
+    let stand_in = key_hex(&[0u8; 32]);
+    let mut repaired = object.clone();
+    let mut malformed = false;
+    let mut keys = Vec::new();
+    let mut check = |field: &mut Value, keep: bool| {
+        if let Value::String(text) = field {
+            match parse_key_hex(text) {
+                Some(key) if keep => keys.push(key),
+                Some(_) => {}
+                None => {
+                    *text = stand_in.clone();
+                    malformed = true;
+                }
+            }
+        }
+    };
+    if let Some(secret) = repaired.get_mut("secret") {
+        check(secret, false);
+    }
+    if let Some(current) = repaired.get_mut("current_pubkey") {
+        check(current, true);
+    }
+    if let Some(Value::Array(list)) = repaired.get_mut("authorized_pubkeys") {
+        for key in list {
+            check(key, true);
+        }
+    }
+    if !malformed {
+        return None;
+    }
+    ConnectSlot::deserialize(&Value::Object(repaired)).ok()?;
+    Some(keys)
 }
 
 // ---------------------------------------------------------------------------
@@ -119,16 +248,44 @@ pub fn encrypt_keystore(
     getrandom::getrandom(&mut salt).map_err(|e| format!("getrandom salt: {e}"))?;
     getrandom::getrandom(&mut nonce).map_err(|e| format!("getrandom nonce: {e}"))?;
 
-    let key = derive_key(passphrase.as_bytes(), &salt, m_cost, t_cost, p_cost)?;
-
     // The plaintext holds every master secret -- scrub it after use.
     let plaintext = Zeroizing::new(
         serde_json::to_vec(keystore).map_err(|e| format!("serialise keystore: {e}"))?,
     );
+    seal_keystore(&plaintext, passphrase, m_cost, t_cost, p_cost, salt, nonce)
+}
+
+/// Encrypt keystore plaintext as [`encrypt_keystore`] does, from a fresh
+/// salt and nonce. For tests that need a keyfile no `Keystore` can hold.
+#[cfg(test)]
+pub(crate) fn encrypt_keystore_plaintext(
+    plaintext: &[u8],
+    passphrase: &str,
+    m_cost: u32,
+    t_cost: u32,
+    p_cost: u32,
+) -> Result<KeystoreEnvelope, String> {
+    let mut salt = [0u8; SALT_LEN];
+    let mut nonce = [0u8; NONCE_LEN];
+    getrandom::getrandom(&mut salt).map_err(|e| format!("getrandom salt: {e}"))?;
+    getrandom::getrandom(&mut nonce).map_err(|e| format!("getrandom nonce: {e}"))?;
+    seal_keystore(plaintext, passphrase, m_cost, t_cost, p_cost, salt, nonce)
+}
+
+fn seal_keystore(
+    plaintext: &[u8],
+    passphrase: &str,
+    m_cost: u32,
+    t_cost: u32,
+    p_cost: u32,
+    salt: [u8; SALT_LEN],
+    nonce: [u8; NONCE_LEN],
+) -> Result<KeystoreEnvelope, String> {
+    let key = derive_key(passphrase.as_bytes(), &salt, m_cost, t_cost, p_cost)?;
 
     let cipher = XChaCha20Poly1305::new(key.as_ref().into());
     let ciphertext = cipher
-        .encrypt(nonce.as_ref().into(), plaintext.as_slice())
+        .encrypt(nonce.as_ref().into(), plaintext)
         .map_err(|_| "encryption failed".to_string())?;
 
     Ok(KeystoreEnvelope {
@@ -298,6 +455,90 @@ mod tests {
                 mode: "soft".to_string(),
                 connection_slots: vec![],
             }],
+        }
+    }
+
+    fn hex(byte: u8) -> String {
+        key_hex(&[byte; 32])
+    }
+
+    fn sealed(plaintext: &Value) -> KeystoreEnvelope {
+        encrypt_keystore_plaintext(&serde_json::to_vec(plaintext).unwrap(), "hunter2", M, T, P).unwrap()
+    }
+
+    #[test]
+    fn a_slot_with_a_malformed_key_is_dropped_at_unlock_and_nothing_else() {
+        // Soft's backup import copied slots in unchecked, so a keyfile can
+        // hold a legacy-shape slot whose secret or client key is not
+        // lowercase 64-hex. A slot holds bytes now: that slot goes, the
+        // masters and every other slot load.
+        let good = serde_json::json!({
+            "slot_index": 0, "label": "good", "secret": hex(0x10),
+            "current_pubkey": hex(0xa1), "allowed_methods": ["get_public_key"],
+            "authorized_pubkeys": [hex(0xa1)], "auto_approve": true,
+        });
+        let plaintext = serde_json::json!({ "masters": [
+            {
+                "slot": 0, "label": "personal", "secret_key": "a".repeat(64), "mode": "soft",
+                "connection_slots": [
+                    good,
+                    // Uppercase secret; its client key 0xc3 is also slot 2's.
+                    { "slot_index": 1, "label": "bad secret", "secret": "AB".repeat(32),
+                      "current_pubkey": hex(0xb2), "authorized_pubkeys": [hex(0xb2), hex(0xc3)] },
+                    { "slot_index": 2, "label": "shares a key", "secret": hex(0x12),
+                      "current_pubkey": hex(0xc3), "authorized_pubkeys": [hex(0xc3), hex(0xc4)] },
+                    // Uppercase client key.
+                    { "slot_index": 3, "label": "bad key", "secret": hex(0x13),
+                      "current_pubkey": hex(0xd5).to_uppercase(), "authorized_pubkeys": ["d5"] },
+                ],
+            },
+            {
+                "slot": 1, "label": "work", "secret_key": "b".repeat(64), "mode": "soft",
+                "connection_slots": [good],
+            },
+        ]});
+        let envelope = sealed(&plaintext);
+        let (ks, key) = decrypt_keystore(&envelope, "hunter2").unwrap();
+        assert_eq!(ks.masters.len(), 2);
+        let (personal, work) = (&ks.masters[0], &ks.masters[1]);
+        assert_eq!((personal.slot, personal.label.as_str()), (0, "personal"));
+        assert_eq!(personal.secret_key, "a".repeat(64), "the master secret loads");
+        assert_eq!(work.secret_key, "b".repeat(64));
+        let indices: Vec<u8> = personal.connection_slots.iter().map(|s| s.slot_index).collect();
+        assert_eq!(indices, [0, 2], "only the two malformed slots go");
+        let expected_good: ConnectSlot = serde_json::from_value(good.clone()).unwrap();
+        assert!(heartwood_common::pairing_record::slots_identical(&personal.connection_slots[0], &expected_good));
+        assert!(heartwood_common::pairing_record::slots_identical(&work.connection_slots[0], &expected_good));
+        // The key slot 1 shared with slot 2 authorises nothing now; slot 2
+        // keeps its own other key and everything else.
+        let shared = &personal.connection_slots[1];
+        assert_eq!(shared.current_pubkey, None);
+        assert_eq!(shared.authorized_pubkeys, vec![[0xc4; 32]]);
+        assert_eq!(shared.secret, [0x12; 32]);
+        assert_eq!(shared.label, "shares a key");
+        // Saved, the keyfile no longer holds the dropped slots.
+        let env = reencrypt_keystore(&ks, &key, M, T, P, &envelope.salt).unwrap();
+        let (again, _) = decrypt_keystore(&env, "hunter2").unwrap();
+        let indices: Vec<u8> = again.masters[0].connection_slots.iter().map(|s| s.slot_index).collect();
+        assert_eq!(indices, [0, 2]);
+    }
+
+    #[test]
+    fn a_slot_that_fails_for_any_other_reason_still_refuses_the_unlock() {
+        for bad in [
+            // A malformed key beside another fault.
+            serde_json::json!({ "slot_index": 0, "label": "x", "secret": "AB".repeat(32), "allowed_kinds": "all" }),
+            // An extended slot, whose keys were always checked.
+            serde_json::json!({ "slot_index": 0, "label": "x", "secret": "AB".repeat(32), "g4": { "v": 1 } }),
+            // No key fault at all.
+            serde_json::json!({ "slot_index": "zero", "label": "x", "secret": hex(1) }),
+        ] {
+            let plaintext = serde_json::json!({ "masters": [{
+                "slot": 0, "label": "personal", "secret_key": "a".repeat(64), "mode": "soft",
+                "connection_slots": [bad],
+            }]});
+            let err = decrypt_keystore(&sealed(&plaintext), "hunter2").unwrap_err();
+            assert!(err.contains("deserialise keystore"), "{err}");
         }
     }
 

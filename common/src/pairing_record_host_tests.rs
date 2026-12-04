@@ -23,9 +23,9 @@ fn fresh(i: u8) -> ConnectSlot {
     ConnectSlot {
         slot_index: i,
         label: format!("app {i}"),
-        secret: hex(0xA0 + i),
+        secret: crate::policy::key_of(&hex(0xA0 + i)),
         current_pubkey: None,
-        allowed_methods: names(CONNECT_SAFE_METHODS),
+        allowed_methods: names(CONNECT_SAFE_METHODS).into(),
         allowed_kinds: Vec::new(),
         auto_approve: true,
         signing_approved: false,
@@ -46,10 +46,10 @@ fn fresh(i: u8) -> ConnectSlot {
 fn typical(i: u8) -> ConnectSlot {
     let mut s = fresh(i);
     let key = 0x40 + i;
-    s.current_pubkey = Some(hex(key));
-    s.authorized_pubkeys = vec![hex(key)];
+    s.current_pubkey = Some(crate::policy::key_of(&hex(key)));
+    s.authorized_pubkeys = vec![crate::policy::key_of(&hex(key))];
     s.was_bound = true;
-    s.allowed_methods.push("sign_event".into());
+    s.allowed_methods.push("sign_event");
     s.signing_approved = true;
     let snap = s.client_grants.as_mut().unwrap();
     snap.add_client([key; 32]).unwrap();
@@ -62,8 +62,8 @@ fn typical(i: u8) -> ConnectSlot {
 fn legacy_unmigrated(i: u8) -> ConnectSlot {
     let mut s = fresh(i);
     s.client_grants = None;
-    s.current_pubkey = Some(hex(0x31));
-    s.authorized_pubkeys = vec![hex(0x30), hex(0x31), hex(0x32)];
+    s.current_pubkey = Some(crate::policy::key_of(&hex(0x31)));
+    s.authorized_pubkeys = vec![crate::policy::key_of(&hex(0x30)), crate::policy::key_of(&hex(0x31)), crate::policy::key_of(&hex(0x32))];
     s.bound_identity = Some(hex(0x77));
     s.approved_identities = "aa".repeat(8) + &"bb".repeat(8);
     s.was_bound = true;
@@ -74,7 +74,7 @@ fn legacy_unmigrated(i: u8) -> ConnectSlot {
 fn kitchen_sink(i: u8) -> ConnectSlot {
     let mut s = fresh(i);
     s.label = "Ünïcode label, \"quoted\" \u{1F511}".into();
-    s.allowed_methods = names(&["sign_event", "custom_method", "get_public_key", "another_one", "ping"]);
+    s.allowed_methods = names(&["sign_event", "custom_method", "get_public_key", "another_one", "ping"]).into();
     s.allowed_kinds = vec![30023, 0, 1, 127, 128, 16383, 16384, u64::MAX];
     s.auto_approve = false;
     s.signing_approved = true;
@@ -85,8 +85,8 @@ fn kitchen_sink(i: u8) -> ConnectSlot {
     s.guardian_notice_wrap = true;
     s.was_bound = true;
     s.bound_identity = Some(hex(0x55));
-    s.current_pubkey = Some(hex(0x63));
-    s.authorized_pubkeys = vec![hex(0x61), hex(0x62)];
+    s.current_pubkey = Some(crate::policy::key_of(&hex(0x63)));
+    s.authorized_pubkeys = vec![crate::policy::key_of(&hex(0x61)), crate::policy::key_of(&hex(0x62))];
     let mut snap = GrantSnapshot::empty();
     for k in [0x61, 0x62, 0x63] {
         snap.add_client([k; 32]).unwrap();
@@ -101,15 +101,15 @@ fn kitchen_sink(i: u8) -> ConnectSlot {
 /// methods, 64 kinds.
 fn at_the_caps(i: u8) -> ConnectSlot {
     let mut s = legacy_unmigrated(i);
-    s.current_pubkey = Some(hex(0x87));
-    s.authorized_pubkeys = (0x80..0x88).map(hex).collect();
+    s.current_pubkey = Some(crate::policy::key_of(&hex(0x87)));
+    s.authorized_pubkeys = (0x80..0x88).map(|b| crate::policy::key_of(&hex(b))).collect();
     s.approved_identities = (0..16u8).map(|t| format!("{t:02x}").repeat(8)).collect();
     let mut methods: Vec<String> = METHODS_V1.iter().map(|m| m.to_string()).collect();
     methods.reverse();
     while methods.len() < MAX_METHODS {
         methods.push(format!("x{:0>63}", methods.len()));
     }
-    s.allowed_methods = methods;
+    s.allowed_methods = methods.into();
     s.allowed_kinds = (0..64u64).map(|k| k * 1_000_003).collect();
     let mut v = vec![s];
     migrate_client_grants(&mut v).unwrap();
@@ -209,7 +209,7 @@ fn a_new_and_a_signing_pairing_need_no_order_bytes() {
         assert_eq!(bytes[5] & P_ORDER, 0);
     }
     let mut owner = typical(0);
-    owner.allowed_methods = names(&["sign_event", "nip44_encrypt", crate::owner_pairing::OWNER_MARK]);
+    owner.allowed_methods = names(&["sign_event", "nip44_encrypt", crate::owner_pairing::OWNER_MARK]).into();
     let bytes = encode(&[owner.clone()], LIMIT).unwrap();
     assert_ne!(bytes[5] & P_ORDER, 0, "an operator's order is kept");
     assert!(tables_identical(&decode(&bytes).unwrap(), &[owner]));
@@ -259,9 +259,9 @@ fn slot_codec_fixtures_carry_over() {
     // The shapes slot_codec's own tests use.
     let mut a = fresh(3);
     a.label = "ext".into();
-    a.current_pubkey = Some(hex(0x22));
-    a.authorized_pubkeys = vec![hex(0x22), hex(0x33)];
-    a.allowed_methods = names(&["sign_event", "ping"]);
+    a.current_pubkey = Some(crate::policy::key_of(&hex(0x22)));
+    a.authorized_pubkeys = vec![crate::policy::key_of(&hex(0x22)), crate::policy::key_of(&hex(0x33))];
+    a.allowed_methods = names(&["sign_event", "ping"]).into();
     a.allowed_kinds = vec![1, 4, 30023];
     a.strict_permissions = true;
     a.escalate = true;
@@ -272,8 +272,8 @@ fn slot_codec_fixtures_carry_over() {
     snap.add_client([0x33; 32]).unwrap();
     a.client_grants = Some(snap);
     let mut b = fresh(4);
-    b.current_pubkey = Some(hex(2));
-    b.authorized_pubkeys = vec![hex(1), hex(2)];
+    b.current_pubkey = Some(crate::policy::key_of(&hex(2)));
+    b.authorized_pubkeys = vec![crate::policy::key_of(&hex(1)), crate::policy::key_of(&hex(2))];
     b.approved_identities = "aa".repeat(8);
     b.client_grants = Some(GrantSnapshot::from_legacy(&b).unwrap());
     b.approved_identities.clear();
@@ -305,7 +305,7 @@ fn a_table_is_stored_as_json_while_records_are_not_allowed() {
     assert_eq!(bytes, serde_json::to_vec(&table).unwrap());
     assert_eq!(encode_for_storage(&table, LIMIT, true).unwrap(), (encode(&table, LIMIT).unwrap(), StoredFormat::Record));
     let mut bad = typical(0);
-    bad.secret = "AA".repeat(32);
+    bad.bound_identity = Some("AA".repeat(32));
     assert!(matches!(encode_for_storage(&[bad], LIMIT, false), Err(EncodeError::Invalid(_))), "validated either way");
     assert_eq!(encode_for_storage(&table, 10, false), Err(EncodeError::TooLarge(bytes.len())));
 }
@@ -324,7 +324,7 @@ fn a_key_listed_twice_is_stored_as_json() {
 #[test]
 fn an_invalid_table_is_written_by_no_codec() {
     let mut s = typical(0);
-    s.secret = "AA".repeat(32);
+    s.bound_identity = Some("AA".repeat(32));
     assert!(matches!(encode(&[s.clone()], LIMIT), Err(EncodeError::Invalid(_))));
     assert!(matches!(encode_for_storage(&[s], LIMIT, true), Err(EncodeError::Invalid(_))));
     assert!(matches!(encode(&[typical(0), typical(0)], LIMIT), Err(EncodeError::Invalid(_))));
@@ -701,7 +701,7 @@ fn client_key_indices_are_checked() {
     raw.snapshot = snapshot.clone();
     raw.authorized = vec![1, 0];
     let slots = decode(&raw.bytes()).unwrap();
-    assert_eq!(slots[0].authorized_pubkeys, vec![hex(0x41), hex(0x40)], "the fixture is valid");
+    assert_eq!(slots[0].authorized_pubkeys, vec![crate::policy::key_of(&hex(0x41)), crate::policy::key_of(&hex(0x40))], "the fixture is valid");
     raw.authorized = vec![1, 1];
     refused(&raw, DecodeError::KeyListedTwice, "a key listed twice");
     let (mut raw, _) = Raw::base();
@@ -716,7 +716,7 @@ fn client_key_indices_are_checked() {
     let (mut raw, _) = Raw::base();
     raw.authorized = Vec::new();
     let slots = decode(&raw.bytes()).unwrap();
-    assert_eq!(slots[0].current_pubkey.as_deref(), Some(hex(0x40).as_str()));
+    assert_eq!(slots[0].current_pubkey, Some(crate::policy::key_of(&hex(0x40))));
     assert!(slots[0].authorized_pubkeys.is_empty());
 }
 
@@ -732,7 +732,7 @@ fn the_snapshot_is_checked_as_its_own_decoder_checks_it() {
     let mut s = typical(0);
     let snap = s.client_grants.as_mut().unwrap();
     snap.add_client([0x41; 32]).unwrap();
-    s.authorized_pubkeys.push(hex(0x41));
+    s.authorized_pubkeys.push(crate::policy::key_of(&hex(0x41)));
     let mut bytes = Vec::new();
     s.client_grants.as_ref().unwrap().encode_binary_into(&mut bytes);
     // Member 2's key starts after the header (5) and member 1 (35).

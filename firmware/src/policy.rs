@@ -22,7 +22,7 @@ use heartwood_common::policy::{
     authorize_pubkey_on_unique_slot, clear_approved_identities, evaluate_slot_policy_for_event,
     find_slot_by_pubkey,
     find_slot_by_pubkey_mut, find_slot_by_secret, gate_request_with_vault, grant_slot_method,
-    grant_slot_signing, next_slot_index, record_client_identity, remove_ambiguous_pubkeys,
+    grant_slot_signing, key_hex, next_slot_index, parse_key_hex, record_client_identity, remove_ambiguous_pubkeys,
     remove_authorized_pubkey, set_slot_bound_identity, strict_slot_denies_method,
     verdict_covers_identity, verdict_withdrawn, IdentityRef,
     validate_exact_slot_policy, ApprovalTier, ConnectSlot, ExactSlotPolicy, Gate, GateRequest,
@@ -615,7 +615,7 @@ impl PolicyEngine {
                 Err(index) => ms.slots.iter_mut().find(|s| s.slot_index == index),
             })
             .is_some_and(|target| {
-                let client = match slot { Ok(key) => Some(key.to_string()), Err(_) => target.current_pubkey.clone() };
+                let client = match slot { Ok(key) => Some(key.to_string()), Err(_) => target.current_pubkey.as_ref().map(key_hex) };
                 client.is_some_and(|key| record_client_identity(target, &key, identity))
             });
         self.slots_dirty |= changed;
@@ -851,6 +851,9 @@ impl PolicyEngine {
     /// New slots are granted CONNECT_SAFE_METHODS with auto_approve=true,
     /// signing_approved=false.
     pub fn create_slot(&mut self, master_slot: u8, label: String, secret: String) -> Option<u8> {
+        // The secret arrives as the hex the bunker URI carries; a slot holds
+        // its bytes. Every caller generates it, so it always parses.
+        let secret = parse_key_hex(&secret)?;
         let slot_index = {
             let slots = self.list_slots(master_slot);
             next_slot_index(slots)?
@@ -891,6 +894,7 @@ impl PolicyEngine {
         secret: String,
         policy: ExactSlotPolicy,
     ) -> Option<u8> {
+        let secret = parse_key_hex(&secret)?;
         let slot_index = {
             let slots = self.list_slots(master_slot);
             next_slot_index(slots)?
@@ -900,7 +904,7 @@ impl PolicyEngine {
             label,
             secret,
             current_pubkey: None,
-            allowed_methods: policy.allowed_methods,
+            allowed_methods: policy.allowed_methods.into(),
             allowed_kinds: policy.allowed_kinds,
             auto_approve: policy.auto_approve,
             signing_approved: policy.signing_approved,
@@ -941,7 +945,7 @@ impl PolicyEngine {
                 .iter_mut()
                 .find(|slot| slot.slot_index == slot_index)
                 .ok_or_else(|| "slot not found".to_string())?;
-            slot.allowed_methods = policy.allowed_methods;
+            slot.allowed_methods = policy.allowed_methods.into();
             slot.allowed_kinds = policy.allowed_kinds;
             slot.auto_approve = policy.auto_approve;
             slot.signing_approved = policy.signing_approved;
@@ -1027,9 +1031,9 @@ impl PolicyEngine {
                 if !slot.signing_approved {
                     let filtered: Vec<String> =
                         methods.into_iter().filter(|m| m != "sign_event").collect();
-                    slot.allowed_methods = filtered;
+                    slot.allowed_methods = filtered.into();
                 } else {
-                    slot.allowed_methods = methods;
+                    slot.allowed_methods = methods.into();
                 }
             }
             if let Some(kinds) = allowed_kinds {
@@ -1745,8 +1749,12 @@ impl PolicyEngine {
             // --- Migration: check old format ---
             let old_secret_key = format!("master_{slot}_conn");
             let mut secret_buf = [0u8; 32];
-            let secret_hex = match nvs.get_blob(&old_secret_key, &mut secret_buf) {
-                Ok(Some(bytes)) if bytes.len() == 32 => heartwood_common::hex::hex_encode(bytes),
+            let secret: [u8; 32] = match nvs.get_blob(&old_secret_key, &mut secret_buf) {
+                Ok(Some(bytes)) if bytes.len() == 32 => {
+                    let mut secret = [0u8; 32];
+                    secret.copy_from_slice(bytes);
+                    secret
+                }
                 Ok(None) => continue,
                 _ => {
                     engine.quarantine(slot);
@@ -1757,7 +1765,7 @@ impl PolicyEngine {
                 let migrated_slot = ConnectSlot {
                     slot_index: 0,
                     label: "default".to_string(),
-                    secret: secret_hex,
+                    secret,
                     current_pubkey: None,
                     allowed_methods: CONNECT_SAFE_METHODS.iter().map(|s| s.to_string()).collect(),
                     allowed_kinds: vec![],
@@ -1868,7 +1876,7 @@ mod tests {
         let (mut engine, index) = paired_engine();
         press(&mut engine, index, Style::Everyday);
         // Keeping it in the list keeps it; the bundle is filtered even here.
-        let mut kept = slot(&engine, index).allowed_methods.clone();
+        let mut kept = slot(&engine, index).allowed_methods.to_vec();
         kept.push("heartwood_approve_bundle".into());
         assert!(engine.update_slot(0, index, None, Some(kept), None, None));
         assert!(slot_has_owner_mark(slot(&engine, index)));
@@ -1878,7 +1886,7 @@ mod tests {
             .allowed_methods
             .iter()
             .filter(|m| *m != OWNER_MARK)
-            .cloned()
+            .map(String::from)
             .collect();
         assert!(engine.update_slot(0, index, None, Some(dropped.clone()), None, None));
         assert!(!slot_has_owner_mark(slot(&engine, index)));
@@ -1901,12 +1909,12 @@ mod tests {
             0,
             index,
             Some("Renamed".into()),
-            Some(current.allowed_methods.clone()),
+            Some(current.allowed_methods.to_vec()),
             Some(current.allowed_kinds.clone()),
             Some(current.auto_approve),
         ));
         assert!(engine.approval_is_current(epoch), "same lists and a new label");
-        let mut with_bundle = current.allowed_methods.clone();
+        let mut with_bundle = current.allowed_methods.to_vec();
         with_bundle.push("heartwood_approve_bundle".into());
         assert!(engine.update_slot(0, index, None, Some(with_bundle), None, None));
         assert!(engine.approval_is_current(epoch), "the bundle is filtered, so nothing changed");
@@ -1963,7 +1971,7 @@ mod tests {
             .allowed_methods
             .iter()
             .filter(|m| *m != OWNER_MARK)
-            .cloned()
+            .map(String::from)
             .collect();
         assert!(engine.update_slot(0, index, None, Some(unmarked), Some(vec![]), None));
         assert!(!slot_has_owner_mark(slot(&engine, index)));
@@ -2015,7 +2023,7 @@ mod tests {
     fn a_backup_export_omits_the_mark_and_still_imports() {
         let (mut engine, index) = paired_engine();
         press(&mut engine, index, Style::Careful);
-        engine.slots_mut(0)[0].allowed_methods.push("heartwood_approve_bundle".into());
+        engine.slots_mut(0)[0].allowed_methods.push("heartwood_approve_bundle");
         let exported = engine.exported_slots(0);
         let out = exported.iter().find(|s| s.slot_index == index).unwrap();
         assert!(!slot_has_owner_mark(out));
@@ -2181,7 +2189,7 @@ mod tests {
         assert_eq!(engine.check(0, CLIENT, &bundle, None), ApprovalTier::ButtonRequired);
         engine.slots_mut(0)[index as usize]
             .allowed_methods
-            .push("heartwood_approve_bundle".into());
+            .push("heartwood_approve_bundle");
         assert_eq!(engine.check(0, CLIENT, &bundle, None), ApprovalTier::ButtonRequired);
         engine.install_transient_allow(0, CLIENT.into(), "heartwood_approve_bundle".into(), None, 60);
         assert_eq!(engine.check(0, CLIENT, &bundle, None), ApprovalTier::ButtonRequired);

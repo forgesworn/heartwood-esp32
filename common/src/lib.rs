@@ -55,6 +55,10 @@ pub mod nip04;
 #[cfg(feature = "nip46")]
 pub mod policy;
 
+/// A pairing's method list as a mask plus rare extras (`ConnectSlot`).
+#[cfg(feature = "nip46")]
+pub mod method_set;
+
 // G4 foundation only; not connected to the firmware's active policy engine.
 #[cfg(feature = "nip46")]
 pub mod client_grants;
@@ -208,6 +212,11 @@ pub mod restore;
 
 #[cfg(feature = "mnemonic")]
 pub mod recovery_words;
+
+// Golden bytes for every serialised form of a pairing table and the policy
+// decisions over it, pinned across the in-RAM layout change.
+#[cfg(all(test, feature = "nip46", feature = "nip44"))]
+mod pairing_golden_host_tests;
 
 // Compile the real firmware policy against fault-injected storage in host CI.
 #[cfg(all(test, feature = "nip46", feature = "nip44"))]

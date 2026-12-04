@@ -1352,8 +1352,11 @@ is always a press on the board, whichever way the request arrives:
   staged; a chunk asked for or sent again, from the wrong place or empty, is
   answered but is not progress) or 3 minutes after it opened, however it is
   going: an open session holds off the WiFi loop's second relay and its
-  return home, and anyone who can publish can keep a relay card up, so
-  nothing may keep one open for ever. A COMMIT the WiFi loop refuses because
+  return home, and anyone who can publish can keep a relay card up, so no
+  one session outlives 3 minutes. A bridge-authenticated USB host can still
+  open a fresh session, with no card, as often as it likes, and so keep the
+  hold-off going: that is within "USB is physical" and not capped. A COMMIT
+  the WiFi loop refuses because
   a relay card holds the screen keeps the staging for the host's next one,
   within those 3 minutes. An import is staged in RAM only: nothing is
   written before COMMIT and its hold, and a short, long, reordered, spliced,

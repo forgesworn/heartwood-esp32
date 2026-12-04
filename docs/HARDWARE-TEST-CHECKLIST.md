@@ -4578,13 +4578,15 @@ in WiFi-standalone mode unless it says otherwise. Read FIRMWARE_INFO's
    changed.
 10. Pull the cable mid-import (after a few chunks) and plug it back.
     Expected: the board unchanged; after 30 s the staging is gone.
-11. WiFi mode only: start an import, and with a relay card on screen (a
-    signing request from the bench client) let the driver send COMMIT.
-    Expected: `approval on screen`, then "A relay card holds the screen;
-    offering COMMIT again every 2 s."; leave the relay card up for about
-    45 s (past the 30 s idle end), then answer it. The next COMMIT raises
-    the RESTORE card and restores as step 7: each refused COMMIT kept the
-    staging. No secondary relay dial while the transfer is open
+11. WiFi mode only: start an import, and with relay cards holding the
+    screen for more than 30 s after the last chunk (a phone enrolment over
+    the relay, `scripts/phone-unlock.mjs enrol --over-relay`, whose card
+    stands 45 s; or two signing requests from the bench client queued back
+    to back, 30 s each) let the driver send COMMIT. Expected: `approval on
+    screen`, then "A relay card holds the screen; offering COMMIT again
+    every 2 s."; once the cards are answered or expire, the next COMMIT
+    raises the RESTORE card and restores as step 7: each refused COMMIT kept
+    the staging past the 30 s idle end. No secondary relay dial while the transfer is open
     (`runtime.secondary_index` stays null), and one afterwards.
 12. Decline: hold nothing on the RESTORE card. Expected: code 7, nothing
     changed.

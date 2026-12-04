@@ -53,9 +53,9 @@ struct LegacySlot {
     secret: String,
     #[serde(default)]
     current_pubkey: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "methods")]
     allowed_methods: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "kinds")]
     allowed_kinds: Vec<u64>,
     #[serde(default)]
     auto_approve: bool,
@@ -63,7 +63,7 @@ struct LegacySlot {
     signing_approved: bool,
     #[serde(default)]
     strict_permissions: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "members")]
     authorized_pubkeys: Vec<String>,
     #[serde(default)]
     escalate: bool,
@@ -87,13 +87,80 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+/// `g4.p`: `(methods, kinds, flags, bound_identity)`. A tuple struct, which
+/// serde writes and reads as the same four-element array the tuple was, so
+/// that its two lists can be read through the bounded readers below.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct G4Policy(
+    #[serde(deserialize_with = "methods")] Vec<String>,
+    #[serde(deserialize_with = "kinds")] Vec<u64>,
+    u8,
+    Option<String>,
+);
+
+/// A JSON list read only as far as `limit` elements: one more is an error,
+/// raised before it is stored, so a hostile list costs at most `limit`
+/// elements' memory however long it is. A plain `Vec` grows with the input,
+/// and an element can be far larger in memory than in JSON (`""` is two
+/// bytes of JSON and a 24-byte `String`; `0` is one byte and a `u64`), so a
+/// 30 KB record could ask for hundreds of KB.
+///
+/// The limits are four times the ones [`validate_slot`] holds a table to,
+/// not those themselves: the reader has always taken a legacy table that
+/// the loader then refuses (the pairing golden corpus pins one with forty
+/// methods), and an imported pairing over a cap is refused as an invalid
+/// pairing, not as an unreadable file. Within these limits nothing a reader
+/// accepted before changes; past them a list is refused while it is read.
+fn bounded<'de, D, T>(deserializer: D, limit: usize, refusal: &'static str) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Bounded<T> {
+        limit: usize,
+        refusal: &'static str,
+        element: core::marker::PhantomData<T>,
+    }
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Bounded<T> {
+        type Value = Vec<T>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "a list of at most {} elements", self.limit)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+            let mut out = Vec::new();
+            while let Some(element) = seq.next_element()? {
+                if out.len() == self.limit {
+                    return Err(A::Error::custom(self.refusal));
+                }
+                out.push(element);
+            }
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_seq(Bounded { limit, refusal, element: core::marker::PhantomData })
+}
+
+/// How far past its cap a list is read ([`bounded`]).
+const READ_SLACK: usize = 4;
+
+fn methods<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    bounded(deserializer, READ_SLACK * MAX_METHODS, "too many methods")
+}
+
+fn kinds<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u64>, D::Error> {
+    bounded(deserializer, READ_SLACK * MAX_KINDS, "too many kinds")
+}
+
+fn members<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    bounded(deserializer, READ_SLACK * MAX_MEMBERS, "too many members")
+}
+
 /// Versioned `g4` extension.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct G4 {
     v: u8,
-    /// `(methods, kinds, flags, bound_identity)`
-    p: (Vec<String>, Vec<u64>, u8, Option<String>),
+    p: G4Policy,
     g: String,
     h: String,
 }
@@ -398,7 +465,7 @@ impl SlotCodec {
 
         let g4 = G4 {
             v: 1,
-            p: (
+            p: G4Policy(
                 slot.allowed_methods.to_vec(),
                 slot.allowed_kinds.clone(),
                 flags_from_slot(slot),
@@ -465,7 +532,7 @@ impl SlotCodec {
         }
 
         // Policy tuple validation.
-        let (methods, kinds, flags, bound) = g4.p;
+        let G4Policy(methods, kinds, flags, bound) = g4.p;
         validate_methods(methods.iter().map(String::as_str)).map_err(D::Error::custom)?;
         validate_kinds(&kinds).map_err(D::Error::custom)?;
         if let Some(b) = bound.as_deref() {
@@ -1055,6 +1122,33 @@ struct OldSlot {
         let json = serde_json::to_string(&v).unwrap();
         let err = serde_json::from_str::<ConnectSlot>(&json).unwrap_err();
         assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn a_list_is_read_to_four_times_its_cap_and_no_further() {
+        let secret = "aa".repeat(32); // pragma: allow-secret
+        let slot = |field: &str, items: Vec<String>| {
+            format!(r#"{{"slot_index":0,"label":"","secret":"{secret}","{field}":[{}]}}"#, items.join(","))
+        };
+        for (field, cap, item) in [
+            ("allowed_methods", MAX_METHODS, "\"m\""),
+            ("allowed_kinds", MAX_KINDS, "1"),
+            ("authorized_pubkeys", MAX_MEMBERS, "\"\""),
+        ] {
+            let limit = READ_SLACK * cap;
+            let at = slot(field, vec![item.to_string(); limit]);
+            let past = slot(field, vec![item.to_string(); limit + 1]);
+            // At the limit the reader goes on (to its own checks: an empty
+            // client key is refused there, as it always was).
+            let read = serde_json::from_str::<ConnectSlot>(&at);
+            if field == "authorized_pubkeys" {
+                assert!(read.unwrap_err().to_string().contains("authorized_pubkey"), "{field}");
+            } else {
+                assert!(read.is_ok(), "{field}");
+            }
+            let err = serde_json::from_str::<ConnectSlot>(&past).unwrap_err().to_string();
+            assert!(err.contains("too many"), "{field}: {err}");
+        }
     }
 
     #[test]

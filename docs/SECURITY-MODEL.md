@@ -1024,6 +1024,29 @@ are lost, and a backup is the way back. Absent also sends that firmware to
 beside that credential (above), so nothing is rebuilt and no authority is
 gained. OTA has no version floor, so nothing stops such a downgrade.
 
+**The cap of 32 pairings per identity** (phase C, 2026-12-04). Firmware
+before it holds 16, and its decoders refuse a table holding more than 16
+slots or any slot index of 16 or more: the record's `TooManySlots` and
+`SlotIndex`, and for a table still stored as JSON, the extended reader's
+index check and `validate_slot_table`. A downgrade therefore quarantines
+such an identity exactly as above: no pairing is served, nothing is rebuilt
+from `master_N_conn`, nothing is rewritten, and the pairings return on
+re-upgrade. A table of at most 16 slots at indices below 16 is the same
+version 1 record and reads on that firmware. Revoking down to 16 pairings is
+not enough while one holds index 16 or more, since a new pairing takes the
+lowest free index. A backup holding a pairing at index 16 or more is refused
+by that firmware as unreadable (code 1), because every exported slot is in
+the extended shape whose reader refuses the index; on this firmware a backup
+past 32 for one identity is refused as code 3. heartwoodd before the change
+fails a Soft-mode unlock whole on a keyfile slot at index 16 or more.
+Pinned in `firmware_policy_host_tests.rs` against a hand copy of the old
+rule; not bench-run.
+
+Paging `list_clients` (the same change) widens nothing: a page is built from
+the table of the identity the request is routed to, behind the same
+operator gate as the whole list, and its only parameter, `from`, is a slot
+index, not an identity.
+
 ### Adding an unlock phone
 
 An enrolled phone holds a slot secret that, with the board's flash, releases

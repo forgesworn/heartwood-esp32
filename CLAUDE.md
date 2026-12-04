@@ -711,6 +711,51 @@ on the M4, over its 2,097,152-byte slot: this widens the overflow #317
 already caused, while Heltec releases are paused. The cap of 16 is
 unchanged.
 
+Cap of 32 pairings per identity, and paged slot lists (2026-12-04, phase C,
+NOT YET BENCH-RUN; checklist section 49; wire contract and Sapwood's list in
+docs/2026-12-04-pairing-cap-32-and-paged-lists.md). `MAX_CONNECT_SLOTS`, the
+JSON codec's `MAX_SLOT_INDEX` and the record's `MAX_SLOTS` are one constant,
+32; the record stays version 1, so a table of at most 16 slots at indices
+below 16 is the bytes beta.42 writes. The growth gate is unchanged: through
+the real engine on the modelled T-Display (344 entries for pairing tables),
+one identity reaches 32 and three hold 50 between them (17/17/16) before
+`storage_full`; beside 32 on one identity a persona and a phone still fit,
+a cached picture does not (`what_the_real_gate_admits_at_the_cap_of_32`,
+`on_the_migrated_board_pairings_fill_to_the_cap`). Heap at 32 typical
+pairings, host 64-bit (`common/tests/pairing_heap.rs`): 14,365 B held (448 B
+a pairing); the save reserves the 4,356-byte record, `validate_slot_table`
+peaks at 192 B, `migrate_client_grants` at about 5.4 KB (a candidate per
+slot, even on a migrated table). `list_clients` takes an opt-in
+`params.from` (a slot index, 0 to 31; anything else, `null` included, is
+`invalid params.from: expected a slot index from 0 to 31`) and answers one
+page, `{"clients":[...],"next":N|null}`, slots in index order from `from`,
+filled to 8 KB of reply (`mgmt::LIST_CLIENTS_PAGE_BUDGET`), one slot at
+least; without `from` it answers exactly as before. The USB slot list takes
+`[master, from]` for the same page as a JSON object (older firmware reads
+only the master byte and answers its bare array, so a host tells them apart
+by shape); heartwoodd's Hard-mode `list_slots` walks it. Advertised as
+`list_clients_paged_v1`. Measured (`common/tests/list_clients_memory.rs`): 32
+typical pairings whole are 32,940 B, peaking at 95.7 KB through NIP-44; paged,
+5 pages, the worst 7,270 B at 19.3 KB; the largest slot the caps allow
+(64-byte label) is a 6,609-byte page at 16.9 KB. A slot label is not capped,
+so a label of tens of KB pages alone over the budget, and one over NIP-44's
+limit stops the walk there (`TooLarge`, as the whole list always was).
+Downgrade: firmware with the cap of 16 (beta.42 and every earlier release)
+quarantines an identity whose table holds more than 16 slots or any index of
+16 or more (record or JSON alike; pinned against a hand copy of the old rule,
+`the_cap_16_firmware_quarantines_a_table_past_sixteen_and_the_pairings_return_on_upgrade`),
+the pairings return on re-upgrade, and revoking down to 16 is not enough
+while a pairing holds index 16 or more. Such firmware answers a backup with
+any pairing at index 16 or more as code 1 (`Malformed`): every exported slot
+is extended (`g4`), whose reader refuses the index while parsing. heartwoodd
+before this refuses a Soft keyfile with an extended slot at index 16 or more,
+failing the whole unlock. A backup export is still one 32,768-byte frame for
+every identity: 32 typical pairings on one identity fit, about 36 over three,
+and a larger export is now NACKed `backup too large for one frame` (it used
+to send nothing); a chunked backup is not built. Image: T-Display +1,328 B
+against `5a2d03b` (2,321,744 to 2,323,072 of 3,145,728, M4 release builds);
+Heltec not built (paused).
+
 Next: bench the note locker (checklist section 13) and the remaining hardware verification of the encrypted-at-rest flows (USB auto-unlock and Hard-mode signing passed on real hardware 2026-08-13; see docs/HARDWARE-TEST-CHECKLIST.md section 7), the 2026-08-14 fixes and features (checklist section 8, not yet bench-run), and the Soft-mode approval path (fixed 2026-08-08: approvals were re-queued and the signed envelope dropped). Task watchdog landed 2026-08-08 (60 s, panic → crash crumb, fed by every blocking loop). JTAG disable is deliberately excluded — it requires eFuse burning, which permanently locks the chip (see docs/memory/feedback_no_efuse.md); physical security is the model. Sapwood tier badge/unlock/approvals/backup UI is in the sapwood repo.
 
 ## Build & flash

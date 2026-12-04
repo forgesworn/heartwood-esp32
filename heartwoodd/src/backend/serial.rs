@@ -381,7 +381,7 @@ const NACK_DENIED: &str = "denied";
 /// ...), passed on verbatim as [`BackendError::Refused`]; a bare one keeps
 /// the old generic error. The reason is the device's own ASCII text;
 /// anything else in the payload is replaced, never passed on as bytes.
-fn nack_error(payload: &[u8]) -> BackendError {
+pub(super) fn nack_error(payload: &[u8]) -> BackendError {
     let reason = String::from_utf8_lossy(payload).trim().to_string();
     if reason.is_empty() {
         BackendError::Internal("ESP32 sent NACK".into())
@@ -507,6 +507,24 @@ mod timeout_tests {
         ] {
             assert!(take_slot_page(&reply, from, &mut slots).is_err(), "{}", String::from_utf8_lossy(&reply));
         }
+    }
+}
+
+/// The backup stream's frame exchange over the port the backend holds.
+struct PortExchange<'a, 'p> {
+    backend: &'a SerialBackend,
+    port: &'a mut MutexGuard<'p, RawSerial>,
+}
+
+impl super::backup_stream::Exchange for PortExchange<'_, '_> {
+    fn exchange(&mut self, frame_type: u8, payload: &[u8], expected: &[u8], timeout_secs: u64) -> Result<frame::Frame, BackendError> {
+        let frame_bytes = frame::build_frame(frame_type, payload)
+            .map_err(|e| BackendError::Internal(format!("frame build failed: {e:?}")))?;
+        self.backend.send_and_receive(&mut **self.port, &frame_bytes, expected, timeout_secs)
+    }
+
+    fn pause(&mut self, ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
     }
 }
 
@@ -825,49 +843,22 @@ impl SigningBackend for SerialBackend {
     // -- Backup/restore -------------------------------------------------------
 
     fn backup_export(&self) -> Result<heartwood_common::backup::BackupPayload, BackendError> {
-        let frame_bytes = frame::build_frame(FRAME_TYPE_BACKUP_EXPORT_REQUEST, &[])
-            .map_err(|e| BackendError::Internal(format!("frame build failed: {e:?}")))?;
-
+        // The port is held for the whole transfer: the card, then every
+        // chunk of a streamed export (`backup_stream::export`), so nothing
+        // else's frames can land between them.
         let mut port = self.acquire()?;
-        // 40-second timeout -- the device shows a 30 s physical-hold prompt
-        // before exporting, so the host wait must outlast it.
-        let resp = self.send_and_receive(
-            &mut port,
-            &frame_bytes,
-            &[FRAME_TYPE_BACKUP_EXPORT_RESPONSE],
-            40,
-        )?;
-
-        serde_json::from_slice(&resp.payload)
-            .map_err(|e| BackendError::Internal(format!("backup export JSON parse failed: {e}")))
+        super::backup_stream::export(&mut PortExchange { backend: self, port: &mut port })
     }
 
     fn backup_import(
         &self,
         payload: &heartwood_common::backup::BackupPayload,
     ) -> Result<(), BackendError> {
-        let json = serde_json::to_vec(payload)
-            .map_err(|e| BackendError::Internal(format!("backup import serialise failed: {e}")))?;
-
-        let frame_bytes = frame::build_frame(FRAME_TYPE_BACKUP_IMPORT_REQUEST, &json)
-            .map_err(|e| BackendError::Internal(format!("frame build failed: {e:?}")))?;
-
+        // Held for the capability check and the whole transfer.
         let mut port = self.acquire()?;
-        // 90-second timeout -- the device can show two sequential 30 s
-        // physical-hold prompts on import (slot summary, then bridge-secret
-        // replacement), and a slow owner must not overrun the host wait.
-        let resp = self.send_and_receive(
-            &mut port,
-            &frame_bytes,
-            &[FRAME_TYPE_BACKUP_IMPORT_RESPONSE],
-            90,
-        )?;
-
-        if resp.payload.first().copied() == Some(0x01) {
-            Ok(())
-        } else {
-            Err(BackendError::UserCancelled)
-        }
+        let mut exchange = PortExchange { backend: self, port: &mut port };
+        let streams = super::backup_stream::board_streams(&mut exchange)?;
+        super::backup_stream::import(&mut exchange, payload, streams)
     }
 
     fn ota_upload(&self, firmware: &[u8], signature: Option<&[u8; 64]>) -> Result<(), BackendError> {

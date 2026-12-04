@@ -747,20 +747,21 @@ export const SUBCOMMANDS = [
 const VALUE_FLAGS = new Set([
   '--port', '--bench-master', '--key-file', '--old-image', '--new-image', '--run-dir', '--relay',
 ])
-const BOOL_FLAGS = new Set(['--yes', '--no-flash', '--with-upgrade', '--help'])
+const BOOL_FLAGS = new Set(['--yes', '--no-flash', '--with-upgrade', '--keep-fills', '--help'])
 
 /** `[subcommand, ...flags]` to an options object, or throws a usage error. */
 export function parseFlags(args) {
   const [sub, ...rest] = args
   if (sub === '--help' || sub === undefined) return { sub: 'help', relays: [] }
   if (!SUBCOMMANDS.includes(sub)) throw new Error(`unknown subcommand ${JSON.stringify(sub)}`)
-  const o = { sub, relays: [], yes: false, noFlash: false, withUpgrade: false }
+  const o = { sub, relays: [], yes: false, noFlash: false, withUpgrade: false, keepFills: false }
   for (let i = 0; i < rest.length; i++) {
     const flag = rest[i]
     if (BOOL_FLAGS.has(flag)) {
       if (flag === '--yes') o.yes = true
       else if (flag === '--no-flash') o.noFlash = true
       else if (flag === '--with-upgrade') o.withUpgrade = true
+      else if (flag === '--keep-fills') o.keepFills = true
       else return { sub: 'help', relays: [] }
       continue
     }

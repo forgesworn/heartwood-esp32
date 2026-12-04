@@ -658,6 +658,8 @@ test('flags parse; unknown ones and missing values are usage errors', () => {
   assert.ok(parseFlags(['upgrade', '--no-flash']).noFlash)
   assert.ok(parseFlags(['all', '--with-upgrade']).withUpgrade)
   assert.ok(!parseFlags(['all']).withUpgrade)
+  assert.ok(parseFlags(['fill', '--keep-fills']).keepFills)
+  assert.ok(!parseFlags(['fill']).keepFills)
   assert.equal(parseFlags([]).sub, 'help')
   assert.throws(() => parseFlags(['fill', '--bogus']), /unknown flag/)
   assert.throws(() => parseFlags(['frobnicate']), /unknown subcommand/)

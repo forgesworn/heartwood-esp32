@@ -3826,7 +3826,8 @@ KithMoot joins a room with no further press.
 4. No press: `timeout`, no slot; a second ask within 60 s answers
    `shown recently`. The same for a LINK card that waits out the 90 s queue
    TTL behind other cards without reaching the screen.
-5. Table full (16 slots on the identity's master): `no room` before the card.
+5. Table full (16 slots on the identity's master; 32 on firmware advertising
+   `list_clients_paged_v1`): `no room` before the card.
    NVS nearly full: `no room` before the card. A same-label retry of the link
    that took the last slot still answers that link (item 11).
 6. Restart between the hold and the site's first bind: the first signature
@@ -4462,10 +4463,11 @@ live identity), and the previous beta's app image for step 8.
 4. Bad cursors: `--params '{"from":32}'` and `'{"from":null}'`. Expected:
    the error `invalid params.from: expected a slot index from 0 to 31`.
 5. Fill the bench identity: `node scripts/bench-pairing-record.mjs
-   sign-check`, then `fill` (it reads lists a page at a time). Expected: every pairing saved up to
-   32 and the 33rd refused `slot table full`, or `storage_full` first on a
-   board with other identities' pairings: record how many fitted. Record
-   `nvs` and `nvs_blobs` after the last.
+   sign-check`, then `fill --keep-fills` (it reads lists a page at a time,
+   and `--keep-fills` leaves the pairings for steps 6 to 9). Expected: every
+   pairing saved up to 32 and the 33rd refused `slot table full`, or
+   `storage_full` first on a board with other identities' pairings: record
+   how many fitted. Record `nvs` and `nvs_blobs` after the last.
 6. With the bench identity full: read `list_clients` with no params, then
    paged as in step 3, three times each. Expected: the paged walk is always
    answered, with no reset (`last_reset` unchanged); the whole list is
@@ -4476,11 +4478,15 @@ live identity), and the previous beta's app image for step 8.
    `GET /api/slots/<master>`, walks the pages): with the bench identity
    full, `[master]` is expected to NACK `slot list too large` and `[master, 0]`
    onwards to page through every pairing.
-8. Downgrade to the previous beta (beta.42 or later). Expected: the bench
-   identity, holding pairings at index 16 or more, serves no pairing (its
-   apps get no answer) and no `default` pairing appears; every other
-   identity, at 16 or fewer below index 16, serves as before. Do not restore
-   a backup there. Re-upgrade: every pairing back, nothing re-paired.
+8. Downgrade with the bench identity still full (more than 16 fitted in
+   step 5; with 16 or fewer there is nothing to see, since a table below
+   index 16 reads on beta.42): `node scripts/bench-pairing-record.mjs
+   downgrade-cycle --old-image <beta.42 or later> --new-image <this>`.
+   Expected: on the old image the bench identity serves no pairing
+   (bench-sign gets no signature), no `default` pairing appears, and
+   `largest_hot` is unchanged; every other identity, at 16 or fewer below
+   index 16, serves as before. Do not restore a backup there. Back on this
+   image: every pairing back, field for field, nothing re-paired.
 9. Backup export with the bench identity full. Expected: it exports (32
    typical pairings on one identity fit one frame), or, with many pairings
    on other identities too, the board refuses `backup too large for one

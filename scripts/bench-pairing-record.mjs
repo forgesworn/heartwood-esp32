@@ -68,6 +68,7 @@
 //                    (or, on a board with less room, record where
 //                    storage_full refused first), read NVS after the last,
 //                    revoke the fills. Lists are read a page at a time.
+//                    --keep-fills leaves them for `cleanup` (section 49).
 //   reboot           espflash reset, wait, everything unchanged, bench-sign
 //                    still signs with no card.
 //   downgrade-cycle  steps 5 and 6: flash --old-image, expect the bench-sign
@@ -146,6 +147,7 @@ const USAGE = `usage: node scripts/bench-pairing-record.mjs <subcommand> --port 
 subcommands: snapshot upgrade sign-check fill reboot downgrade-cycle cleanup all
 flags: --port P  --bench-master <npub|hex>  --relay URL (repeatable)  --key-file F
        --old-image F  --new-image F  --run-dir D  --yes  --no-flash  --with-upgrade
+       --keep-fills
 see the header of scripts/bench-pairing-record.mjs`
 
 // ---------------------------------------------------------------------------
@@ -744,6 +746,14 @@ async function cmdFill(ctx) {
   const after = await listClients(ctx, ctx.benchHex)
   ctx.report.check(`fill: still ${held} after the refusal`, after.length === held, `${after.length} listed`)
 
+  if (ctx.opts.keepFills) {
+    // Left for checklist section 49's reads, downgrade-cycle and backup;
+    // `cleanup` revokes them (they are in the ledger).
+    ctx.report.note('fill: fills kept (--keep-fills)', `${held} pairings on the bench master; run cleanup to revoke them`)
+    writeJson(ctx, 'fill-steps.json', steps)
+    await expectOthers(ctx, 'fill', base)
+    return
+  }
   for (const entry of ctx.ledger.entries().filter((e) => e.label.startsWith(FILL_PREFIX))) {
     await revokePairing(ctx, entry)
     await stepRecord(ctx, steps, ctx.ledger.size, `revoke ${entry.label.slice(FILL_PREFIX.length)}`)

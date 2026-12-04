@@ -21,6 +21,8 @@ import {
   splitRecords,
   STREAM_VERSION_PERSONAS,
   TAG,
+  validPurpose,
+  wellFormedPersona,
   withoutPersonas,
 } from './backup-stream.mjs'
 
@@ -173,5 +175,26 @@ test('the capability list chooses the version', () => {
   assert.deepEqual(boardBackup('{"capabilities":["backup_personas_v1"]}'), { streams: false, personas: false })
   assert.deepEqual(boardBackup('nonsense'), { streams: false, personas: false })
   assert.match(importAnswer(Buffer.from([0, 12])).words, /restore without personas$/)
-  assert.equal(importAnswer(Buffer.from([0, 13])).words, 'board has no room for the backup\'s personas; nothing was changed')
+  assert.equal(importAnswer(Buffer.from([0, 13])).words, 'board has no room for the backup\'s personas; restore without personas')
+  assert.match(importAnswer(Buffer.from([0, 13])).words, /restore without personas$/)
+})
+
+// The same table the Rust reader is tested against (common/src/backup.rs
+// `persona_entries_are_judged_as_the_shared_fixture_says`): Sapwood copies
+// this reader, so it must take exactly what the board's does.
+test('persona entries are judged as the shared fixture says', () => {
+  const fixture = JSON.parse(readFileSync(new URL('../../common/tests/fixtures/persona-entry-cases.json', import.meta.url), 'utf8'))
+  assert.ok(fixture.cases.length > 20)
+  for (const { why, entry, ok } of fixture.cases) assert.equal(wellFormedPersona(entry), ok, why)
+  assert.equal(validPurpose('nostr:persona:work'), true)
+  assert.equal(validPurpose(' \u3000 '), false)
+})
+
+test('a persona named null restores with no label', () => {
+  const persona = { purpose: 'nostr:persona:work', index: 2, name: null, pubkey: 'cd'.repeat(32) }
+  const master = { slot: 0, label: 'm', mode: 1, derivation_version: 1, pubkey: 'ab'.repeat(32), connection_slots: [], personas: [persona] }
+  const payload = { version: 1, created_at: 0, device_id: 'd', masters: [master], bridge_secret: '' }
+  const { stream } = importStream(payload, STREAM_VERSION_PERSONAS)
+  const p = splitRecords(stream).find((r) => r.tag === TAG.PERSONA)
+  assert.deepEqual(JSON.parse(p.body.toString()), { purpose: 'nostr:persona:work', index: 2, pubkey: 'cd'.repeat(32) })
 })

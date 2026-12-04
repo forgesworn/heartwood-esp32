@@ -87,6 +87,9 @@ pub(crate) struct ImportOutcome {
     /// Readable personas the backup held that were not sent, because the
     /// board cannot restore the registry. Zero when they were sent.
     pub personas_left_out: usize,
+    /// Readable personas sent to the board (stream version 2), which it
+    /// added unless it served them already. Zero when none were sent.
+    pub personas_sent: usize,
 }
 
 /// The refusal for a backup with more personas than one restore carries
@@ -203,10 +206,11 @@ pub(crate) fn import(e: &mut dyn Exchange, payload: &BackupPayload, board: Board
         } else {
             import_one_frame(e, &bare)?;
         }
-        return Ok(ImportOutcome { personas_left_out: left_out });
+        return Ok(ImportOutcome { personas_left_out: left_out, personas_sent: 0 });
     }
     import_stream_walk(e, payload, STREAM_VERSION_PERSONAS)?;
-    Ok(ImportOutcome::default())
+    let personas_sent = payload.masters.iter().filter_map(|m| m.personas.as_ref()).map(|l| l.entries().len()).sum();
+    Ok(ImportOutcome { personas_left_out: 0, personas_sent })
 }
 
 /// The record stream walk in `version`: BEGIN (version 2 declaring its
@@ -326,12 +330,13 @@ pub(crate) fn import_refusal_words(code: u8) -> String {
         c if c == ImportRefusal::TransferIncomplete as u8 => "backup transfer incomplete; nothing was changed",
         c if c == ImportRefusal::LowMemory as u8 => "board low on memory; nothing was changed",
         // Sapwood's contract: these two words, and TOO_MANY_PERSONAS, end in
-        // RESTORE_WITHOUT_PERSONAS exactly when the restore without them is
-        // the way on (code 13 is not: room is not the file's fault).
+        // RESTORE_WITHOUT_PERSONAS, the cue to offer the restore without
+        // them (code 13 too: a backup from a larger board must still
+        // restore its pairings onto a smaller one).
         c if c == ImportRefusal::PersonaMismatch as u8 => {
             "backup holds a persona this board's identity does not derive; restore without personas"
         }
-        c if c == ImportRefusal::PersonaRoom as u8 => "board has no room for the backup's personas; nothing was changed",
+        c if c == ImportRefusal::PersonaRoom as u8 => "board has no room for the backup's personas; restore without personas",
         other => return format!("restore refused (code {other})"),
     };
     words.to_string()
@@ -350,11 +355,33 @@ pub(crate) fn signing_pubkeys(e: &mut dyn Exchange) -> Result<Vec<[u8; 32]>, Bac
     let reply = e.exchange(FRAME_TYPE_PROVISION_LIST, &[], &[FRAME_TYPE_PROVISION_LIST_RESPONSE], LIST_SECS)?;
     let rows: Vec<serde_json::Value> =
         serde_json::from_slice(&reply.payload).map_err(|e| internal(format!("provision list JSON parse failed: {e}")))?;
-    Ok(rows
-        .iter()
+    Ok(listed_keys(&rows))
+}
+
+/// The keys a PROVISION_LIST answer names (each row's `npub`; a row whose
+/// `npub` does not decode is skipped).
+pub(crate) fn listed_keys(rows: &[serde_json::Value]) -> Vec<[u8; 32]> {
+    rows.iter()
         .filter_map(|row| row.get("npub").and_then(|v| v.as_str()))
         .filter_map(heartwood_common::encoding::decode_npub)
-        .collect())
+        .collect()
+}
+
+/// Whether a restore that went through can have given the board a signing
+/// key it did not have, so that the identity list is worth reading again:
+/// personas were sent (not left out, `without_personas` or an older board),
+/// and at least one of them is not among the keys the board last listed
+/// (`known`; a merge only adds, so a carried key it named already is not
+/// new). A carried pubkey that is not 64 hex digits never reached the board.
+pub(crate) fn restore_may_add_keys(payload: &BackupPayload, outcome: ImportOutcome, known: &[[u8; 32]]) -> bool {
+    outcome.personas_sent > 0
+        && payload
+            .masters
+            .iter()
+            .filter_map(|m| m.personas.as_ref())
+            .flat_map(|l| l.entries())
+            .filter_map(|p| heartwood_common::hex::hex_decode(&p.pubkey).ok()?.try_into().ok())
+            .any(|key: [u8; 32]| !known.contains(&key))
 }
 
 #[cfg(test)]

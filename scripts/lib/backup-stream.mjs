@@ -115,12 +115,28 @@ export function splitRecords(bytes) {
   return out
 }
 
-/** A persona entry as the board writes it; anything else makes its list unreadable. */
-function wellFormedPersona(p) {
+// Rust's `str::trim` strips Unicode White_Space, exactly these.
+const ONLY_WHITESPACE = /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*$/u
+
+/**
+ * A purpose the board's `validate::validate_purpose` accepts, within the
+ * registry's 128 bytes: not empty, no NUL, no `|`, not whitespace only.
+ */
+export function validPurpose(purpose) {
+  return typeof purpose === 'string' && purpose.length > 0 && Buffer.byteLength(purpose) <= 128
+    && !purpose.includes('\0') && !purpose.includes('|') && !ONLY_WHITESPACE.test(purpose)
+}
+
+/**
+ * A persona entry as `backup::BackupPersona::well_formed` takes it;
+ * anything else makes its list unreadable. A `name` of `null` is no label,
+ * as serde reads it.
+ */
+export function wellFormedPersona(p) {
   return p !== null && typeof p === 'object' && !Array.isArray(p)
-    && typeof p.purpose === 'string' && p.purpose.length > 0 && Buffer.byteLength(p.purpose) <= 128
+    && validPurpose(p.purpose)
     && Number.isInteger(p.index) && p.index >= 0 && p.index <= 0xffffffff
-    && (p.name === undefined || (typeof p.name === 'string' && p.name.length > 0 && Buffer.byteLength(p.name) <= 64))
+    && (p.name == null || (typeof p.name === 'string' && p.name.length > 0 && Buffer.byteLength(p.name) <= 64))
     && typeof p.pubkey === 'string' && /^[0-9a-f]{64}$/.test(p.pubkey)
 }
 
@@ -207,7 +223,7 @@ export function assembleExport(stream, manifest, version = STREAM_VERSION) {
       if (!payload || personasLeft === 0) throw new Error('a persona out of place')
       if (!wellFormedPersona(json)) throw new Error('persona')
       const { purpose, index, name, pubkey } = json
-      payload.masters.at(-1).personas.push(name === undefined ? { purpose, index, pubkey } : { purpose, index, name, pubkey })
+      payload.masters.at(-1).personas.push(name == null ? { purpose, index, pubkey } : { purpose, index, name, pubkey })
       personasLeft -= 1
     } else if (tag === TAG.SLOT) {
       if (!payload || slotsLeft === 0 || personasLeft !== 0) throw new Error('a slot out of place')
@@ -268,7 +284,7 @@ export function importStream(payload, version = STREAM_VERSION) {
     master.slots = m.connection_slots.length
     parts.push(record(TAG.MASTER, master))
     for (const { purpose, index, name, pubkey } of carried(m)) {
-      parts.push(record(TAG.PERSONA, name === undefined ? { purpose, index, pubkey } : { purpose, index, name, pubkey }))
+      parts.push(record(TAG.PERSONA, name == null ? { purpose, index, pubkey } : { purpose, index, name, pubkey }))
     }
     for (const s of m.connection_slots) parts.push(record(TAG.SLOT, s))
   }
@@ -345,7 +361,7 @@ const REFUSALS = {
   10: 'backup transfer incomplete; nothing was changed',
   11: 'board low on memory; nothing was changed',
   12: 'backup holds a persona this board\'s identity does not derive; restore without personas',
-  13: 'board has no room for the backup\'s personas; nothing was changed',
+  13: 'board has no room for the backup\'s personas; restore without personas',
 }
 
 /** BACKUP_IMPORT_RESPONSE (0x53): `{ ok: true }` or `{ ok: false, code, words }`. */

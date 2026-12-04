@@ -51,6 +51,10 @@ pub struct SerialBackend {
     /// does not know (`signing_pubkeys`). Empty until a restore, since the
     /// startup subscription covers what the board held then.
     restored_pubkeys: Mutex<Vec<[u8; 32]>>,
+    /// Every key PROVISION_LIST named at its last read (`list_masters`,
+    /// which the import route calls just before a restore, or the read
+    /// after one): a restore whose personas are all here added none.
+    listed: Mutex<Vec<[u8; 32]>>,
 }
 
 impl SerialBackend {
@@ -61,6 +65,7 @@ impl SerialBackend {
             log_tx,
             session_lost: AtomicBool::new(false),
             restored_pubkeys: Mutex::new(Vec::new()),
+            listed: Mutex::new(Vec::new()),
         }
     }
 
@@ -622,7 +627,10 @@ impl SigningBackend for SerialBackend {
         let json: Value = serde_json::from_slice(&resp.payload)
             .map_err(|e| BackendError::Internal(format!("JSON parse failed: {e}")))?;
         match json {
-            Value::Array(arr) => Ok(arr),
+            Value::Array(arr) => {
+                *self.listed.lock().unwrap_or_else(|p| p.into_inner()) = super::backup_stream::listed_keys(&arr);
+                Ok(arr)
+            }
             _ => Err(BackendError::Internal("provision list was not a JSON array".into())),
         }
     }
@@ -869,12 +877,19 @@ impl SigningBackend for SerialBackend {
         let board = super::backup_stream::board_backup(&mut exchange)?;
         let outcome = super::backup_stream::import(&mut exchange, payload, board)?;
         // Restored personas are new signing keys: read the list again so
-        // the relay loop subscribes to them. Only a board that took
-        // personas can have new keys. The restore is done whatever this
-        // does, so a failure is logged, never answered as one.
-        if board.personas {
+        // the relay loop subscribes to them, but only when personas went to
+        // the board and one of them is not a key it already listed (not
+        // `without_personas`, not an older board, not a restore that added
+        // nothing): a timed-out read poisons the session, so it is not
+        // spent where nothing can have changed. The restore is done
+        // whatever this does, so a failure is logged, never answered as one.
+        let known = self.listed.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if super::backup_stream::restore_may_add_keys(payload, outcome, &known) {
             match super::backup_stream::signing_pubkeys(&mut exchange) {
-                Ok(keys) => *self.restored_pubkeys.lock().unwrap_or_else(|p| p.into_inner()) = keys,
+                Ok(keys) => {
+                    *self.listed.lock().unwrap_or_else(|p| p.into_inner()) = keys.clone();
+                    *self.restored_pubkeys.lock().unwrap_or_else(|p| p.into_inner()) = keys;
+                }
                 Err(e) => log::warn!("identity list not re-read after the restore: {e}; restart heartwoodd to serve new personas"),
             }
         }

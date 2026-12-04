@@ -249,7 +249,7 @@ fn export_summary(
 fn registry_counts(nvs: &EspNvs<NvsDefault>, loaded_masters: &[LoadedMaster], loaded_personas: &[LoadedPersona]) -> (usize, u32) {
     let exported = loaded_personas
         .iter()
-        .filter(|p| loaded_masters.iter().any(|m| m.slot == p.master_slot))
+        .filter(|p| loaded_masters.iter().any(|m| m.slot == p.master_slot) && exportable(p))
         .count();
     let stored = usize::from(crate::personas::read_count(nvs));
     let unreadable = stored.saturating_sub(exported);
@@ -481,6 +481,14 @@ fn export_metadata(loaded_masters: &[LoadedMaster]) -> Vec<(&LoadedMaster, Strin
 /// Each loaded identity's registry entries, in registry order, for a
 /// version 2 export (none for any other): borrowed from the in-RAM
 /// registry, so nothing secret and no copy of a string.
+/// Whether an entry is written to an export: one a restore takes back
+/// (`backup::exportable_persona`). An entry registered before purposes were
+/// validated is counted unreadable instead, so it never makes the whole
+/// export refuse to import.
+fn exportable(p: &LoadedPersona) -> bool {
+    heartwood_common::backup::exportable_persona(&p.purpose, p.name.as_deref())
+}
+
 fn export_personas<'a>(
     metadata: &[(&LoadedMaster, String)],
     loaded_personas: &'a [LoadedPersona],
@@ -494,7 +502,7 @@ fn export_personas<'a>(
         .map(|(m, _)| {
             loaded_personas
                 .iter()
-                .filter(|p| p.master_slot == m.slot)
+                .filter(|p| p.master_slot == m.slot && exportable(p))
                 .map(|p| ExportPersona { purpose: &p.purpose, index: p.index, name: p.name.as_deref(), pubkey: p.pubkey })
                 .collect()
         })
@@ -663,6 +671,36 @@ pub fn handle_import_commit(
     }
 }
 
+/// The check after the RESTORE card's hold (owner decision 3, moved after
+/// the hold on 2026-12-04): every carried persona re-derived under its
+/// identity in that identity's own mode, each identity's tree root derived
+/// once (`persona_root`) and zeroised when the check ends. A locked or
+/// missing identity derives nothing, so its personas refuse (code 12).
+fn verify_staged_personas(
+    plan: &heartwood_common::backup::RestorePlan,
+    loaded_masters: &[LoadedMaster],
+) -> Result<(), ImportRefusal> {
+    // At most one root per loaded identity (eight on any board).
+    let mut roots: Vec<(u8, Option<heartwood_common::types::TreeRoot>)> = Vec::new();
+    plan.verify_personas(|device_slot, persona| {
+        let at = match roots.iter().position(|(slot, _)| *slot == device_slot) {
+            Some(at) => at,
+            None => {
+                let root = loaded_masters
+                    .iter()
+                    .find(|m| m.slot == device_slot && !m.locked)
+                    .and_then(|m| heartwood_common::derive::persona_root(&m.secret, m.mode.is_tree()).ok());
+                roots.push((device_slot, root));
+                roots.len() - 1
+            }
+        };
+        roots[at]
+            .1
+            .as_ref()
+            .is_some_and(|root| heartwood_common::derive::derives_to(root, &persona.purpose, persona.index, &persona.pubkey))
+    })
+}
+
 /// A staged restore, from either path, from the shared checks on: grants
 /// migrated, duplicates refused, identities matched (`plan_restore`), the
 /// carried personas re-derived and the registry's room checked (a version 2
@@ -730,25 +768,16 @@ fn restore_staged(
         }
     };
 
-    // The carried personas (stream version 2), before the card: each must
-    // re-derive to its pubkey under this board's identity, in that
-    // identity's own mode, or the whole restore is refused (code 12; a
-    // locked identity cannot derive and refuses too, rather than skipping).
-    // What the board already serves keeps its own entry and label; the
-    // rest must fit the registry and the flash beside the tables the hold
-    // writes next (code 13). Nothing is written either way.
-    let derives = |device_slot: u8, persona: &heartwood_common::backup::StagedPersona| {
-        let Some(master) = loaded_masters.iter().find(|m| m.slot == device_slot && !m.locked) else {
-            return false;
-        };
-        match heartwood_common::derive::persona_root(&master.secret, master.mode.is_tree()) {
-            Ok(root) => heartwood_common::derive::derives_to(&root, &persona.purpose, persona.index, &persona.pubkey),
-            Err(_) => false,
-        }
-    };
+    // The carried personas (stream version 2), before the card, by keys and
+    // counts only: what the board already serves keeps its own entry and
+    // label; the rest must fit the registry and the flash beside the tables
+    // the hold writes next (code 13). Nothing is derived here: whether a
+    // key is this identity's persona is checked only after the hold
+    // (`verify_staged_personas`), so no answer depends on it without a
+    // press. Nothing is written either way.
     let room = usize::from(crate::personas::MAX_PERSONAS.saturating_sub(crate::personas::read_count(nvs)));
     let checked = plan
-        .check_personas(derives, |key| crate::personas::contains_pubkey(loaded_personas, key), room)
+        .plan_personas(|key| crate::personas::contains_pubkey(loaded_personas, key), room)
         .and_then(|()| {
             let writes_tables = plan.writes_tables(|device_slot| policy_engine.restore_replaces(device_slot));
             let floor = if writes_tables { plan.largest_table_record() } else { 0 };
@@ -782,6 +811,16 @@ fn restore_staged(
         if !matches!(result, crate::approval::ApprovalResult::Approved) {
             log::info!("Backup import denied by user");
             protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &ImportRefusal::Declined.response());
+            return;
+        }
+        // After the hold, before any write: every carried persona must
+        // re-derive under this board's identity in its own mode (code 12,
+        // nothing written; a locked identity cannot derive and refuses too).
+        if let Err(code) = verify_staged_personas(&plan, loaded_masters) {
+            log::warn!("Backup import refused after the hold: {code:?}");
+            crate::oled::show_error(display, "Restore refused\nPersonas differ");
+            esp_idf_hal::delay::FreeRtos::delay_ms(2500);
+            protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &code.response());
             return;
         }
     }

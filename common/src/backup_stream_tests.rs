@@ -1184,32 +1184,91 @@ fn a_version_2_import_stages_the_registry_and_plans_only_what_the_board_lacks() 
     // identity 0 is here: two additions, the board's own entry kept.
     let mut plan = plan_restore(staged, &device(1)).unwrap();
     let held = r[0][0].3;
-    plan.check_personas(derives, |k| *k == held, 64).unwrap();
+    plan.plan_personas(|k| *k == held, 64).unwrap();
     assert_eq!(plan.additions.len(), 2);
     assert!(plan.additions.iter().all(|(slot, p)| *slot == 0 && p.pubkey != held));
+    // The served one stays carried, for the check after the hold.
+    assert_eq!(plan.personas.iter().map(|(_, l)| l.len()).sum::<usize>(), 1);
     assert_eq!(plan.prompt(|_| false).as_deref(), Some("Restore 1 slots?\nand add 2 personas"));
     assert!(plan.writes_tables(|_| false));
+    assert_eq!(plan.verify_personas(derives), Ok(()));
 
     // Room for one only: refused, code 13.
     let staged = send_v2(&stream, im, count, &Plenty).unwrap().finish().unwrap();
     let mut plan = plan_restore(staged, &device(2)).unwrap();
-    assert_eq!(plan.check_personas(derives, |_| false, 4), Err(ImportRefusal::PersonaRoom));
+    assert_eq!(plan.plan_personas(|_| false, 4), Err(ImportRefusal::PersonaRoom));
     // A persona that does not re-derive under the board's identity (the
-    // same identity provisioned in another mode): refused whole, code 12.
+    // same identity provisioned in another mode): the plan before the card
+    // derives nothing, so the card is raised as for a good file; the check
+    // after the hold refuses the whole restore, code 12.
     let staged = send_v2(&stream, im, count, &Plenty).unwrap().finish().unwrap();
     let mut plan = plan_restore(staged, &device(2)).unwrap();
     let bunker = |slot: u8, p: &StagedPersona| {
         let root = crate::derive::persona_root(&secret_of(slot), false).unwrap();
         crate::derive::derives_to(&root, &p.purpose, p.index, &p.pubkey)
     };
-    assert_eq!(plan.check_personas(bunker, |_| false, 64), Err(ImportRefusal::PersonaMismatch));
-    // Even when every carried persona is already on the board: the check
-    // comes first, as a locked identity is refused rather than skipped.
+    let mut derived = 0;
+    plan.plan_personas(|_| false, 64).unwrap();
+    assert!(plan.prompt(|_| false).is_some(), "the card is raised whatever the keys");
+    assert_eq!(derived, 0);
+    assert_eq!(
+        plan.verify_personas(|slot, p| {
+            derived += 1;
+            bunker(slot, p)
+        }),
+        Err(ImportRefusal::PersonaMismatch)
+    );
+    // Every carried persona is checked, the board's own ones too, as a
+    // locked identity is refused rather than skipped.
     let staged = send_v2(&stream, im, count, &Plenty).unwrap().finish().unwrap();
     let mut plan = plan_restore(staged, &device(2)).unwrap();
-    assert_eq!(plan.check_personas(|_, _| false, |_| true, 64), Err(ImportRefusal::PersonaMismatch));
+    plan.plan_personas(|_| true, 64).unwrap();
+    assert!(plan.additions.is_empty());
+    assert_eq!(plan.verify_personas(|_, _| false), Err(ImportRefusal::PersonaMismatch));
     assert_eq!(ImportRefusal::PersonaMismatch as u8, 12);
     assert_eq!(ImportRefusal::PersonaRoom as u8, 13);
+}
+
+/// Review item 8: an entry registered before purposes were validated
+/// (2026-04-10) is not written to an export, as the firmware's
+/// `export_personas` and `registry_counts` filter it, but counted unreadable,
+/// so the rest of the export still restores. Written, it would refuse.
+#[test]
+fn an_entry_from_before_purpose_validation_is_exported_as_unreadable() {
+    let b = board(&[1]);
+    let mut r = registry(&[2]);
+    let legacy = [("nostr:persona:a|b", None), ("   ", None), ("nostr:persona:fine", Some(""))];
+    for (i, (purpose, name)) in legacy.iter().enumerate() {
+        r[0].push((purpose.to_string(), 0, name.map(str::to_string), [0x40 + i as u8; 32]));
+    }
+    // As the firmware filters it.
+    let kept: Registry = r
+        .iter()
+        .map(|list| list.iter().filter(|(p, _, n, _)| crate::backup::exportable_persona(p, n.as_deref())).cloned().collect())
+        .collect();
+    let unreadable = (r[0].len() - kept[0].len()) as u32;
+    assert_eq!(unreadable, 3);
+    let ps = export_personas(&kept);
+    let masters = b.masters_v2(&ps);
+    let v = view_v2(&b, &masters, unreadable);
+    let (manifest, _) = export_manifest(&v).unwrap();
+    let payload = assemble_export(&walk(&v, 8_192).0, &manifest, STREAM_VERSION_PERSONAS).unwrap();
+    assert_eq!(payload.persona_registry_unreadable, 3);
+    let (stream, im, count) = import_stream_for(&payload, STREAM_VERSION_PERSONAS).unwrap();
+    assert_eq!(count, 2);
+    let staged = send_v2(&stream, im, count, &Plenty).unwrap().finish().unwrap();
+    assert_eq!(staged.masters[0].personas.len(), 2);
+
+    // Written as they are, the export would not come back.
+    let ps = export_personas(&r);
+    let masters = b.masters_v2(&ps);
+    let v = view_v2(&b, &masters, 0);
+    let back = export_manifest(&v).ok().and_then(|(manifest, _)| {
+        let payload = assemble_export(&walk(&v, 8_192).0, &manifest, STREAM_VERSION_PERSONAS).ok()?;
+        let (stream, im, count) = import_stream_for(&payload, STREAM_VERSION_PERSONAS).ok()?;
+        send_v2(&stream, im, count, &Plenty).ok()?.finish().ok()
+    });
+    assert!(back.is_none(), "an unvalidated purpose refuses the whole restore");
 }
 
 #[test]
@@ -1225,13 +1284,14 @@ fn personas_alone_are_a_restore_and_count_towards_matching() {
     let (stream, im, count) = import_stream_for(&payload, STREAM_VERSION_PERSONAS).unwrap();
     let stage = || send_v2(&stream, im, count, &Plenty).unwrap().finish().unwrap();
     let mut plan = plan_restore(stage(), &device(1)).unwrap();
-    plan.check_personas(derives, |_| false, 64).unwrap();
+    plan.plan_personas(|_| false, 64).unwrap();
+    assert_eq!(plan.verify_personas(derives), Ok(()));
     assert_eq!(plan.prompt(|_| false).as_deref(), Some("Add 2 personas?\nbackup holds no slots"));
     assert!(!plan.writes_tables(|_| false), "only personas: no table is written");
     assert_eq!(plan.prompt(|_| true).as_deref(), Some("Empty 1 identity?\nand add 2 personas"));
     // All already held: nothing to do, so no card and nothing written.
     let mut plan = plan_restore(stage(), &device(1)).unwrap();
-    plan.check_personas(derives, |_| true, 0).unwrap();
+    plan.plan_personas(|_| true, 0).unwrap();
     assert_eq!(plan.prompt(|_| false), None);
     // No identity of this board: refused as before.
     assert_eq!(plan_restore(stage(), &[(0, [9; 32])]).err(), Some(ImportRefusal::NoMatchingIdentity));

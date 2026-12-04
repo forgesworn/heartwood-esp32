@@ -731,11 +731,19 @@ impl BackupPersona {
     /// label of 1 to `MAX_NAME_LEN` bytes, or none; a pubkey of 64
     /// lowercase hex digits. The stream's reader applies the same bounds.
     pub fn well_formed(&self) -> bool {
-        self.purpose.len() <= crate::persona_pack::MAX_PURPOSE_LEN
-            && crate::validate::validate_purpose(&self.purpose).is_ok()
-            && self.name.as_ref().is_none_or(|n| !n.is_empty() && n.len() <= crate::persona_pack::MAX_NAME_LEN)
-            && lower_hex_key(&self.pubkey).is_some()
+        exportable_persona(&self.purpose, self.name.as_deref()) && lower_hex_key(&self.pubkey).is_some()
     }
+}
+
+/// Whether a registry entry's purpose and label are ones a restore takes
+/// back ([`BackupPersona::well_formed`] less the key, which a registry entry
+/// holds as bytes). An export writes no other: an entry registered before
+/// purposes were validated (2026-04-10) would make every version 2 export
+/// of that board refuse to import, so it is counted unreadable instead.
+pub fn exportable_persona(purpose: &str, name: Option<&str>) -> bool {
+    purpose.len() <= crate::persona_pack::MAX_PURPOSE_LEN
+        && crate::validate::validate_purpose(purpose).is_ok()
+        && name.is_none_or(|n| !n.is_empty() && n.len() <= crate::persona_pack::MAX_NAME_LEN)
 }
 
 /// 64 lowercase hex digits as their 32 bytes, else `None`.
@@ -1242,12 +1250,16 @@ pub enum ImportRefusal {
     /// The board could not hold the staged restore. Nothing was changed.
     LowMemory = 11,
     /// A carried persona does not re-derive to its pubkey under the board's
-    /// identity (re-provisioned in another mode, or the file is wrong).
-    /// Refused whole before the card; a host may retry without personas.
+    /// identity (re-provisioned in another mode, the identity locked, or the
+    /// file is wrong). Checked after the RESTORE card's hold, before
+    /// anything is written (owner, 2026-12-04: a check before the card
+    /// answered "is this key this identity's persona?" with no press);
+    /// nothing was changed. A host offers the restore without personas.
     PersonaMismatch = 12,
     /// The registry (its cap or the flash) cannot take the personas the
-    /// restore adds. Refused before the card; a host may retry without
-    /// personas.
+    /// restore adds. Refused before the card (it reveals only counts);
+    /// nothing was changed. A host offers the restore without personas, so a
+    /// backup from a larger board still restores its pairings.
     PersonaRoom = 13,
 }
 
@@ -1469,7 +1481,7 @@ fn capped_one_frame_masters<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Ve
 
 /// A checked restore, ready for its card: the tables to install, each for
 /// the device's own master slot it matched, in the backup's order, and the
-/// persona registry entries it adds ([`RestorePlan::check_personas`]).
+/// persona registry entries it adds ([`RestorePlan::plan_personas`]).
 #[derive(Debug)]
 pub struct RestorePlan {
     pub restores: Vec<(u8, StagedSlots)>,
@@ -1481,8 +1493,10 @@ pub struct RestorePlan {
     pub bridge_secret: zeroize::Zeroizing<String>,
     pub signing_stripped: usize,
     pub inventory: InventoryReport,
-    /// Each matched identity's carried personas, by device slot, until
-    /// [`RestorePlan::check_personas`] turns them into `additions`.
+    /// Each matched identity's carried personas, by device slot. After
+    /// [`RestorePlan::plan_personas`], only those the board already serves
+    /// (still checked by [`RestorePlan::verify_personas`]); the rest have
+    /// moved to `additions`.
     pub personas: Vec<(u8, Vec<StagedPersona>)>,
     /// The personas the hold registers, each for its device slot: carried,
     /// checked, and not already on the board (by pubkey). Merge, add only
@@ -1550,29 +1564,16 @@ pub fn plan_restore(staged: StagedImport, device_masters: &[(u8, [u8; 32])]) -> 
 }
 
 impl RestorePlan {
-    /// The check before the card (owner decisions 1, 3, 4, 8): every carried
-    /// persona of a matched identity must re-derive to its pubkey under the
-    /// board's master (`derives(device_slot, persona)`: the master's secret
-    /// in its own mode, `derive::persona_root` and `derive::derives_to`; a
-    /// master that cannot derive, locked or failing, answers false), or the
-    /// whole restore is refused [`ImportRefusal::PersonaMismatch`]. Then the
-    /// additions are those the board does not already serve
-    /// (`registered(pubkey)`; where it does, its own entry and label stay),
-    /// and more than `room` of them (the registry's free places) is refused
+    /// The personas part of the plan before the card (owner decisions 1,
+    /// 4, 8), which looks at counts and keys only: the additions are the
+    /// carried personas the board does not already serve
+    /// (`registered(pubkey)`; where it does, its own entry and label stay,
+    /// and the carried copy stays in `personas` for the check), and more
+    /// than `room` of them (the registry's free places) is refused
     /// [`ImportRefusal::PersonaRoom`]; a heap that cannot hold the list of
-    /// additions is [`ImportRefusal::LowMemory`]. Nothing is written either
-    /// way.
-    pub fn check_personas(
-        &mut self,
-        mut derives: impl FnMut(u8, &StagedPersona) -> bool,
-        registered: impl Fn(&[u8; 32]) -> bool,
-        room: usize,
-    ) -> Result<(), ImportRefusal> {
-        for (device_slot, list) in &self.personas {
-            if !list.iter().all(|p| derives(*device_slot, p)) {
-                return Err(ImportRefusal::PersonaMismatch);
-            }
-        }
+    /// additions is [`ImportRefusal::LowMemory`]. Nothing is derived and
+    /// nothing written. The card then counts `additions`.
+    pub fn plan_personas(&mut self, registered: impl Fn(&[u8; 32]) -> bool, room: usize) -> Result<(), ImportRefusal> {
         // Counted first, then reserved fallibly (code 11, as staging is):
         // nothing proportional to the backup is allocated infallibly.
         let adding = self.personas.iter().flat_map(|(_, list)| list).filter(|p| !registered(&p.pubkey)).count();
@@ -1581,10 +1582,40 @@ impl RestorePlan {
         }
         let mut additions = Vec::new();
         additions.try_reserve_exact(adding).map_err(|_| ImportRefusal::LowMemory)?;
-        for (device_slot, list) in core::mem::take(&mut self.personas) {
-            additions.extend(list.into_iter().filter(|p| !registered(&p.pubkey)).map(|p| (device_slot, p)));
+        for (device_slot, list) in &mut self.personas {
+            // In place and in order (at most 64): no second list.
+            let mut i = 0;
+            while i < list.len() {
+                if registered(&list[i].pubkey) {
+                    i += 1;
+                } else {
+                    additions.push((*device_slot, list.remove(i)));
+                }
+            }
         }
         self.additions = additions;
+        Ok(())
+    }
+
+    /// The check after the RESTORE card's hold and before any write (owner
+    /// decision 3, moved after the hold on 2026-12-04): every carried
+    /// persona of a matched identity, added or already served, must
+    /// re-derive to its pubkey under the board's master
+    /// (`derives(device_slot, persona)`: the master's secret in its own
+    /// mode, `derive::persona_root` and `derive::derives_to`; a master that
+    /// cannot derive, locked or failing, answers false), or the whole
+    /// restore is refused [`ImportRefusal::PersonaMismatch`] with nothing
+    /// written. Run only once a hold approved a card: a restore with no card
+    /// writes nothing and is not checked, so no answer ever depends on a
+    /// derivation without a press.
+    pub fn verify_personas(&self, mut derives: impl FnMut(u8, &StagedPersona) -> bool) -> Result<(), ImportRefusal> {
+        let held = self.personas.iter().flat_map(|(slot, list)| list.iter().map(move |p| (*slot, p)));
+        let added = self.additions.iter().map(|(slot, p)| (*slot, p));
+        for (slot, p) in added.chain(held) {
+            if !derives(slot, p) {
+                return Err(ImportRefusal::PersonaMismatch);
+            }
+        }
         Ok(())
     }
 
@@ -1624,7 +1655,7 @@ impl RestorePlan {
     /// restore writes no pairing, empties no identity and adds no persona.
     /// With no card, every table in it is an empty one over an empty,
     /// readable one, no persona is added, and the caller writes nothing.
-    /// Run after [`RestorePlan::check_personas`], whose additions it counts.
+    /// Run after [`RestorePlan::plan_personas`], whose additions it counts.
     pub fn prompt(&self, replaces: impl Fn(u8) -> bool) -> Option<String> {
         restore_card(self.restore_slots, self.emptied(replaces), self.additions.len())
     }
@@ -1711,6 +1742,20 @@ pub(crate) fn lenient_count<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u3
 
 #[cfg(test)]
 mod tests {
+    /// The fixture `scripts/lib/backup-stream.test.mjs` also reads, so the
+    /// JS reader (which Sapwood copies) and this one cannot drift.
+    #[test]
+    fn persona_entries_are_judged_as_the_shared_fixture_says() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/persona-entry-cases.json")).unwrap();
+        for case in fixture["cases"].as_array().unwrap() {
+            let list = serde_json::Value::Array(vec![case["entry"].clone()]);
+            let read: super::PersonaList = serde_json::from_value(list).unwrap();
+            let ok = matches!(&read, super::PersonaList::Entries(e) if e.len() == 1);
+            assert_eq!(ok, case["ok"].as_bool().unwrap(), "{}", case["why"]);
+        }
+    }
+
     use super::*;
     use crate::policy::ConnectSlot;
 

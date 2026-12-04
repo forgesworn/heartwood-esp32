@@ -90,6 +90,8 @@ struct Board {
     payloads: Vec<Vec<u8>>,
     /// The stream version of the export session in progress.
     export_version: u8,
+    /// RESTORE cards raised (each one held unless `decline`).
+    cards: usize,
     sessions: StreamSessions<()>,
     sent: Vec<u8>,
     chunk_requests: usize,
@@ -179,19 +181,28 @@ impl Board {
             Ok(plan) => plan,
             Err(code) => return (FRAME_TYPE_BACKUP_IMPORT_RESPONSE, code.response().to_vec()),
         };
-        // The check before the card, as firmware `restore_staged` runs it.
-        let keys = self.keys.clone();
+        // As firmware `restore_staged` runs it: the plan before the card
+        // (keys and counts only), the card, then after its hold the
+        // re-derivation, before anything is written.
         let registry = &self.registry;
-        let checked = plan.check_personas(
-            |slot, p| keys.get(usize::from(slot)).is_some() && p.pubkey == persona_key(slot, &p.purpose, p.index),
-            |pk| registry.iter().flatten().any(|p| p.pubkey == *pk),
-            self.room,
-        );
-        if let Err(code) = checked {
+        if let Err(code) = plan.plan_personas(|pk| registry.iter().flatten().any(|p| p.pubkey == *pk), self.room) {
             return (FRAME_TYPE_BACKUP_IMPORT_RESPONSE, code.response().to_vec());
         }
+        let tables = &self.tables;
+        if plan.prompt(|m| tables.get(usize::from(m)).is_some_and(|t| !t.is_empty())).is_none() {
+            // No card: nothing is written and nothing is checked.
+            return (FRAME_TYPE_BACKUP_IMPORT_RESPONSE, vec![0x01]);
+        }
+        self.cards += 1;
         if self.decline {
             return (FRAME_TYPE_BACKUP_IMPORT_RESPONSE, ImportRefusal::Declined.response().to_vec());
+        }
+        let keys = self.keys.clone();
+        let verified = plan.verify_personas(|slot, p| {
+            keys.get(usize::from(slot)).is_some() && p.pubkey == persona_key(slot, &p.purpose, p.index)
+        });
+        if let Err(code) = verified {
+            return (FRAME_TYPE_BACKUP_IMPORT_RESPONSE, code.response().to_vec());
         }
         // The registry before the tables (one commit point; its rollback
         // is the firmware harness's to prove).
@@ -537,8 +548,10 @@ fn a_restore_adds_the_personas_a_board_lacks_and_reads_its_identities_again() {
     b.room -= 1;
     let board = board_backup(&mut b).unwrap();
     assert_eq!(board, BoardBackup { streams: true, personas: true });
+    let listed_before = signing_pubkeys(&mut b).unwrap();
     let outcome = import(&mut b, &backup, board).unwrap();
-    assert_eq!(outcome, ImportOutcome { personas_left_out: 0 });
+    assert_eq!(outcome, ImportOutcome { personas_left_out: 0, personas_sent: 6 });
+    assert!(restore_may_add_keys(&backup, outcome, &listed_before), "five keys were new");
     let begin = sent_payload(&b, FRAME_TYPE_BACKUP_IMPORT_BEGIN);
     assert_eq!(begin.len(), 1);
     assert_eq!(begin[0].len(), IMPORT_BEGIN_V2_LEN);
@@ -553,6 +566,20 @@ fn a_restore_adds_the_personas_a_board_lacks_and_reads_its_identities_again() {
         assert!(keys.contains(&p.pubkey));
     }
     assert_eq!(keys.len(), 2 + 6);
+
+    // Review item 5: the same restore again adds nothing, so the list is
+    // not read again; nor after one without personas, nor on a board that
+    // could not take them.
+    let outcome = import(&mut b, &backup, board).unwrap();
+    assert!(!restore_may_add_keys(&backup, outcome, &keys), "every carried key was listed");
+    let (bare, _) = backup.without_personas();
+    let outcome = import(&mut b, &bare, board).unwrap();
+    assert_eq!(outcome, ImportOutcome { personas_left_out: 0, personas_sent: 0 });
+    assert!(!restore_may_add_keys(&bare, outcome, &[]));
+    let mut beta45 = Board::new(true, &[0, 0]);
+    let board = board_backup(&mut beta45).unwrap();
+    let outcome = import(&mut beta45, &backup, board).unwrap();
+    assert!(!restore_may_add_keys(&backup, outcome, &[]), "nothing was sent");
 }
 
 #[test]
@@ -562,7 +589,7 @@ fn a_board_that_cannot_take_personas_restores_the_rest_and_says_how_many_it_left
     // beta.45: the version 1 stream, byte for byte what it was sent before.
     let mut beta45 = Board::new(true, &[0]);
     let board = board_backup(&mut beta45).unwrap();
-    assert_eq!(import(&mut beta45, &backup, board).unwrap(), ImportOutcome { personas_left_out: 5 });
+    assert_eq!(import(&mut beta45, &backup, board).unwrap(), ImportOutcome { personas_left_out: 5, personas_sent: 0 });
     let begin = sent_payload(&beta45, FRAME_TYPE_BACKUP_IMPORT_BEGIN);
     assert_eq!(begin[0].len(), IMPORT_BEGIN_LEN);
     let (_, manifest) = stream::import_stream(&backup.without_personas().0).unwrap();
@@ -572,7 +599,7 @@ fn a_board_that_cannot_take_personas_restores_the_rest_and_says_how_many_it_left
     // Before the stream: the one frame, without any persona list.
     let mut old = Board::new(false, &[0]);
     let board = board_backup(&mut old).unwrap();
-    assert_eq!(import(&mut old, &backup, board).unwrap(), ImportOutcome { personas_left_out: 5 });
+    assert_eq!(import(&mut old, &backup, board).unwrap(), ImportOutcome { personas_left_out: 5, personas_sent: 0 });
     assert_eq!(sent_payload(&old, FRAME_TYPE_BACKUP_IMPORT_REQUEST), [before.as_slice()]);
 }
 
@@ -589,6 +616,9 @@ fn a_persona_that_does_not_derive_refuses_the_whole_restore_until_it_is_left_out
     let words = import_refusal_words(ImportRefusal::PersonaMismatch as u8);
     assert!(matches!(&refused, Err(BackendError::Refused(r)) if *r == words), "{refused:?}");
     assert!(words.ends_with(RESTORE_WITHOUT_PERSONAS));
+    // The card was raised and held (no answer before a press), and the
+    // check after it wrote nothing.
+    assert_eq!(b.cards, 1, "the mismatch is answered only after a held card");
     assert!(tables_identical(&b.tables[0], &tables[0]));
     assert_eq!(b.registry, registry, "nothing written");
     // The restore without personas.
@@ -608,7 +638,8 @@ fn a_registry_without_room_refuses_before_anything_is_written() {
     let refused = import(&mut b, &backup, board);
     let words = import_refusal_words(ImportRefusal::PersonaRoom as u8);
     assert!(matches!(&refused, Err(BackendError::Refused(r)) if *r == words), "{refused:?}");
-    assert!(!words.ends_with(RESTORE_WITHOUT_PERSONAS), "room is not the file's fault");
+    assert_eq!(b.cards, 0, "room is refused before the card");
+    assert!(words.ends_with(RESTORE_WITHOUT_PERSONAS), "a larger board's backup still restores its pairings");
     assert!(b.tables[0].is_empty() && b.registry[0].is_empty());
     // Room for the five it lacks is enough, whatever the file carries.
     b.room = 5;

@@ -2,7 +2,7 @@
 //! version 2, `docs/2026-12-04-persona-registry-backup-design.md`), measured
 //! on the built codec: `backup_stream`'s `P` record writer and reader, the
 //! version 2 stager and its admission, `backup::plan_restore` and
-//! `RestorePlan::check_personas` with the real derivation, and
+//! `RestorePlan::plan_personas` and `verify_personas` with the real derivation, and
 //! `stage_one_frame_import` (which must not see personas at all).
 //!
 //! The admission check is the point. BEGIN asks the heap for
@@ -337,7 +337,8 @@ fn persona_registry_backup_costs() {
             let root = derive::persona_root(&master_secret(slot), true).unwrap();
             derive::derives_to(&root, &p.purpose, p.index, &p.pubkey)
         };
-        plan.check_personas(derives, |_| false, 64).unwrap();
+        plan.plan_personas(|_| false, 64).unwrap();
+        plan.verify_personas(derives).unwrap();
         assert_eq!(plan.additions.len(), 15);
     });
     // The same at the registry's largest: 64 derived personas at the cap
@@ -359,7 +360,8 @@ fn persona_registry_backup_costs() {
             let root = derive::persona_root(&master_secret(slot), true).unwrap();
             derive::derives_to(&root, &p.purpose, p.index, &p.pubkey)
         };
-        plan.check_personas(derives, |_| false, 64).unwrap();
+        plan.plan_personas(|_| false, 64).unwrap();
+        plan.verify_personas(derives).unwrap();
         assert_eq!(plan.additions.len(), 64);
     });
 

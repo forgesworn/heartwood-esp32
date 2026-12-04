@@ -968,6 +968,56 @@ table rewrite from several KB to one pairing, so a full board would erase
 far less on a fallback. It needs a migration and a new boot loader, and is
 not built.
 
+**Pairing tables are compact records.** `connslots_N` now holds a binary
+record (`common/src/pairing_record.rs`) rather than JSON, about a sixth of
+the size, under the same key. The decoder is strict: a bad CRC, a truncated
+or extended record, a non-minimal varint, an unknown flag or method bit, a
+repeated or out-of-range client-key index, a cap exceeded or any rule
+`validate_slot_table` enforces refuses the whole table, which the loader then
+treats as any unreadable table: the identity is quarantined and no default
+pairing is made from `master_N_conn`. The first boot on this firmware
+rewrites a JSON table as a record only in place, beside the JSON, after the
+legacy credential is removed and the record has decoded back to the table in
+RAM; it reads the record back and compares it again before it counts. A cut
+at any point leaves the JSON or the record, never neither, and any failure
+keeps serving the JSON and tries again at the next boot rather than
+quarantining. A record that does not read back is replaced by the JSON
+again; if that write also fails, the next boot reads whichever table is on
+flash, and a record that is truly damaged quarantines the identity like any
+unreadable table. No test covers that double failure. A table the boot
+changes (the client-grants migration, or
+removing an ambiguous client key) is still saved through the ordinary save
+path, which quarantines if that save fails, as before.
+
+No record is ever written while the pre-migration `master_N_conn`
+credential is on flash. Beside a present table a save removes it first;
+beside no table (the first save of a pairing rebuilt from it) the save keeps
+it and writes JSON, as before the record, since removing it first would lose
+both the pairing and the credential if the write failed; backup recovery
+writes `[]` rather than the empty record while it stays. The boot migration
+does not run while it cannot be removed.
+
+Downgrade to 0.18.0-beta.13 or later (`ce6bf30` on): that firmware reads a
+record as a present table it cannot parse, so it quarantines that identity:
+no pairing is served, and since only a proven-absent table lets it rebuild a
+default pairing from `master_N_conn`, nothing is resurrected. This includes
+the 7-byte empty record, which an emptied table or a backup recovery writes,
+where that firmware's own `[]` loaded as no pairings: after a downgrade an
+identity with no pairings is quarantined too. Being quarantined, the
+identity's table is not rewritten either, so upgrading again brings every
+pairing back. A backup file is unchanged (it is still JSON through
+`slot_codec`) and restores on either firmware; after a downgrade, the backup
+recovery path replaces the quarantined table (read from that code, not
+bench-run).
+
+Downgrade to 0.18.0-beta.12 or older: there is no quarantine. A table that
+does not parse reads as absent, so the identity serves no pairings, and the
+next pairing made there writes a new table over the record: the old pairings
+are lost, and a backup is the way back. Absent also sends that firmware to
+`master_N_conn` for a default, auto-approving pairing, but no record is ever
+beside that credential (above), so nothing is rebuilt and no authority is
+gained. OTA has no version floor, so nothing stops such a downgrade.
+
 ### Adding an unlock phone
 
 An enrolled phone holds a slot secret that, with the board's flash, releases

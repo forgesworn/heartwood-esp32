@@ -1604,11 +1604,17 @@ pub fn narrows_only(before: &ConnectSlot, after: &ConnectSlot) -> bool {
 /// Whether the table a master's `connslots_N` holds on flash (`stored`, or
 /// `None` when the key is absent) differs from the one RAM enforces (`ram`):
 /// a change RAM already holds that no save has written, such as a
-/// revocation whose save failed. Compared as the stored encoding, the codec
-/// the table is persisted with. An absent table and an empty one are the
-/// same (no pairings), so neither is "unsaved" for the other.
+/// revocation whose save failed. Compared as the stored encoding, in the
+/// codec the stored table was written with: a compact record
+/// (`pairing_record`) against RAM's record, JSON (a table not yet migrated,
+/// or one the record cannot hold) against RAM's JSON. An absent table and an
+/// empty one are the same (no pairings), so neither is "unsaved" for the
+/// other.
 pub fn slot_table_unsaved(stored: Option<&[u8]>, ram: &[ConnectSlot]) -> bool {
     match stored {
+        Some(bytes) if crate::pairing_record::is_record(bytes) => {
+            !crate::pairing_record::encodes_to(ram, bytes)
+        }
         Some(bytes) => !serde_json::to_vec(ram).is_ok_and(|encoded| encoded == bytes),
         None => !ram.is_empty(),
     }

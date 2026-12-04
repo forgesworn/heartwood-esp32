@@ -147,6 +147,12 @@ impl GrantSnapshot {
         self.explicit.len()
     }
 
+    /// Where `key` is in the member list (encoding order), without
+    /// allocating.
+    pub fn member_index(&self, key: &[u8; 32]) -> Option<usize> {
+        self.members.iter().position(|m| &m.key == key)
+    }
+
     /// Keys of all members, in encoding order.
     pub fn client_keys(&self) -> Vec<[u8; 32]> {
         self.members.iter().map(|m| m.key).collect()
@@ -227,35 +233,55 @@ impl GrantSnapshot {
 
     // --- encoding --------------------------------------------------------
 
-    /// Canonical lowercase hex encoding. See module docs for the layout.
-    pub fn encode(&self) -> String {
-        let mut bytes: Vec<u8> = Vec::with_capacity(MAX_BINARY);
+    /// Exact length of [`Self::encode_binary_into`]'s output.
+    pub fn binary_len(&self) -> usize {
+        5 + self.legacy_tags.len() * 8
+            + if self.legacy_bound.is_some() { 32 } else { 0 }
+            + self.members.len() * 35
+            + self.explicit.len() * 33
+    }
 
-        bytes.push(VERSION);
-        bytes.push(self.members.len() as u8);
-        bytes.push(self.legacy_tags.len() as u8);
-        bytes.push(if self.legacy_bound.is_some() { 1 } else { 0 });
-        bytes.push(self.explicit.len() as u8);
+    /// Append the canonical binary form (the bytes [`Self::encode`] writes as
+    /// hex) to `out`. It is self-delimiting: its five-byte header gives the
+    /// length, so a record can carry it with no length prefix
+    /// ([`Self::decode_binary_prefix`]).
+    pub fn encode_binary_into(&self, out: &mut Vec<u8>) {
+        self.encode_binary_with(|bytes| out.extend_from_slice(bytes));
+    }
+
+    /// The canonical binary form, handed to `put` piece by piece, so a caller
+    /// can count it or compare it with stored bytes without a buffer.
+    pub fn encode_binary_with(&self, mut put: impl FnMut(&[u8])) {
+        put(&[
+            VERSION,
+            self.members.len() as u8,
+            self.legacy_tags.len() as u8,
+            if self.legacy_bound.is_some() { 1 } else { 0 },
+            self.explicit.len() as u8,
+        ]);
 
         for tag in &self.legacy_tags {
-            bytes.extend_from_slice(tag);
+            put(tag);
         }
         if let Some(b) = &self.legacy_bound {
-            bytes.extend_from_slice(b);
+            put(b);
         }
 
         for m in &self.members {
-            bytes.extend_from_slice(&m.key);
-            bytes.push(m.flags);
-            bytes.push((m.revoked_mask & 0xff) as u8);
-            bytes.push(((m.revoked_mask >> 8) & 0xff) as u8);
+            put(&m.key);
+            put(&[m.flags, (m.revoked_mask & 0xff) as u8, ((m.revoked_mask >> 8) & 0xff) as u8]);
         }
 
         for (idx, id) in &self.explicit {
-            bytes.push(*idx);
-            bytes.extend_from_slice(id);
+            put(&[*idx]);
+            put(id);
         }
+    }
 
+    /// Canonical lowercase hex encoding. See module docs for the layout.
+    pub fn encode(&self) -> String {
+        let mut bytes: Vec<u8> = Vec::with_capacity(self.binary_len());
+        self.encode_binary_into(&mut bytes);
         let mut out = String::with_capacity(bytes.len() * 2);
         for b in bytes {
             out.push(HEX_LOWER[(b >> 4) as usize] as char);
@@ -290,7 +316,23 @@ impl GrantSnapshot {
             buf.push((hi << 4) | lo);
             i += 2;
         }
+        Self::decode_binary(&buf)
+    }
 
+    /// Decode exactly one binary snapshot: `buf` must hold it and nothing
+    /// else. The same validation as [`Self::decode`], which is this after
+    /// its hex step.
+    pub fn decode_binary(buf: &[u8]) -> Result<Self, GrantError> {
+        let (snapshot, used) = Self::decode_binary_prefix(buf)?;
+        if used != buf.len() {
+            return Err(GrantError::InvalidLegacySnapshot);
+        }
+        Ok(snapshot)
+    }
+
+    /// Decode the binary snapshot at the start of `buf`, returning it and
+    /// the bytes it took. Bytes after it are the caller's.
+    pub fn decode_binary_prefix(buf: &[u8]) -> Result<(Self, usize), GrantError> {
         // Header.
         if buf.len() < 5 {
             return Err(GrantError::InvalidLegacySnapshot);
@@ -320,9 +362,10 @@ impl GrantSnapshot {
             + if bound_present == 1 { 32 } else { 0 }
             + member_count * 35
             + explicit_count * 33;
-        if buf.len() != expected {
+        if expected > MAX_BINARY || buf.len() < expected {
             return Err(GrantError::InvalidLegacySnapshot);
         }
+        let buf = &buf[..expected];
 
         let mut cursor = 5usize;
 
@@ -419,12 +462,15 @@ impl GrantSnapshot {
             return Err(GrantError::InvalidLegacySnapshot);
         }
 
-        Ok(GrantSnapshot {
-            members,
-            legacy_tags,
-            legacy_bound,
-            explicit,
-        })
+        Ok((
+            GrantSnapshot {
+                members,
+                legacy_tags,
+                legacy_bound,
+                explicit,
+            },
+            expected,
+        ))
     }
 
     /// Restore into a fresh `GrantSet` under `context`.

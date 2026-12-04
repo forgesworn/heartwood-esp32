@@ -62,6 +62,10 @@ pub mod client_grants;
 #[cfg(feature = "nip46")]
 pub mod slot_codec;
 
+/// The compact binary form of a master's pairing table on flash.
+#[cfg(feature = "nip46")]
+pub mod pairing_record;
+
 /// Heartwood one-hold pairing: the owner mark, the setup hold's params,
 /// card and words, and Rule V / Rule D (signet-plans 2026-10-17 spec).
 #[cfg(feature = "nip46")]

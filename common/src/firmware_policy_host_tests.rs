@@ -40,6 +40,12 @@ pub struct MockNvsState {
     /// `nvs_budget::plan_replace` as the firmware's `ReplaceBlob` does, and
     /// `growth_allowed` its gate. `None` is unlimited.
     capacity: Option<usize>,
+    /// A power cut after this many more writes or erases: every one after it
+    /// changes nothing and fails, so the store is left as it was at the cut.
+    /// `None` is no cut.
+    writes_left: Option<usize>,
+    /// Damage the read of this key after skipping this many reads of it.
+    corrupt_read: Option<(String, usize)>,
 }
 
 impl MockNvsState {
@@ -49,6 +55,18 @@ impl MockNvsState {
 
     fn available(&self) -> usize {
         self.capacity.map_or(usize::MAX / 4, |c| c.saturating_sub(self.used()))
+    }
+
+    /// Whether a write or an erase may happen, counting it against a cut.
+    fn powered(&mut self) -> bool {
+        match self.writes_left.as_mut() {
+            None => true,
+            Some(0) => false,
+            Some(n) => {
+                *n -= 1;
+                true
+            }
+        }
     }
 }
 
@@ -137,6 +155,22 @@ impl NvsDefault {
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
         self.inner.borrow().store.get(key).cloned()
     }
+
+    /// Cut the power after `writes` more writes or erases (each one whole,
+    /// as `ReplaceBlob` and NVS make them): nothing after that lands.
+    pub fn cut_after_writes(&self, writes: usize) {
+        self.inner.borrow_mut().writes_left = Some(writes);
+    }
+
+    /// Power back: writes land again.
+    pub fn restore_power(&self) {
+        self.inner.borrow_mut().writes_left = None;
+    }
+
+    /// Return damaged bytes for one read of `key`, after `skip` good ones.
+    pub fn corrupt_read_after(&self, key: &str, skip: usize) {
+        self.inner.borrow_mut().corrupt_read = Some((key.to_string(), skip));
+    }
 }
 
 impl MockNvsState {
@@ -195,6 +229,23 @@ impl EspNvs<NvsDefault> {
     ) -> Result<Option<&'a [u8]>, &'static str> {
         let mut state = self.backend.inner.borrow_mut();
         state.record(key, NvsOp::GetBlob);
+        let damaged = match state.corrupt_read.as_mut() {
+            Some((k, 0)) if k == key => true,
+            Some((k, n)) if k == key => {
+                *n -= 1;
+                false
+            }
+            _ => false,
+        };
+        if damaged {
+            state.corrupt_read = None;
+            if let Some(bytes) = state.store.get(key).cloned() {
+                let n = bytes.len().min(out.len());
+                out[..n].copy_from_slice(&bytes[..n]);
+                out[n / 2] ^= 0x01;
+                return Ok(Some(&out[..n]));
+            }
+        }
         if let Some(kind) = state.take_fault(key, NvsOp::GetBlob) {
             match kind {
                 FaultKind::ReadError => return Err("injected get_blob error"),
@@ -229,6 +280,9 @@ impl EspNvs<NvsDefault> {
     pub fn set_blob(&mut self, key: &str, data: &[u8]) -> Result<(), &'static str> {
         let mut state = self.backend.inner.borrow_mut();
         state.record(key, NvsOp::SetBlob);
+        if !state.powered() {
+            return Err("power cut");
+        }
         if let Some(kind) = state.take_fault(key, NvsOp::SetBlob) {
             match kind {
                 FaultKind::WriteFailBeforeCommit => return Err("injected write failure"),
@@ -246,6 +300,9 @@ impl EspNvs<NvsDefault> {
     pub fn remove(&mut self, key: &str) -> Result<bool, &'static str> {
         let mut state = self.backend.inner.borrow_mut();
         state.record(key, NvsOp::Remove);
+        if !state.powered() {
+            return Err("power cut");
+        }
         if let Some(kind) = state.take_fault(key, NvsOp::Remove) {
             match kind {
                 FaultKind::RemoveFail => return Err("injected remove failure"),
@@ -288,6 +345,11 @@ pub fn write_blocked(key: &str) -> bool {
     FAILED_WRITES.with(|f| f.borrow().blocks(key))
 }
 
+/// A restart, as far as the write blocks go: they last one boot.
+fn restart() {
+    FAILED_WRITES.with(|f| *f.borrow_mut() = heartwood_common::nvs_budget::FailedWrites::new());
+}
+
 fn record_failure(key: &str, len: usize) -> bool {
     FAILED_WRITES.with(|f| f.borrow_mut().record(key, len))
 }
@@ -323,7 +385,13 @@ impl EspNvs<NvsDefault> {
             }),
             Plan::Direct => Err("not enough space"),
             Plan::EraseFirst => {
-                self.backend.inner.borrow_mut().store.remove(key);
+                {
+                    let mut state = self.backend.inner.borrow_mut();
+                    if !state.powered() {
+                        return Err("power cut");
+                    }
+                    state.store.remove(key);
+                }
                 if !room(self) {
                     return Err("not enough space");
                 }
@@ -559,6 +627,18 @@ fn legacy_slot_json(secret_byte: u8) -> String {
 /// Raw legacy secret bytes (32 bytes, byte-repeat).
 fn legacy_secret_bytes(byte: u8) -> Vec<u8> {
     vec![byte; 32]
+}
+
+/// Bytes a table takes on flash as a compact record.
+fn record_len(slots: &[heartwood_common::policy::ConnectSlot]) -> usize {
+    heartwood_common::pairing_record::encode(slots, usize::MAX).unwrap().len()
+}
+
+/// A label long enough that a table of a pairing or two is several NVS
+/// chunks (over `nvs_budget::FIRST_CHUNK_MIN`, 400 bytes), as every table
+/// was before the compact record: a failed write of it blocks the key.
+fn long_label(name: &str) -> String {
+    format!("{name} {}", "x".repeat(300))
 }
 
 // ---------------------------------------------------------------------------
@@ -953,7 +1033,7 @@ fn full_storage_drops_the_avatar_cache_before_refusing_pairings() {
     nvs.backend.seed("iman0", b"TheCryptoDonkey");
     nvs.backend.seed("imav3", &vec![0u8; 8194]);
     let mut engine = PolicyEngine::new();
-    engine.create_slot(0, "app".into(), secret_hex(0x06)).unwrap();
+    engine.create_slot(0, long_label("app"), secret_hex(0x06)).unwrap();
     // No room for the table until the avatars go: they are dropped before
     // the write, and the write lands.
     nvs.backend.limit_headroom(20);
@@ -963,7 +1043,7 @@ fn full_storage_drops_the_avatar_cache_before_refusing_pairings() {
 
     // A write that fails is not retried: a table is several chunks, and a
     // failed multi-chunk write is not repeated in the same boot.
-    engine.create_slot(0, "second".into(), secret_hex(0x07)).unwrap();
+    engine.create_slot(0, long_label("second"), secret_hex(0x07)).unwrap();
     nvs.backend.limit_headroom(10_000);
     nvs.backend.fail_once(NvsOp::SetBlob, CONNSLOTS_0, FaultKind::WriteFailBeforeCommit);
     assert!(!engine.persist_slots(&mut nvs, 0));
@@ -1376,7 +1456,8 @@ fn an_ordinary_change_on_a_full_partition_is_saved_too() {
 fn full_pairing_at_bench_headroom() -> (EspNvs<NvsDefault>, PolicyEngine, u8, Vec<String>) {
     let mut nvs = EspNvs::new();
     let mut engine = PolicyEngine::new();
-    let slot = engine.create_slot(0, "full".into(), secret_hex(2)).unwrap();
+    // A label that keeps the table several chunks (`long_label`).
+    let slot = engine.create_slot(0, format!("full {}", "x".repeat(100)), secret_hex(2)).unwrap();
     let clients: Vec<String> = (1..=8).map(pubkey_hex).collect();
     for client in &clients {
         assert!(engine.assign_pubkey_to_slot(0, slot, client.clone()));
@@ -1485,7 +1566,7 @@ fn a_revocation_that_cannot_be_rewritten_is_never_rolled_back() {
 
 #[test]
 fn a_lost_single_chunk_table_can_still_be_saved_by_a_later_change() {
-    // Revoking the only pairing leaves "[]", one chunk. With no room it is
+    // Revoking the only pairing leaves the empty table, one chunk. With no room it is
     // erased first; both writes after the erase fail, but the key is not
     // blocked, so the reply may promise a later save, and one lands.
     let (mut nvs, mut engine) = full_table(1);
@@ -1503,12 +1584,12 @@ fn a_lost_single_chunk_table_can_still_be_saved_by_a_later_change() {
     let reply = outcome.describe("pairing revocation").unwrap_err();
     assert!(reply.starts_with("storage_full: ") && reply.contains("unless a later change"), "{reply}");
     assert!(engine.persist_slots(&mut nvs, 0));
-    assert_eq!(nvs.backend.get(CONNSLOTS_0).unwrap(), b"[]");
+    assert_eq!(nvs.backend.get(CONNSLOTS_0).unwrap(), heartwood_common::pairing_record::empty_table());
 }
 
 #[test]
 fn a_revocation_that_fails_with_the_old_table_intact_holds_until_restart() {
-    // Revoking the only pairing leaves "[]", one chunk, written in place;
+    // Revoking the only pairing leaves the empty table, one chunk, written in place;
     // that write fails cleanly, so the old table is still on flash and the
     // revocation holds until the restart only.
     let (mut nvs, mut engine) = full_table(1);
@@ -1563,14 +1644,15 @@ fn a_cut_inside_an_erase_first_rewrite_leaves_no_pairings_not_a_legacy_one() {
 fn a_growing_table_keeps_room_to_rewrite_in_place() {
     let (mut nvs, mut engine) = full_table(4);
     let stored = nvs.backend.get(CONNSLOTS_0).unwrap();
-    nvs.backend.limit_headroom(160);
 
     // A fifth pairing would fit, but leave too little room to rewrite the
-    // table in place afterwards: refused, nothing written.
+    // table in place afterwards: refused, nothing written. The room is just
+    // the new copy's.
     let snapshot = engine.snapshot_slot_state(0);
     engine.create_slot(0, "app 5".into(), secret_hex(0x77)).unwrap();
-    let grown = serde_json::to_string(engine.list_slots(0)).unwrap().len();
-    assert!(heartwood_common::nvs_budget::blob_entries(grown) <= 160, "the new copy alone fits");
+    let grown = record_len(engine.list_slots(0));
+    let room = heartwood_common::nvs_budget::blob_entries(grown);
+    nvs.backend.limit_headroom(room);
     assert!(!engine.persist_slots(&mut nvs, 0));
     assert!(engine.restore_slot_state_durably(&mut nvs, snapshot));
     assert_eq!(nvs.backend.get(CONNSLOTS_0).unwrap(), stored);
@@ -1578,7 +1660,7 @@ fn a_growing_table_keeps_room_to_rewrite_in_place() {
     // Pairings outrank cached avatars: with one to drop, the same pairing
     // goes through, and a revocation afterwards still fits in place.
     nvs.backend.seed("imav0", &vec![0u8; 8194]);
-    nvs.backend.limit_headroom(160);
+    nvs.backend.limit_headroom(room);
     let fifth = engine.create_slot(0, "app 5".into(), secret_hex(0x77)).unwrap();
     assert!(engine.persist_slots(&mut nvs, 0));
     assert!(!nvs.backend.contains("imav0"));
@@ -1681,7 +1763,7 @@ fn a_revocation_on_a_quarantined_identity_asks_for_a_restart_not_a_repeat() {
 fn a_revocation_whose_table_cannot_be_read_asks_for_a_restart_not_a_repeat() {
     // Review finding: the stored table stops reading mid-boot. The save
     // fails, and a repeat finds no stored copy to compare (`stored_slots` is
-    // `None`), so it answers "no such slot". One pairing, so its "[]" is one
+    // `None`), so it answers "no such slot". One pairing, so its empty table is one
     // chunk and a failed write does not block the key.
     let (mut nvs, mut engine) = full_table(1);
     assert!(engine.revoke_slot(0, 0));
@@ -1725,9 +1807,9 @@ fn a_pairing_the_growth_gate_refuses_says_storage_full_and_a_fault_does_not() {
     // Short of room: the gate refuses before anything is written.
     let (mut nvs, mut engine) = full_table(4);
     let stored = nvs.backend.get(CONNSLOTS_0).unwrap();
-    nvs.backend.limit_headroom(160);
     let snapshot = engine.snapshot_slot_state(0);
     engine.create_slot(0, "app 5".into(), secret_hex(0x77)).unwrap();
+    nvs.backend.limit_headroom(heartwood_common::nvs_budget::blob_entries(record_len(engine.list_slots(0))));
     nvs.backend.take_log();
     assert_eq!(engine.try_persist_slots(&mut nvs, 0), Err(SlotSaveError::NoRoom));
     assert!(
@@ -1745,7 +1827,7 @@ fn a_pairing_the_growth_gate_refuses_says_storage_full_and_a_fault_does_not() {
     // With room, a failed write is a fault, not a full board. (Last: the
     // failure blocks the key for the rest of this test thread's "boot".)
     let (mut nvs, mut engine) = full_table(4);
-    engine.create_slot(0, "app 6".into(), secret_hex(0x78)).unwrap();
+    engine.create_slot(0, long_label("app 6"), secret_hex(0x78)).unwrap();
     nvs.backend.fail_once(NvsOp::SetBlob, CONNSLOTS_0, FaultKind::WriteFailBeforeCommit);
     assert_eq!(engine.try_persist_slots(&mut nvs, 0), Err(SlotSaveError::Failed));
 }
@@ -1928,21 +2010,48 @@ fn a_login_press_records_no_identity_grant() {
 // The owner's T-Display on beta.38: 176 entries available with no picture
 // stored, one master, six pairings. Its table is modelled here (bound,
 // signing slots, each with an identity grant), not read from the board.
+//
+// As JSON those six pairings took 5,280 bytes; as a compact record they take
+// 816, so on the board itself the gates below no longer bite
+// (`the_migrated_board`). `the_board` keeps their figures, 176 entries free
+// beside a table of about 5.3 KB, by making each of its six pairings the
+// largest the record holds (eight client keys, sixteen identity grants), so
+// these tests still pin the gates' behaviour with a table large enough to
+// meet them.
 // ---------------------------------------------------------------------------
 
 const BOARD_AVAILABLE: usize = 176;
 const BOARD_LABELS: [&str; 7] =
     ["Sapwood", "nostrudel desktop", "Amethyst phone", "Coracle", "Primal web", "signet-app", "seventh app"];
 
-fn add_board_pairing(engine: &mut PolicyEngine, i: usize) {
+/// A pairing as the owner's board holds one: a bound, signing slot with an
+/// identity grant.
+fn add_typical_pairing(engine: &mut PolicyEngine, i: usize) {
     let b = 0x10 + i as u8;
-    let slot = engine.create_slot(0, BOARD_LABELS[i].to_string(), secret_hex(b)).unwrap();
+    let label = BOARD_LABELS.get(i).map_or_else(|| format!("app {i}"), |l| l.to_string());
+    let slot = engine.create_slot(0, label, secret_hex(b)).unwrap();
     assert!(engine.assign_pubkey_to_slot(0, slot, pubkey_hex(b + 0x40)));
     assert!(engine.upgrade_to_signing(0, slot));
     engine.record_identity(0, Ok(&pubkey_hex(b + 0x40)), &[0x99; 32]);
 }
 
-/// The board: six pairings saved, then 176 entries left.
+/// The largest pairing the record holds: eight client keys, sixteen
+/// identity grants.
+fn add_board_pairing(engine: &mut PolicyEngine, i: usize) {
+    let b = 0x10 + i as u8;
+    let slot = engine.create_slot(0, BOARD_LABELS[i].to_string(), secret_hex(b)).unwrap();
+    let keys: Vec<String> = (0..8).map(|k| pubkey_hex(0x40 + 8 * i as u8 + k)).collect();
+    for key in &keys {
+        assert!(engine.assign_pubkey_to_slot(0, slot, key.clone()));
+    }
+    assert!(engine.upgrade_to_signing(0, slot));
+    for g in 0..16 {
+        assert!(engine.record_identity(0, Ok(&keys[7]), &[0x80 + g; 32]));
+    }
+}
+
+/// The board's figures: six of the largest pairings saved, then 176
+/// entries left.
 fn the_board() -> (EspNvs<NvsDefault>, PolicyEngine) {
     let mut nvs = EspNvs::new();
     let mut engine = PolicyEngine::new();
@@ -1951,6 +2060,30 @@ fn the_board() -> (EspNvs<NvsDefault>, PolicyEngine) {
     }
     assert!(engine.persist_slots(&mut nvs, 0));
     nvs.backend.limit_headroom(BOARD_AVAILABLE);
+    (nvs, engine)
+}
+
+/// The owner's board as beta.38 left it: its six typical pairings as the
+/// JSON that firmware wrote, and 176 entries free. Returns the JSON too.
+fn the_board_on_json() -> (EspNvs<NvsDefault>, Vec<u8>) {
+    let mut engine = PolicyEngine::new();
+    for i in 0..6 {
+        add_typical_pairing(&mut engine, i);
+    }
+    let json = serde_json::to_vec(engine.list_slots(0)).unwrap();
+    let nvs = EspNvs::new();
+    nvs.backend.seed(CONNSLOTS_0, &json);
+    nvs.backend.limit_headroom(BOARD_AVAILABLE);
+    (nvs, json)
+}
+
+/// The owner's board after its first boot on this firmware: the table
+/// migrated to a record by the real loader.
+fn the_migrated_board() -> (EspNvs<NvsDefault>, PolicyEngine) {
+    let (mut nvs, _) = the_board_on_json();
+    let engine = PolicyEngine::load_from_nvs(&mut nvs, 1);
+    assert!(engine.storage_ready(0));
+    assert!(heartwood_common::pairing_record::is_record(&nvs.backend.get(CONNSLOTS_0).unwrap()));
     (nvs, engine)
 }
 
@@ -2014,7 +2147,7 @@ fn a_revocation_drops_the_picture_only_to_go_in_place() {
     // room is back, and not before: so the picture goes, and the revocation
     // is written beside the old table rather than after erasing it.
     assert!(engine.revoke_slot(0, 5));
-    let five = serde_json::to_string(engine.list_slots(0)).unwrap().len();
+    let five = record_len(engine.list_slots(0));
     let with = available(&nvs);
     assert!(blob_entries(five) > with && blob_entries(five) <= with + 75, "{five} bytes, {with} available");
     let six = nvs.backend.get(CONNSLOTS_0).unwrap().len();
@@ -2042,7 +2175,7 @@ fn the_seventh_pairing_is_refused_with_or_without_a_picture() {
     nvs.backend.seed("imav0", &picture(48));
     let snapshot = engine.snapshot_slot_state(0);
     add_board_pairing(&mut engine, 6);
-    let grown = serde_json::to_string(engine.list_slots(0)).unwrap().len();
+    let grown = record_len(engine.list_slots(0));
     // Even with the picture's room back (176 entries), the seventh is
     // refused: the picture stays, nothing is written.
     assert!(!growth_allowed(BOARD_AVAILABLE, Some(table.len()), grown, table.len()));
@@ -2256,4 +2389,598 @@ fn an_accepted_picture_survives_the_next_save_of_the_same_pairings() {
         assert_eq!(engine.try_persist_slots(&mut nvs, 0), Ok(()), "{headroom}");
         assert!(nvs.backend.contains("imav0"), "{headroom}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// The compact pairing record (`pairing_record`) on the board: the boot
+// migration from JSON, what older firmware makes of a record, power cuts
+// across the migration, and what fits now.
+// ---------------------------------------------------------------------------
+
+use heartwood_common::pairing_record::{self, tables_identical};
+use heartwood_common::policy::ConnectSlot;
+
+fn stored_table(nvs: &EspNvs<NvsDefault>) -> Vec<u8> {
+    nvs.backend.get(CONNSLOTS_0).unwrap()
+}
+
+fn json_slots(json: &[u8]) -> Vec<ConnectSlot> {
+    let (slots, format) = pairing_record::decode_stored(json).unwrap();
+    assert_eq!(format, pairing_record::StoredFormat::Json);
+    slots
+}
+
+fn writes_in(log: &[(String, NvsOp)]) -> usize {
+    log.iter().filter(|(_, op)| matches!(op, NvsOp::SetBlob | NvsOp::Remove)).count()
+}
+
+#[test]
+fn the_owners_board_migrates_in_place_and_gains_room() {
+    use heartwood_common::nvs_budget::stored_entries_min;
+    let (mut nvs, json) = the_board_on_json();
+    let want = json_slots(&json);
+    assert_eq!(json.len(), 5280, "the modelled board's JSON");
+    let engine = PolicyEngine::load_from_nvs(&mut nvs, 1);
+    assert!(engine.storage_ready(0));
+    assert!(tables_identical(engine.list_slots(0), &want), "served as the JSON held it");
+    let record = stored_table(&nvs);
+    assert!(pairing_record::is_record(&record));
+    assert_eq!(record.len(), 816);
+    assert!(tables_identical(&pairing_record::decode(&record).unwrap(), &want));
+    // The JSON's entries come back, less the record's: 176 + 167 - 28.
+    assert_eq!(available(&nvs), BOARD_AVAILABLE + stored_entries_min(json.len()) - stored_entries_min(record.len()));
+    assert_eq!(available(&nvs), 315);
+    // The next boot reads the record and writes nothing.
+    nvs.backend.take_log();
+    let again = PolicyEngine::load_from_nvs(&mut nvs, 1);
+    assert!(again.storage_ready(0));
+    assert!(tables_identical(again.list_slots(0), &want));
+    assert_eq!(writes_in(&nvs.backend.take_log()), 0);
+}
+
+#[test]
+fn on_the_migrated_board_pairings_fill_to_the_cap() {
+    // The plan's goal for the board: the cap, not storage, now limits one
+    // identity. Beta.38's seventh pairing was refused by the growth gate.
+    let (mut nvs, mut engine) = the_migrated_board();
+    for i in 6..16 {
+        add_typical_pairing(&mut engine, i);
+        assert_eq!(engine.try_persist_slots(&mut nvs, 0), Ok(()), "pairing {}", i + 1);
+    }
+    assert_eq!(engine.list_slots(0).len(), 16);
+    assert!(engine.create_slot(0, "app 16".into(), secret_hex(0x7F)).is_none(), "the cap refuses the 17th");
+    let sixteen = stored_table(&nvs);
+    assert!(sixteen.len() < 2400, "{} bytes", sixteen.len());
+    let reloaded = PolicyEngine::load_from_nvs(&mut nvs, 1);
+    assert!(tables_identical(reloaded.list_slots(0), engine.list_slots(0)));
+    // Beside sixteen pairings: a 64px picture, a persona and a phone.
+    assert!(nvs::avatar_allowed(&nvs, "imav0", picture(64).len(), None));
+    assert!(personas::capacity_check(&nvs, Keep).is_ok());
+    assert!(nvs::growth_allowed(&nvs, "dk_ph", 140));
+}
+
+#[test]
+fn a_migration_with_no_room_beside_the_json_writes_nothing_and_retries_next_boot() {
+    // In place only: never erased first, so never neither table.
+    let (mut nvs, json) = the_board_on_json();
+    nvs.backend.limit_headroom(10);
+    let engine = PolicyEngine::load_from_nvs(&mut nvs, 1);
+    assert!(engine.storage_ready(0), "a format migration never quarantines");
+    assert!(tables_identical(engine.list_slots(0), &json_slots(&json)));
+    assert_eq!(stored_table(&nvs), json);
+    assert!(!nvs::write_blocked(CONNSLOTS_0));
+    nvs.backend.limit_headroom(BOARD_AVAILABLE);
+    let engine = PolicyEngine::load_from_nvs(&mut nvs, 1);
+    assert!(engine.storage_ready(0));
+    assert!(pairing_record::is_record(&stored_table(&nvs)));
+}
+
+#[test]
+fn a_migration_whose_write_fails_keeps_the_json_and_is_not_repeated_this_boot() {
+    let (mut nvs, json) = the_board_on_json();
+    nvs.backend.fail_once(NvsOp::SetBlob, CONNSLOTS_0, FaultKind::WriteFailBeforeCommit);
+    let mut engine = PolicyEngine::load_from_nvs(&mut nvs, 1);
+    assert!(engine.storage_ready(0));
+    assert!(tables_identical(engine.list_slots(0), &json_slots(&json)));
+    assert_eq!(stored_table(&nvs), json);
+    assert!(nvs::write_blocked(CONNSLOTS_0), "several chunks: not written again this boot");
+    assert!(engine.restart_needed(0));
+    // Nothing writes the key again in this boot, a change included.
+    assert!(engine.update_slot(0, 1, Some("renamed".into()), None, None, None));
+    assert!(!engine.persist_slots(&mut nvs, 0));
+    assert_eq!(stored_table(&nvs), json);
+    restart();
+    let engine = PolicyEngine::load_from_nvs(&mut nvs, 1);
+    assert!(engine.storage_ready(0));
+    assert!(pairing_record::is_record(&stored_table(&nvs)));
+    assert!(tables_identical(engine.list_slots(0), &json_slots(&json)));
+}
+
+#[test]
+fn a_record_that_does_not_read_back_is_replaced_by_the_json_again() {
+    let (mut nvs, json) = the_board_on_json();
+    // The loader's read, then the migration's read-back, damaged.
+    nvs.backend.corrupt_read_after(CONNSLOTS_0, 1);
+    let engine = PolicyEngine::load_from_nvs(&mut nvs, 1);
+    assert!(engine.storage_ready(0));
+    assert!(tables_identical(engine.list_slots(0), &json_slots(&json)));
+    assert_eq!(stored_table(&nvs), json, "the JSON is put back");
+    let engine = PolicyEngine::load_from_nvs(&mut nvs, 1);
+    assert!(engine.storage_ready(0));
+    assert!(pairing_record::is_record(&stored_table(&nvs)));
+}
+
+#[test]
+fn a_legacy_credential_that_cannot_be_removed_holds_the_migration_back() {
+    let (mut nvs, json) = the_board_on_json();
+    nvs.backend.seed(MASTER_0_CONN, &legacy_secret_bytes(0x5E));
+    nvs.backend.fail_once(NvsOp::Remove, MASTER_0_CONN, FaultKind::RemoveFail);
+    let engine = PolicyEngine::load_from_nvs(&mut nvs, 1);
+    assert!(engine.storage_ready(0));
+    assert!(tables_identical(engine.list_slots(0), &json_slots(&json)));
+    assert_eq!(stored_table(&nvs), json);
+    assert!(nvs.backend.contains(MASTER_0_CONN));
+    let engine = PolicyEngine::load_from_nvs(&mut nvs, 1);
+    assert!(engine.storage_ready(0));
+    assert!(pairing_record::is_record(&stored_table(&nvs)));
+    assert!(!nvs.backend.contains(MASTER_0_CONN), "removed first");
+}
+
+#[test]
+fn a_table_the_grants_migration_changes_still_quarantines_when_it_cannot_be_saved() {
+    // RAM differs from flash here (a legacy slot gains its snapshot), so a
+    // failed save is not a format retry: the identity is quarantined, as the
+    // client-grants migration always required.
+    let mut nvs = EspNvs::new();
+    nvs.backend.seed(CONNSLOTS_0, legacy_slot_json(0x5C).as_bytes());
+    nvs.backend.fail_once(NvsOp::SetBlob, CONNSLOTS_0, FaultKind::WriteFailBeforeCommit);
+    let engine = PolicyEngine::load_from_nvs(&mut nvs, 1);
+    assert!(!engine.storage_ready(0));
+    // Saved, it is a record.
+    restart();
+    let mut nvs = EspNvs::new();
+    nvs.backend.seed(CONNSLOTS_0, legacy_slot_json(0x5C).as_bytes());
+    let engine = PolicyEngine::load_from_nvs(&mut nvs, 1);
+    assert!(engine.storage_ready(0));
+    let record = pairing_record::decode(&stored_table(&nvs)).unwrap();
+    assert!(tables_identical(&record, engine.list_slots(0)));
+    assert!(record[0].client_grants.is_some());
+}
+
+#[test]
+fn an_unreadable_record_quarantines_and_never_resurrects_the_legacy_pairing() {
+    let (nvs, _) = the_migrated_board();
+    let mut damaged = stored_table(&nvs);
+    let mid = damaged.len() / 2;
+    damaged[mid] ^= 0x20;
+    let mut nvs = EspNvs::new();
+    nvs.backend.seed(CONNSLOTS_0, &damaged);
+    nvs.backend.seed(MASTER_0_CONN, &legacy_secret_bytes(0x5E));
+    let engine = PolicyEngine::load_from_nvs(&mut nvs, 1);
+    assert!(!engine.storage_ready(0));
+    assert!(engine.list_slots(0).is_empty());
+    let legacy_reads = nvs.backend.take_log().iter().filter(|(k, op)| k == MASTER_0_CONN && *op == NvsOp::GetBlob).count();
+    assert_eq!(legacy_reads, 0);
+    assert_eq!(stored_table(&nvs), damaged, "nothing rewritten");
+}
+
+#[test]
+fn a_table_the_record_cannot_hold_is_still_saved_as_json() {
+    // A client key listed twice is valid (the union dedups) but has no
+    // record encoding: the save writes JSON, as before, and it loads.
+    let mut nvs = EspNvs::new();
+    let mut engine = PolicyEngine::new();
+    let slot = engine.create_slot(0, "twice".into(), secret_hex(0x21)).unwrap();
+    assert!(engine.assign_pubkey_to_slot(0, slot, pubkey_hex(0x61)));
+    engine.slots_mut(0)[0].authorized_pubkeys.push(pubkey_hex(0x61));
+    assert!(engine.persist_slots(&mut nvs, 0));
+    let stored = stored_table(&nvs);
+    assert!(!pairing_record::is_record(&stored));
+    let reloaded = PolicyEngine::load_from_nvs(&mut nvs, 1);
+    assert!(reloaded.storage_ready(0));
+    assert!(tables_identical(reloaded.list_slots(0), engine.list_slots(0)));
+    assert_eq!(stored_table(&nvs), stored, "and is not migrated");
+}
+
+/// Firmware from 0.18.0-beta.13 (`ce6bf30`) up to the compact record loads
+/// `connslots_N` this way: its branch on the table and on `master_N_conn`,
+/// copied here by hand from `load_from_nvs` at `fd790af` (a frozen copy, not
+/// the shipped binary), with the same JSON reader (`slot_codec`,
+/// unchanged). `None` is a quarantined identity; `Some` the slots it serves.
+fn pre_record_loader(nvs: &EspNvs<NvsDefault>) -> Option<Vec<ConnectSlot>> {
+    match nvs.blob_len(CONNSLOTS_0) {
+        Ok(Some(len)) if len <= 64 * 1024 => {
+            let mut buf = vec![0u8; len];
+            match nvs.get_blob(CONNSLOTS_0, &mut buf) {
+                Ok(Some(data)) => serde_json::from_slice::<Vec<ConnectSlot>>(data).ok(),
+                _ => None,
+            }
+        }
+        Ok(Some(_)) | Err(_) => None,
+        Ok(None) => {
+            let mut secret = [0u8; 32];
+            match nvs.get_blob(MASTER_0_CONN, &mut secret) {
+                Ok(Some(bytes)) if bytes.len() == 32 => {
+                    Some(vec![ConnectSlot {
+                        slot_index: 0,
+                        label: "default".into(),
+                        secret: heartwood_common::hex::hex_encode(bytes),
+                        current_pubkey: None,
+                        allowed_methods: CONNECT_SAFE_METHODS.iter().map(|s| s.to_string()).collect(),
+                        allowed_kinds: vec![],
+                        auto_approve: true,
+                        signing_approved: false,
+                        strict_permissions: false,
+                        authorized_pubkeys: vec![],
+                        escalate: false,
+                        petition_on_deny: false,
+                        audit_child_wrap: false,
+                        guardian_notice_wrap: false,
+                        bound_identity: None,
+                        approved_identities: String::new(),
+                        was_bound: false,
+                        client_grants: None,
+                    }])
+                }
+                Ok(None) => Some(Vec::new()),
+                _ => None,
+            }
+        }
+    }
+}
+
+#[test]
+fn older_firmware_quarantines_a_record_and_the_pairings_return_on_upgrade() {
+    // A downgrade to beta.13 or later: the identity serves no pairing (fail
+    // closed), the legacy credential is not even read, and nothing is
+    // rewritten, since a quarantined identity's table is never written. The
+    // empty record is quarantined too, where `[]` loaded as no pairings.
+    // Back on this firmware every pairing is there. (Beta.12 and older read
+    // a record as no table: see `pre_quarantine_loader` and
+    // `a_record_is_never_written_beside_the_legacy_credential`.)
+    let (nvs, engine) = the_migrated_board();
+    let want = engine.list_slots(0).to_vec();
+    let record = stored_table(&nvs);
+    for table in [record, pairing_record::empty_table().to_vec()] {
+        let mut nvs = EspNvs::new();
+        nvs.backend.seed(CONNSLOTS_0, &table);
+        nvs.backend.seed(MASTER_0_CONN, &legacy_secret_bytes(0x5E));
+        assert!(pre_record_loader(&nvs).is_none(), "quarantined, not a default pairing");
+        let reads = nvs.backend.take_log();
+        assert!(!reads.iter().any(|(k, _)| k == MASTER_0_CONN), "the legacy credential is not read");
+        let upgraded = PolicyEngine::load_from_nvs(&mut nvs, 1);
+        assert!(upgraded.storage_ready(0));
+        if table.len() > 7 {
+            assert!(tables_identical(upgraded.list_slots(0), &want));
+        } else {
+            assert!(upgraded.list_slots(0).is_empty());
+        }
+    }
+    // The frozen loader is the real one: it reads beta.38's JSON, and
+    // absence still brings the legacy pairing back.
+    let (nvs, json) = the_board_on_json();
+    assert!(tables_identical(&pre_record_loader(&nvs).unwrap(), &json_slots(&json)));
+    let bare = EspNvs::new();
+    bare.backend.seed(MASTER_0_CONN, &legacy_secret_bytes(0x5E));
+    assert_eq!(pre_record_loader(&bare).unwrap()[0].label, "default");
+    // Beta.12 and older: a record is no table, so the pairings are not
+    // served, and with no credential beside it (this firmware never writes
+    // one there) nothing is rebuilt either.
+    let (nvs, _) = the_migrated_board();
+    assert!(!nvs.backend.contains(MASTER_0_CONN));
+    assert!(pre_quarantine_loader(&nvs).is_empty());
+    assert_eq!(pre_quarantine_loader(&bare)[0].label, "default", "the frozen loader is the real one");
+}
+
+/// Firmware up to 0.18.0-beta.12, before the quarantine (`ce6bf30^`),
+/// copied by hand from its `load_from_nvs`: a table that does not parse
+/// falls through to the legacy path, which rebuilds an auto-approving
+/// default pairing from any `master_N_conn` (its read buffer is 128 bytes,
+/// so any length is accepted); with no credential it serves no pairings.
+/// Returns the slots it serves for master 0.
+fn pre_quarantine_loader(nvs: &EspNvs<NvsDefault>) -> Vec<ConnectSlot> {
+    let len = nvs.blob_len(CONNSLOTS_0).ok().flatten().map_or(8192, |len| len.min(64 * 1024));
+    let mut buf = vec![0u8; len];
+    if let Ok(Some(data)) = nvs.get_blob(CONNSLOTS_0, &mut buf) {
+        if let Ok(slots) = serde_json::from_slice::<Vec<ConnectSlot>>(data) {
+            return slots;
+        }
+    }
+    let mut secret = [0u8; 128];
+    match nvs.get_blob(MASTER_0_CONN, &mut secret) {
+        Ok(Some(bytes)) => vec![ConnectSlot {
+            slot_index: 0,
+            label: "default".into(),
+            secret: heartwood_common::hex::hex_encode(bytes),
+            current_pubkey: None,
+            allowed_methods: CONNECT_SAFE_METHODS.iter().map(|s| s.to_string()).collect(),
+            allowed_kinds: vec![],
+            auto_approve: true,
+            signing_approved: false,
+            strict_permissions: false,
+            authorized_pubkeys: vec![],
+            escalate: false,
+            petition_on_deny: false,
+            audit_child_wrap: false,
+            guardian_notice_wrap: false,
+            bound_identity: None,
+            approved_identities: String::new(),
+            was_bound: false,
+            client_grants: None,
+        }],
+        _ => Vec::new(),
+    }
+}
+
+/// What flash may hold once this firmware has written: a record only with
+/// `master_0_conn` proven gone, so even beta.12's loader, which reads a
+/// record as no table, can rebuild no pairing from the credential.
+fn assert_no_record_beside_the_credential(nvs: &EspNvs<NvsDefault>, when: &str) {
+    let record = nvs.backend.get(CONNSLOTS_0).is_some_and(|t| pairing_record::is_record(&t));
+    assert!(!(record && nvs.backend.contains(MASTER_0_CONN)), "{when}: a record beside master_0_conn");
+    if record {
+        assert!(pre_quarantine_loader(nvs).is_empty(), "{when}: beta.12 serves nothing from a record");
+    }
+}
+
+#[test]
+fn a_record_is_never_written_beside_the_legacy_credential() {
+    // A board that has `master_0_conn` and no table yet: the first boot
+    // rebuilds its default pairing and saves it as JSON, keeping the
+    // credential (removing it first would lose both on a failed write). The
+    // next save, beside a present table, removes the credential and writes a
+    // record; while removal fails, it stays JSON.
+    for remove_fails in [false, true] {
+        let mut nvs = EspNvs::new();
+        nvs.backend.seed(MASTER_0_CONN, &legacy_secret_bytes(0x5E));
+        let mut engine = PolicyEngine::load_from_nvs(&mut nvs, 1);
+        assert!(engine.storage_ready(0));
+        assert_eq!(engine.list_slots(0)[0].label, "default");
+        assert!(!pairing_record::is_record(&stored_table(&nvs)), "first save: JSON beside the credential");
+        assert!(nvs.backend.contains(MASTER_0_CONN));
+        assert_no_record_beside_the_credential(&nvs, "first boot");
+        // Beta.12 reads that JSON: the same pairing, nothing more.
+        assert_eq!(pre_quarantine_loader(&nvs).len(), 1);
+
+        if remove_fails {
+            nvs.backend.fail_once(NvsOp::Remove, MASTER_0_CONN, FaultKind::RemoveFail);
+        }
+        engine.create_slot(0, "second app".into(), secret_hex(0x21)).unwrap();
+        assert!(engine.persist_slots(&mut nvs, 0));
+        assert_no_record_beside_the_credential(&nvs, "a save");
+        assert_eq!(pairing_record::is_record(&stored_table(&nvs)), !remove_fails);
+        assert_eq!(nvs.backend.contains(MASTER_0_CONN), remove_fails);
+
+        // The next boot: a JSON table is migrated once the credential goes.
+        restart();
+        let reloaded = PolicyEngine::load_from_nvs(&mut nvs, 1);
+        assert!(reloaded.storage_ready(0));
+        assert!(tables_identical(reloaded.list_slots(0), engine.list_slots(0)));
+        assert!(pairing_record::is_record(&stored_table(&nvs)));
+        assert!(!nvs.backend.contains(MASTER_0_CONN));
+        assert_no_record_beside_the_credential(&nvs, "second boot");
+    }
+}
+
+#[test]
+fn backup_recovery_writes_a_record_only_once_the_credential_is_gone() {
+    for remove_fails in [false, true] {
+        let mut nvs = EspNvs::new();
+        nvs.backend.seed(CONNSLOTS_0, b"corrupt");
+        nvs.backend.seed(MASTER_0_CONN, &legacy_secret_bytes(9));
+        let mut engine = PolicyEngine::load_from_nvs(&mut nvs, 1);
+        assert!(!engine.storage_ready(0));
+        if remove_fails {
+            nvs.backend.fail_once(NvsOp::Remove, MASTER_0_CONN, FaultKind::RemoveFail);
+        }
+        assert!(engine.recover_pairings_for_backup_restore(&mut nvs, 0));
+        let stored = stored_table(&nvs);
+        if remove_fails {
+            assert_eq!(stored, b"[]");
+        } else {
+            assert_eq!(stored, pairing_record::empty_table());
+        }
+        assert_no_record_beside_the_credential(&nvs, "backup recovery");
+    }
+}
+
+/// Run one boot cut after `cut` writes, then a clean boot; check that both
+/// serve `want` (or the first quarantined, where `first_may_quarantine`),
+/// that flash holds one readable table, never a resurrected legacy pairing,
+/// and that the clean boot finishes on a record. True once `cut` is past the
+/// last write the migration makes.
+fn cut_boot(seed: &dyn Fn(&EspNvs<NvsDefault>), want: &[ConnectSlot], cut: usize, first_may_quarantine: bool) -> bool {
+    let mut nvs = EspNvs::new();
+    seed(&nvs);
+    restart();
+    nvs.backend.cut_after_writes(cut);
+    let first = PolicyEngine::load_from_nvs(&mut nvs, 1);
+    let made = writes_in(&nvs.backend.take_log());
+    if first.storage_ready(0) {
+        assert!(tables_identical(first.list_slots(0), want), "cut {cut}: first boot");
+    } else {
+        assert!(first_may_quarantine, "cut {cut}: a format migration never quarantines");
+        assert!(first.list_slots(0).is_empty());
+    }
+    nvs.backend.restore_power();
+    restart();
+    let stored = stored_table(&nvs);
+    let (on_flash, _) = pairing_record::decode_stored(&stored).unwrap_or_else(|e| panic!("cut {cut}: {e:?}"));
+    let mut on_flash = on_flash;
+    heartwood_common::policy::migrate_client_grants(&mut on_flash).unwrap();
+    assert!(tables_identical(&on_flash, want), "cut {cut}: flash holds the old table or the new one");
+    let second = PolicyEngine::load_from_nvs(&mut nvs, 1);
+    assert!(second.storage_ready(0), "cut {cut}");
+    assert!(tables_identical(second.list_slots(0), want), "cut {cut}: second boot");
+    let legacy = secret_hex(0x5E);
+    assert!(!second.list_slots(0).iter().any(|s| s.secret == legacy), "cut {cut}: no legacy pairing");
+    assert!(pairing_record::is_record(&stored_table(&nvs)), "cut {cut}: migrated by the clean boot");
+    cut > made
+}
+
+#[test]
+fn a_cut_anywhere_in_the_format_migration_leaves_one_valid_table() {
+    let (_, json) = the_board_on_json();
+    let want = json_slots(&json);
+    for legacy in [false, true] {
+        let seed = |nvs: &EspNvs<NvsDefault>| {
+            nvs.backend.seed(CONNSLOTS_0, &json);
+            if legacy {
+                nvs.backend.seed(MASTER_0_CONN, &legacy_secret_bytes(0x5E));
+            }
+            nvs.backend.limit_headroom(BOARD_AVAILABLE);
+        };
+        let mut cut = 0;
+        while !cut_boot(&seed, &want, cut, false) {
+            cut += 1;
+        }
+        assert_eq!(cut, if legacy { 3 } else { 2 }, "every write was cut once");
+    }
+}
+
+#[test]
+fn a_cut_anywhere_in_the_grants_migration_leaves_one_valid_table() {
+    // A legacy JSON table (no snapshots) with its pre-migration credential
+    // and policy key: the repair path, written in place while there is
+    // room. A cut before the record lands quarantines that boot (as the
+    // grants migration always has); the next boot finds the JSON again.
+    let json = legacy_slot_json(0x5D);
+    let mut want = json_slots(json.as_bytes());
+    heartwood_common::policy::migrate_client_grants(&mut want).unwrap();
+    let seed = |nvs: &EspNvs<NvsDefault>| {
+        nvs.backend.seed(CONNSLOTS_0, json.as_bytes());
+        nvs.backend.seed(MASTER_0_CONN, &legacy_secret_bytes(0x5E));
+        nvs.backend.seed(POLICY_0, b"stale-policy-blob");
+        nvs.backend.limit_headroom(BOARD_AVAILABLE);
+    };
+    let mut cut = 0;
+    while !cut_boot(&seed, &want, cut, true) {
+        cut += 1;
+    }
+    assert!(cut >= 3);
+}
+
+// --- sizes -----------------------------------------------------------------------
+
+const SIZE_LABELS: [&str; 6] = ["nostrudel desktop", "Amethyst phone", "Coracle", "Primal web", "signet-app", "Wordle clone"];
+
+/// A pairing as the measurement in the plan made one: bound key(s), signing
+/// approved after the first press, `grants` identity grants.
+fn add_app(engine: &mut PolicyEngine, i: usize, keys: usize, grants: u8, next_key: &mut u32) {
+    let slot = engine.create_slot(0, SIZE_LABELS[i % SIZE_LABELS.len()].to_string(), secret_hex(0xA0 + i as u8)).unwrap();
+    let mut last = String::new();
+    for _ in 0..keys {
+        *next_key += 1;
+        let mut b = [0x5au8; 32];
+        b[..4].copy_from_slice(&next_key.to_be_bytes());
+        last = heartwood_common::hex::hex_encode(&b);
+        assert!(engine.assign_pubkey_to_slot(0, slot, last.clone()));
+    }
+    assert!(engine.upgrade_to_signing(0, slot));
+    for g in 0..grants {
+        engine.record_identity(0, Ok(last.as_str()), &[0x80 + g; 32]);
+    }
+}
+
+/// Pairings that land, round robin over `masters`, before the first refusal
+/// by the real growth gate, in `room` entries shared by the tables, each
+/// table `table(n)` bytes for `n` pairings.
+fn fill(room: usize, masters: usize, cap: usize, table: &dyn Fn(usize) -> usize) -> usize {
+    use heartwood_common::nvs_budget::{growth_allowed, stored_entries_min};
+    let mut n = vec![0usize; masters];
+    loop {
+        let mut progressed = false;
+        for m in 0..masters {
+            if n[m] >= cap {
+                continue;
+            }
+            let stored: usize = n.iter().filter(|&&c| c > 0).map(|&c| stored_entries_min(table(c))).sum();
+            let Some(avail) = room.checked_sub(stored) else { return n.iter().sum() };
+            let old = (n[m] > 0).then(|| table(n[m]));
+            let new = table(n[m] + 1);
+            let largest = n
+                .iter()
+                .enumerate()
+                .map(|(j, &c)| if j == m { new } else if c > 0 { table(c) } else { 0 })
+                .max()
+                .unwrap();
+            if !growth_allowed(avail, old, new, largest) {
+                return n.iter().sum();
+            }
+            n[m] += 1;
+            progressed = true;
+        }
+        if !progressed {
+            return n.iter().sum();
+        }
+    }
+}
+
+#[test]
+fn record_sizes_and_capacity_with_the_real_codec() {
+    // Bytes per pairing as stored, for the shapes the plan measured, and how
+    // many typical pairings the real growth gate admits from empty. Bounds
+    // are loose on purpose: they catch a codec that grows, not a byte.
+    // `--nocapture` prints the table.
+    let shape = |keys: usize, grants: u8| {
+        let mut e = PolicyEngine::new();
+        add_app(&mut e, 0, keys, grants, &mut 0);
+        e.list_slots(0).to_vec()
+    };
+    let mut strict = PolicyEngine::new();
+    let policy = heartwood_common::policy::ExactSlotPolicy {
+        allowed_methods: ["get_public_key", "sign_event", "nip44_encrypt", "nip44_decrypt"].iter().map(|s| s.to_string()).collect(),
+        allowed_kinds: vec![0, 1, 3, 6, 7, 9734, 10002, 30023],
+        auto_approve: true,
+        signing_approved: true,
+        escalate: false,
+        petition_on_deny: false,
+        audit_child_wrap: false,
+        guardian_notice_wrap: false,
+        bound_identity: Some(pubkey_hex(0x33)),
+    };
+    let s = strict.create_slot_with_exact_policy(0, "site link 00".into(), secret_hex(0xA0), policy).unwrap();
+    assert!(strict.assign_pubkey_to_slot(0, s, pubkey_hex(0x34)));
+    let shapes: [(&str, Vec<ConnectSlot>, core::ops::RangeInclusive<usize>); 5] = [
+        ("typical app: 1 key, signing, 1 identity grant", shape(1, 1), 120..=170),
+        ("re-paired app: 4 keys, 1 grant", shape(4, 1), 210..=270),
+        ("app signing as 3 identities: 1 key, 3 grants", shape(1, 3), 180..=240),
+        ("strict v2 / site link: 8 kinds, bound", strict.list_slots(0).to_vec(), 130..=190),
+        ("worst: 8 keys, 16 grants", shape(8, 16), 840..=920),
+    ];
+    println!("\n{:<48} {:>6} {:>7} {:>6}", "shape", "JSON", "record", "ratio");
+    for (name, slots, bounds) in &shapes {
+        let json = serde_json::to_vec(slots).unwrap().len() - 2;
+        let record = record_len(slots) - 7;
+        println!("{name:<48} {json:>6} {record:>7} {:>5.1}x", json as f64 / record as f64);
+        assert!(bounds.contains(&record), "{name}: {record} bytes");
+        assert!(json >= 3 * record, "{name}: {json} against {record}");
+    }
+
+    // Tables of n typical pairings, measured up to the cap of 16;
+    // extrapolated past it for "what storage alone allows".
+    let mut e = PolicyEngine::new();
+    let mut key = 0;
+    let mut sizes = vec![pairing_record::empty_table().len()];
+    for i in 0..16 {
+        add_app(&mut e, i, 1, 1, &mut key);
+        sizes.push(record_len(e.list_slots(0)));
+    }
+    let per = (sizes[16] - sizes[0]) as f64 / 16.0;
+    let table = |n: usize| if n <= 16 { sizes[n] } else { sizes[0] + (per * n as f64).ceil() as usize };
+    println!("six typical apps: {} bytes; sixteen: {} bytes ({per:.0} per pairing)", sizes[6], sizes[16]);
+    println!("{:>6} | {:>8} {:>8} | {:>9} {:>9}", "room", "1 id", "3 ids", "uncapped", "uncapped");
+    let mut rows = Vec::new();
+    for room in [150usize, 250, 344, 500] {
+        let row = (fill(room, 1, 16, &table), fill(room, 3, 16, &table), fill(room, 1, 255, &table), fill(room, 3, 255, &table));
+        println!("{room:>6} | {:>8} {:>8} | {:>9} {:>9}", row.0, row.1, row.2, row.3);
+        rows.push(row);
+    }
+    // The plan's sizing: 11/16 at 150, the cap of 16 for one identity from
+    // 250, 33 for three at 250, 48 (the cap) at 344 and 500.
+    assert!((9..=13).contains(&rows[0].0) && (13..=19).contains(&rows[0].1), "{:?}", rows[0]);
+    assert!(rows[1].0 == 16 && (28..=38).contains(&rows[1].1), "{:?}", rows[1]);
+    assert!(rows[2].0 == 16 && rows[2].1 >= 44, "{:?}", rows[2]);
+    assert!(rows[3].0 == 16 && rows[3].1 == 48, "{:?}", rows[3]);
+    assert!((28..=40).contains(&rows[2].2) && (42..=58).contains(&rows[2].3), "uncapped at 344: {:?}", rows[2]);
 }

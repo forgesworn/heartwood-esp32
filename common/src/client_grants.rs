@@ -29,7 +29,7 @@ use alloc::vec::Vec;
 mod snapshot;
 pub use snapshot::GrantSnapshot;
 
-const MAX_CLIENTS: usize = 8;
+pub(crate) const MAX_CLIENTS: usize = 8;
 const MAX_EXPLICIT_GRANTS: usize = 16;
 const MAX_LEGACY_TAGS: usize = 16;
 

@@ -24,7 +24,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::client_grants::GrantSnapshot;
-use crate::policy::ConnectSlot;
+use crate::policy::{key_hex, parse_key_hex, ConnectSlot};
 
 // Flags used in the compact `g4.p.2` policy word.
 const F_AUTO: u8 = 1;
@@ -114,8 +114,8 @@ impl LegacySlot {
         LegacySlot {
             slot_index: slot.slot_index,
             label: slot.label.clone(),
-            secret: slot.secret.clone(),
-            current_pubkey: slot.current_pubkey.clone(),
+            secret: key_hex(&slot.secret),
+            current_pubkey: slot.current_pubkey.as_ref().map(key_hex),
             // authority-bearing policy is suppressed in the projection path; here
             // we always copy, callers build the restrictive projection explicitly.
             allowed_methods: slot.allowed_methods.to_vec(),
@@ -123,7 +123,7 @@ impl LegacySlot {
             auto_approve: slot.auto_approve,
             signing_approved: slot.signing_approved,
             strict_permissions: slot.strict_permissions,
-            authorized_pubkeys: slot.authorized_pubkeys.clone(),
+            authorized_pubkeys: slot.authorized_pubkeys.iter().map(key_hex).collect(),
             escalate: slot.escalate,
             petition_on_deny: slot.petition_on_deny,
             audit_child_wrap: slot.audit_child_wrap,
@@ -140,14 +140,14 @@ impl LegacySlot {
         LegacySlot {
             slot_index: slot.slot_index,
             label: slot.label.clone(),
-            secret: slot.secret.clone(),
-            current_pubkey: slot.current_pubkey.clone(),
+            secret: key_hex(&slot.secret),
+            current_pubkey: slot.current_pubkey.as_ref().map(key_hex),
             allowed_methods: Vec::new(),
             allowed_kinds: Vec::new(),
             auto_approve: false,
             signing_approved: false,
             strict_permissions: true,
-            authorized_pubkeys: slot.authorized_pubkeys.clone(),
+            authorized_pubkeys: slot.authorized_pubkeys.iter().map(key_hex).collect(),
             escalate: false,
             petition_on_deny: false,
             audit_child_wrap: false,
@@ -166,13 +166,6 @@ fn is_lower_hex64(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-fn canonicalize_lower_hex64(s: &str) -> Option<String> {
-    if !is_lower_hex64(s) {
-        return None;
-    }
-    Some(String::from(s))
 }
 
 fn validate_methods<'a>(methods: impl ExactSizeIterator<Item = &'a str>) -> Result<(), &'static str> {
@@ -206,20 +199,16 @@ fn validate_kinds(kinds: &[u64]) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Distinct union of `current_pubkey` and `authorized_pubkeys`, canonical
-/// lowercase 64-hex, capped at [`MAX_MEMBERS`].
-fn member_union(slot: &ConnectSlot) -> Result<Vec<String>, &'static str> {
-    let mut out: Vec<String> = Vec::new();
-    if let Some(cur) = slot.current_pubkey.as_deref() {
-        let c = canonicalize_lower_hex64(cur).ok_or("bad current_pubkey")?;
-        if !out.contains(&c) {
-            out.push(c);
-        }
-    }
-    for k in &slot.authorized_pubkeys {
-        let c = canonicalize_lower_hex64(k).ok_or("bad authorized_pubkey")?;
-        if !out.contains(&c) {
-            out.push(c);
+/// Distinct union of `current_pubkey` and `authorized_pubkeys`, sorted
+/// (byte order, which is the order of their lowercase hex), capped at
+/// [`MAX_MEMBERS`]. Keys held as bytes are always well formed, so the
+/// "bad current_pubkey" / "bad authorized_pubkey" refusals this used to make
+/// are now the JSON reader's ([`slot_from_legacy`]).
+fn member_union(slot: &ConnectSlot) -> Result<Vec<[u8; 32]>, &'static str> {
+    let mut out: Vec<[u8; 32]> = Vec::new();
+    for k in slot.current_pubkey.iter().chain(slot.authorized_pubkeys.iter()) {
+        if !out.contains(k) {
+            out.push(*k);
         }
     }
     if out.len() > MAX_MEMBERS {
@@ -229,16 +218,15 @@ fn member_union(slot: &ConnectSlot) -> Result<Vec<String>, &'static str> {
     Ok(out)
 }
 
-fn snapshot_members(snapshot: &GrantSnapshot) -> Result<Vec<String>, &'static str> {
+fn snapshot_members(snapshot: &GrantSnapshot) -> Result<Vec<[u8; 32]>, &'static str> {
     let keys = snapshot.client_keys();
     if keys.len() > MAX_MEMBERS {
         return Err("snapshot too many members");
     }
-    let mut out: Vec<String> = Vec::with_capacity(keys.len());
+    let mut out: Vec<[u8; 32]> = Vec::with_capacity(keys.len());
     for k in keys {
-        let hex = encode_lower_hex(&k);
-        if !out.contains(&hex) {
-            out.push(hex);
+        if !out.contains(&k) {
+            out.push(k);
         }
     }
     out.sort();
@@ -336,6 +324,37 @@ fn check_strict_projection(proj: &LegacySlot) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// A slot's secret and client keys, read from the JSON's text. They must be
+/// lowercase 64-hex, which `validate_slot` always required of them; with
+/// keys held as bytes the reader refuses the others, in this order and with
+/// the words the validator used.
+fn slot_keys(
+    secret: &str,
+    current: Option<&str>,
+    authorized: &[String],
+) -> Result<([u8; 32], Option<[u8; 32]>, Vec<[u8; 32]>), &'static str> {
+    let secret = parse_key_hex(secret).ok_or("secret not lowercase 64-hex")?;
+    let current = current.map(|c| parse_key_hex(c).ok_or("bad current_pubkey")).transpose()?;
+    let mut keys: Vec<[u8; 32]> = Vec::with_capacity(authorized.len());
+    for k in authorized {
+        keys.push(parse_key_hex(k).ok_or("bad authorized_pubkey")?);
+    }
+    Ok((secret, current, keys))
+}
+
+/// A slot serialised with its secret blanked and no grant snapshot: the
+/// legacy JSON shape, `"secret":""`, exactly what serialising a copy with an
+/// empty secret and `client_grants: None` wrote. See `policy::redact_slot`.
+pub struct RedactedSlot<'a>(pub &'a ConnectSlot);
+
+impl Serialize for RedactedSlot<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut legacy = LegacySlot::from_connect(self.0);
+        legacy.secret = String::new();
+        legacy.serialize(serializer)
+    }
+}
+
 // --- SlotCodec ---------------------------------------------------------------
 
 /// Serialisation/deserialisation adapter for `ConnectSlot`.
@@ -403,17 +422,20 @@ impl SlotCodec {
         let Some(g4) = stored.g4.take() else {
             // Genuinely absent extension -> legacy semantics.
             let legacy = stored;
+            let (secret, current_pubkey, authorized_pubkeys) =
+                slot_keys(&legacy.secret, legacy.current_pubkey.as_deref(), &legacy.authorized_pubkeys)
+                    .map_err(D::Error::custom)?;
             return Ok(ConnectSlot {
                 slot_index: legacy.slot_index,
                 label: legacy.label,
-                secret: legacy.secret,
-                current_pubkey: legacy.current_pubkey,
+                secret,
+                current_pubkey,
                 allowed_methods: legacy.allowed_methods.into(),
                 allowed_kinds: legacy.allowed_kinds,
                 auto_approve: legacy.auto_approve,
                 signing_approved: legacy.signing_approved,
                 strict_permissions: legacy.strict_permissions,
-                authorized_pubkeys: legacy.authorized_pubkeys,
+                authorized_pubkeys,
                 escalate: legacy.escalate,
                 petition_on_deny: legacy.petition_on_deny,
                 audit_child_wrap: legacy.audit_child_wrap,
@@ -465,16 +487,16 @@ impl SlotCodec {
         // Membership re-check: snapshot must equal distinct union of retained
         // client keys in the projection, otherwise an old writer may have
         // tampered with membership.
-        let mut union: Vec<String> = Vec::new();
+        let mut union: Vec<[u8; 32]> = Vec::new();
         if let Some(cur) = stored.current_pubkey.as_deref() {
-            let c = canonicalize_lower_hex64(cur)
+            let c = parse_key_hex(cur)
                 .ok_or_else(|| D::Error::custom("bad current_pubkey"))?;
             if !union.contains(&c) {
                 union.push(c);
             }
         }
         for k in &stored.authorized_pubkeys {
-            let c = canonicalize_lower_hex64(k)
+            let c = parse_key_hex(k)
                 .ok_or_else(|| D::Error::custom("bad authorized_pubkey"))?;
             if !union.contains(&c) {
                 union.push(c);
@@ -492,19 +514,24 @@ impl SlotCodec {
             ));
         }
 
+        // Every key and the secret passed the checks above; now as bytes.
+        let (secret, current_pubkey, authorized_pubkeys) =
+            slot_keys(&stored.secret, stored.current_pubkey.as_deref(), &stored.authorized_pubkeys)
+                .map_err(D::Error::custom)?;
+
         // Rebuild runtime authority from `g4`. Snapshot is now the sole consent
         // authority, so the approved identity list is emptied.
         let mut slot = ConnectSlot {
             slot_index: stored.slot_index,
             label: stored.label,
-            secret: stored.secret,
-            current_pubkey: stored.current_pubkey,
+            secret,
+            current_pubkey,
             allowed_methods: methods.into(),
             allowed_kinds: kinds,
             auto_approve: false,
             signing_approved: false,
             strict_permissions: false,
-            authorized_pubkeys: stored.authorized_pubkeys,
+            authorized_pubkeys,
             escalate: false,
             petition_on_deny: false,
             audit_child_wrap: false,
@@ -549,9 +576,8 @@ pub fn validate_slot(slot: &ConnectSlot) -> Result<(), &'static str> {
     if slot.slot_index >= MAX_SLOT_INDEX {
         return Err("slot_index out of range");
     }
-    if !is_lower_hex64(&slot.secret) {
-        return Err("secret not lowercase 64-hex");
-    }
+    // The secret and client keys are bytes: the JSON reader has already
+    // refused any that were not lowercase 64-hex (`slot_keys`).
     validate_methods(slot.allowed_methods.iter())?;
     validate_kinds(&slot.allowed_kinds)?;
     if let Some(b) = slot.bound_identity.as_deref() {
@@ -639,7 +665,7 @@ struct OldSlot {
         ConnectSlot {
             slot_index: 0,
             label: "test".into(),
-            secret: "aa".repeat(32),
+            secret: crate::policy::key_of(&"aa".repeat(32)),
             current_pubkey: None,
             allowed_methods: crate::policy::MethodSet::new(),
             allowed_kinds: Vec::new(),
@@ -717,8 +743,8 @@ struct OldSlot {
         s.signing_approved = true;
         s.allowed_kinds = crate::owner_pairing::CAREFUL_KINDS.to_vec();
         s.auto_approve = true;
-        s.current_pubkey = Some(hex64(0x22));
-        s.authorized_pubkeys = vec![hex64(0x22)];
+        s.current_pubkey = Some(crate::policy::key_of(&hex64(0x22)));
+        s.authorized_pubkeys = vec![crate::policy::key_of(&hex64(0x22))];
         s.was_bound = true;
 
         let json = serde_json::to_string(&s).unwrap();
@@ -772,8 +798,8 @@ struct OldSlot {
         let mut s = base_slot();
         s.slot_index = 3;
         s.label = "ext".into();
-        s.current_pubkey = Some(hex64(0x22));
-        s.authorized_pubkeys = vec![hex64(0x22), hex64(0x33)];
+        s.current_pubkey = Some(crate::policy::key_of(&hex64(0x22)));
+        s.authorized_pubkeys = vec![crate::policy::key_of(&hex64(0x22)), crate::policy::key_of(&hex64(0x33))];
         s.allowed_methods = vec!["sign_event".into(), "ping".into()].into();
         s.allowed_kinds = vec![1, 4, 30023];
         s.auto_approve = true;
@@ -824,7 +850,7 @@ struct OldSlot {
         let mut s = base_slot();
         s.allowed_methods = vec!["sign_event".into()].into();
         s.strict_permissions = false;
-        s.authorized_pubkeys = vec![hex64(0x55)];
+        s.authorized_pubkeys = vec![crate::policy::key_of(&hex64(0x55))];
         let mut snap = GrantSnapshot::empty();
         snap.add_client([0x55; 32]).unwrap();
         s.client_grants = Some(snap);
@@ -857,7 +883,7 @@ struct OldSlot {
         // current membership as legacy eligibility, the resulting empty
         // snapshot has no authority until the user re-approves.
         let mut s = base_slot();
-        s.authorized_pubkeys = vec![hex64(0x66)];
+        s.authorized_pubkeys = vec![crate::policy::key_of(&hex64(0x66))];
         s.bound_identity = Some(hex64(0x77));
 
         s.client_grants = Some(GrantSnapshot::from_legacy(&s).unwrap());
@@ -873,7 +899,7 @@ struct OldSlot {
     #[test]
     fn outer_membership_tamper_rejected() {
         let mut s = base_slot();
-        s.authorized_pubkeys = vec![hex64(0x88)];
+        s.authorized_pubkeys = vec![crate::policy::key_of(&hex64(0x88))];
         let mut snap = GrantSnapshot::empty();
         snap.add_client([0x88; 32]).unwrap();
         s.client_grants = Some(snap);
@@ -897,7 +923,7 @@ struct OldSlot {
     #[test]
     fn secret_tamper_rejected() {
         let mut s = base_slot();
-        s.authorized_pubkeys = vec![hex64(0x8a)];
+        s.authorized_pubkeys = vec![crate::policy::key_of(&hex64(0x8a))];
         let mut snap = GrantSnapshot::empty();
         snap.add_client([0x8a; 32]).unwrap();
         s.client_grants = Some(snap);
@@ -918,7 +944,7 @@ struct OldSlot {
         // The projection's flags are hashed; editing them without updating h
         // must be detected.
         let mut s = base_slot();
-        s.authorized_pubkeys = vec![hex64(0x8b)];
+        s.authorized_pubkeys = vec![crate::policy::key_of(&hex64(0x8b))];
         let mut snap = GrantSnapshot::empty();
         snap.add_client([0x8b; 32]).unwrap();
         s.client_grants = Some(snap);
@@ -938,7 +964,7 @@ struct OldSlot {
     #[test]
     fn duplicate_g4_rejected() {
         let mut s = base_slot();
-        s.authorized_pubkeys = vec![hex64(0x8c)];
+        s.authorized_pubkeys = vec![crate::policy::key_of(&hex64(0x8c))];
         let mut snap = GrantSnapshot::empty();
         snap.add_client([0x8c; 32]).unwrap();
         s.client_grants = Some(snap);
@@ -982,7 +1008,7 @@ struct OldSlot {
     #[test]
     fn null_g4_fails() {
         let mut s = base_slot();
-        s.authorized_pubkeys = vec![hex64(0x8d)];
+        s.authorized_pubkeys = vec![crate::policy::key_of(&hex64(0x8d))];
         let mut snap = GrantSnapshot::empty();
         snap.add_client([0x8d; 32]).unwrap();
         s.client_grants = Some(snap);
@@ -998,7 +1024,7 @@ struct OldSlot {
     #[test]
     fn unknown_version_fails() {
         let mut s = base_slot();
-        s.authorized_pubkeys = vec![hex64(0x8e)];
+        s.authorized_pubkeys = vec![crate::policy::key_of(&hex64(0x8e))];
         let mut snap = GrantSnapshot::empty();
         snap.add_client([0x8e; 32]).unwrap();
         s.client_grants = Some(snap);
@@ -1015,7 +1041,7 @@ struct OldSlot {
     #[test]
     fn bad_truncated_hex_rejected() {
         let mut s = base_slot();
-        s.authorized_pubkeys = vec![hex64(0x8f)];
+        s.authorized_pubkeys = vec![crate::policy::key_of(&hex64(0x8f))];
         let mut snap = GrantSnapshot::empty();
         snap.add_client([0x8f; 32]).unwrap();
         s.client_grants = Some(snap);
@@ -1034,7 +1060,7 @@ struct OldSlot {
     #[test]
     fn overcaps_methods_rejected() {
         let mut s = base_slot();
-        s.authorized_pubkeys = vec![hex64(0x90)];
+        s.authorized_pubkeys = vec![crate::policy::key_of(&hex64(0x90))];
         let mut snap = GrantSnapshot::empty();
         snap.add_client([0x90; 32]).unwrap();
         s.client_grants = Some(snap);
@@ -1057,7 +1083,7 @@ struct OldSlot {
         // Two identical entries in authorized_pubkeys collapse to one union
         // member, which then mismatches the snapshot members count.
         let mut s = base_slot();
-        s.authorized_pubkeys = vec![hex64(0x91), hex64(0x92)];
+        s.authorized_pubkeys = vec![crate::policy::key_of(&hex64(0x91)), crate::policy::key_of(&hex64(0x92))];
         let mut snap = GrantSnapshot::empty();
         snap.add_client([0x91; 32]).unwrap();
         snap.add_client([0x91; 32]).unwrap_or(false);
@@ -1085,7 +1111,7 @@ struct OldSlot {
     #[test]
     fn no_accidental_bound_consent_after_roundtrip() {
         let mut s = base_slot();
-        s.authorized_pubkeys = vec![hex64(0x93)];
+        s.authorized_pubkeys = vec![crate::policy::key_of(&hex64(0x93))];
         s.bound_identity = Some(hex64(0x94));
         let mut snap = GrantSnapshot::empty();
         snap.add_client([0x93; 32]).unwrap();
@@ -1104,14 +1130,14 @@ struct OldSlot {
     fn grant_a_does_not_leak_to_b() {
         let mut a = base_slot();
         a.slot_index = 0;
-        a.authorized_pubkeys = vec![hex64(0xa1)];
+        a.authorized_pubkeys = vec![crate::policy::key_of(&hex64(0xa1))];
         let mut snap_a = GrantSnapshot::empty();
         snap_a.add_client([0xa1; 32]).unwrap();
         a.client_grants = Some(snap_a);
 
         let mut b = base_slot();
         b.slot_index = 1;
-        b.authorized_pubkeys = vec![hex64(0xb1)];
+        b.authorized_pubkeys = vec![crate::policy::key_of(&hex64(0xb1))];
         let mut snap_b = GrantSnapshot::empty();
         snap_b.add_client([0xb1; 32]).unwrap();
         b.client_grants = Some(snap_b);
@@ -1136,7 +1162,7 @@ struct OldSlot {
         assert!(validate_slot(&legacy).is_ok());
 
         let mut ext = base_slot();
-        ext.authorized_pubkeys = vec![hex64(0xc1)];
+        ext.authorized_pubkeys = vec![crate::policy::key_of(&hex64(0xc1))];
         let mut snap = GrantSnapshot::empty();
         snap.add_client([0xc1; 32]).unwrap();
         ext.client_grants = Some(snap);
@@ -1158,26 +1184,99 @@ struct OldSlot {
 
     #[test]
     fn legacy_invalid_fixture_allowed_when_grants_none() {
-        // Historical fixtures may carry bad slot_index/secret; we must not
-        // break the no-grants path.
+        // Historical fixtures may carry a bad slot_index; we must not break
+        // the no-grants path.
         let mut s = base_slot();
         s.slot_index = 200;
-        s.secret = "NOTHEX".into();
         let v = to_json(&s);
         let json = serde_json::to_string(&v).unwrap();
         let decoded: ConnectSlot = serde_json::from_str(&json).unwrap();
         assert!(decoded.client_grants.is_none());
         assert_eq!(decoded.slot_index, 200);
+        // A secret that is not lowercase 64-hex no longer reaches a slot,
+        // which holds it as bytes: the reader refuses it, where
+        // `validate_slot` used to (every load and save runs that).
+        let mut bad = v;
+        bad["secret"] = "NOTHEX".into();
+        assert!(serde_json::from_value::<ConnectSlot>(bad).is_err());
+    }
+
+    #[test]
+    fn the_key_parser_accepts_exactly_what_the_validator_accepted() {
+        // `validate_slot` checked every secret and client key with
+        // `is_lower_hex64` before keys became bytes; `parse_key_hex` must
+        // accept the same strings and no others.
+        let mut cases: Vec<String> = vec![
+            String::new(),
+            "aa".repeat(32),
+            "AA".repeat(32),
+            "aA".repeat(32),
+            "aa".repeat(31),
+            "aa".repeat(33),
+            "0123456789abcdef".repeat(4),
+            "0123456789ABCDEF".repeat(4),
+            "g".repeat(64),
+            " ".repeat(64),
+            "\u{e9}".repeat(32),
+            format!("{} ", "a".repeat(63)),
+            format!("0x{}", "a".repeat(62)),
+        ];
+        for b in 0..=255u8 {
+            let mut t = "a".repeat(64).into_bytes();
+            t[17] = b;
+            if let Ok(t) = String::from_utf8(t) {
+                cases.push(t);
+            }
+        }
+        for c in &cases {
+            assert_eq!(parse_key_hex(c).is_some(), is_lower_hex64(c), "{c:?}");
+            if let Some(key) = parse_key_hex(c) {
+                assert_eq!(&key_hex(&key), c);
+            }
+        }
+    }
+
+    #[test]
+    fn a_secret_or_client_key_that_is_not_lowercase_64_hex_does_not_parse() {
+        // What `validate_slot` and `GrantSnapshot::from_legacy` refused
+        // after the legacy reader kept the text, the reader now refuses
+        // itself: a slot holds the bytes, with no room for a bad one.
+        let good = to_json(&base_slot());
+        let cases = [
+            ("secret", serde_json::json!("NOTHEX")),
+            ("secret", serde_json::json!("AA".repeat(32))),
+            ("secret", serde_json::json!("aa".repeat(31))),
+            ("secret", serde_json::json!("aa".repeat(33))),
+            ("secret", serde_json::json!("")),
+            ("current_pubkey", serde_json::json!("abc")),
+            ("current_pubkey", serde_json::json!("AB".repeat(32))),
+            ("current_pubkey", serde_json::json!("\u{e9}".repeat(32))),
+            ("authorized_pubkeys", serde_json::json!(["AB".repeat(32)])),
+            ("authorized_pubkeys", serde_json::json!(["abc"])),
+            ("authorized_pubkeys", serde_json::json!([hex64(1), "zz".repeat(32)])),
+        ];
+        for (field, value) in cases {
+            let mut v = good.clone();
+            v[field] = value.clone();
+            assert!(serde_json::from_value::<ConnectSlot>(v).is_err(), "{field} = {value}");
+        }
+        let mut v = good.clone();
+        v["current_pubkey"] = hex64(1).into();
+        v["authorized_pubkeys"] = serde_json::json!([hex64(1), hex64(2)]);
+        let slot: ConnectSlot = serde_json::from_value(v).unwrap();
+        assert_eq!(slot.current_pubkey, Some([1; 32]));
+        assert_eq!(slot.authorized_pubkeys, vec![[1; 32], [2; 32]]);
+        assert_eq!(slot.secret, [0xaa; 32]);
     }
     #[test]
     fn host_known_reconnect_changes_current_without_changing_snapshot_order() {
         let mut slot = base_slot();
-        slot.current_pubkey = Some(hex64(1));
-        slot.authorized_pubkeys = vec![hex64(1), hex64(2)];
+        slot.current_pubkey = Some(crate::policy::key_of(&hex64(1)));
+        slot.authorized_pubkeys = vec![crate::policy::key_of(&hex64(1)), crate::policy::key_of(&hex64(2))];
         slot.approved_identities = "aa".repeat(8);
         slot.client_grants = Some(GrantSnapshot::from_legacy(&slot).unwrap());
         slot.approved_identities.clear();
-        slot.current_pubkey = Some(hex64(2));
+        slot.current_pubkey = Some(crate::policy::key_of(&hex64(2)));
         let round = roundtrip(&slot);
         assert!(round.client_grants.as_ref().unwrap().allows(&[1;32], &[0xaa;32]));
         assert!(round.client_grants.as_ref().unwrap().allows(&[2;32], &[0xaa;32]));
@@ -1186,11 +1285,10 @@ struct OldSlot {
     #[test]
     fn host_serializer_refuses_noncanonical_and_shadowed_authority() {
         let mut slot = base_slot();
-        slot.current_pubkey = Some(hex64(0xab));
+        slot.current_pubkey = Some(crate::policy::key_of(&hex64(0xab)));
         slot.client_grants = Some(GrantSnapshot::from_legacy(&slot).unwrap());
-        slot.current_pubkey = Some(hex64(0xab).to_ascii_uppercase());
-        assert!(serde_json::to_string(&slot).is_err());
-        slot.current_pubkey = Some(hex64(0xab));
+        // An uppercase key can no longer be held (keys are bytes); the
+        // reader refuses one (`a_secret_or_client_key_that_is_not_...`).
         slot.approved_identities = "aa".repeat(8);
         assert!(serde_json::to_string(&slot).is_err());
     }

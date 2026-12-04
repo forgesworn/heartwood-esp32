@@ -359,8 +359,8 @@ mod tests {
         ConnectSlot {
             slot_index: index,
             label: label.to_string(),
-            secret: "ab".repeat(32),
-            current_pubkey: Some("cc".repeat(32)),
+            secret: crate::policy::key_of(&"ab".repeat(32)),
+            current_pubkey: Some(crate::policy::key_of(&"cc".repeat(32))),
             allowed_methods: vec!["sign_event".to_string(), "get_public_key".to_string()].into(),
             allowed_kinds: vec![1, 7],
             auto_approve: true,

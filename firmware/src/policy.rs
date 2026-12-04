@@ -22,7 +22,7 @@ use heartwood_common::policy::{
     authorize_pubkey_on_unique_slot, clear_approved_identities, evaluate_slot_policy_for_event,
     find_slot_by_pubkey,
     find_slot_by_pubkey_mut, find_slot_by_secret, gate_request_with_vault, grant_slot_method,
-    grant_slot_signing, next_slot_index, record_client_identity, remove_ambiguous_pubkeys,
+    grant_slot_signing, key_hex, next_slot_index, parse_key_hex, record_client_identity, remove_ambiguous_pubkeys,
     remove_authorized_pubkey, set_slot_bound_identity, strict_slot_denies_method,
     verdict_covers_identity, verdict_withdrawn, IdentityRef,
     validate_exact_slot_policy, ApprovalTier, ConnectSlot, ExactSlotPolicy, Gate, GateRequest,
@@ -615,7 +615,7 @@ impl PolicyEngine {
                 Err(index) => ms.slots.iter_mut().find(|s| s.slot_index == index),
             })
             .is_some_and(|target| {
-                let client = match slot { Ok(key) => Some(key.to_string()), Err(_) => target.current_pubkey.clone() };
+                let client = match slot { Ok(key) => Some(key.to_string()), Err(_) => target.current_pubkey.as_ref().map(key_hex) };
                 client.is_some_and(|key| record_client_identity(target, &key, identity))
             });
         self.slots_dirty |= changed;
@@ -851,6 +851,9 @@ impl PolicyEngine {
     /// New slots are granted CONNECT_SAFE_METHODS with auto_approve=true,
     /// signing_approved=false.
     pub fn create_slot(&mut self, master_slot: u8, label: String, secret: String) -> Option<u8> {
+        // The secret arrives as the hex the bunker URI carries; a slot holds
+        // its bytes. Every caller generates it, so it always parses.
+        let secret = parse_key_hex(&secret)?;
         let slot_index = {
             let slots = self.list_slots(master_slot);
             next_slot_index(slots)?
@@ -891,6 +894,7 @@ impl PolicyEngine {
         secret: String,
         policy: ExactSlotPolicy,
     ) -> Option<u8> {
+        let secret = parse_key_hex(&secret)?;
         let slot_index = {
             let slots = self.list_slots(master_slot);
             next_slot_index(slots)?
@@ -1745,8 +1749,12 @@ impl PolicyEngine {
             // --- Migration: check old format ---
             let old_secret_key = format!("master_{slot}_conn");
             let mut secret_buf = [0u8; 32];
-            let secret_hex = match nvs.get_blob(&old_secret_key, &mut secret_buf) {
-                Ok(Some(bytes)) if bytes.len() == 32 => heartwood_common::hex::hex_encode(bytes),
+            let secret: [u8; 32] = match nvs.get_blob(&old_secret_key, &mut secret_buf) {
+                Ok(Some(bytes)) if bytes.len() == 32 => {
+                    let mut secret = [0u8; 32];
+                    secret.copy_from_slice(bytes);
+                    secret
+                }
                 Ok(None) => continue,
                 _ => {
                     engine.quarantine(slot);
@@ -1757,7 +1765,7 @@ impl PolicyEngine {
                 let migrated_slot = ConnectSlot {
                     slot_index: 0,
                     label: "default".to_string(),
-                    secret: secret_hex,
+                    secret,
                     current_pubkey: None,
                     allowed_methods: CONNECT_SAFE_METHODS.iter().map(|s| s.to_string()).collect(),
                     allowed_kinds: vec![],

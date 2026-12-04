@@ -5556,14 +5556,7 @@ fn guardian_client_targets(
     for client_pk in heartwood_common::policy::guardian_notice_recipient_pubkeys(
         ctx.policy_engine.list_slots(master_slot),
         guardian_hex,
-    )
-    .into_iter()
-    .filter_map(|hex| {
-        hex_decode(hex)
-            .ok()
-            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-    })
-    {
+    ) {
         if client_pk != *guardian_pk && !targets.contains(&client_pk) {
             targets.push(client_pk);
             if targets.len() == CHILD_WRAP_MAX {
@@ -5834,12 +5827,7 @@ fn emit_audit_rail(
         .list_slots(master_slot)
         .iter()
         .filter(|slot| slot.audit_child_wrap && slot.bound_identity.as_deref() == Some(target_hex))
-        .filter_map(|slot| {
-            slot.current_pubkey
-                .as_deref()
-                .and_then(|hex| hex_decode(hex).ok())
-                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-        })
+        .filter_map(|slot| slot.current_pubkey)
         .take(CHILD_WRAP_MAX)
         .collect();
     for child_pk in child_targets {
@@ -9761,7 +9749,7 @@ fn require_expected_slot_fingerprint(
     req: &serde_json::Value,
     slot: &heartwood_common::policy::ConnectSlot,
 ) -> Result<String, String> {
-    let actual = mgmt::credential_fingerprint(&slot.secret);
+    let actual = mgmt::secret_fingerprint(&slot.secret);
     match mgmt::classify_credential_fingerprint(
         req.pointer("/params/expected_secret_fingerprint")
             .and_then(|value| value.as_str()),
@@ -10947,7 +10935,7 @@ fn dispatch_mgmt(
                 "client_pubkey": client_hex,
                 "identity": endpoint_hex,
                 "secret_fingerprint": applied
-                    .map(|slot| mgmt::credential_fingerprint(&slot.secret))
+                    .map(|slot| mgmt::secret_fingerprint(&slot.secret))
                     .unwrap_or_default(),
                 "signing_approved": auto_sign,
                 "joined_relay": joined_relay,
@@ -11030,7 +11018,7 @@ fn dispatch_mgmt(
                 "slot_index": slot_index,
                 "secret_fingerprint": secret_fingerprint,
                 "identity": endpoint_hex,
-                "bunker_uri": mgmt::bunker_uri(&endpoint_hex, &ctx.relays, Some(&slot.secret)),
+                "bunker_uri": mgmt::bunker_uri(&endpoint_hex, &ctx.relays, Some(&heartwood_common::policy::key_hex(&slot.secret))),
             }))
         }
 

@@ -44,6 +44,27 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+/// A slot key or secret given as text: exactly 64 lowercase hex digits, as
+/// every slot writer has always written them and every slot validator has
+/// always required. Anything else (uppercase, short, long, non-hex) is
+/// `None`. Allocates nothing.
+pub fn parse_key_hex(text: &str) -> Option<[u8; 32]> {
+    let h = text.as_bytes();
+    if h.len() != 64 {
+        return None;
+    }
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let mut key = [0u8; 32];
+    for (i, byte) in key.iter_mut().enumerate() {
+        *byte = (nibble(h[2 * i])? << 4) | nibble(h[2 * i + 1])?;
+    }
+    Some(key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

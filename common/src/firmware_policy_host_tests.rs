@@ -714,7 +714,7 @@ fn current_switch_a_to_b_preserves_both_grants() {
     let before = engine2.list_slots(0)[0].client_grants.clone();
     for client in [&client_a, &client_b, &client_a] {
         assert!(engine2.assign_pubkey_to_slot(0, slot, client.clone()));
-        assert_eq!(engine2.list_slots(0)[0].current_pubkey.as_ref(), Some(client));
+        assert_eq!(engine2.list_slots(0)[0].current_pubkey, Some(crate::policy::key_of(client)));
         assert_eq!(engine2.list_slots(0)[0].client_grants, before);
     }
     assert!(engine2.persist_slots(&mut nvs, 0));
@@ -761,9 +761,9 @@ fn full_eight_clients_admits_ninth_by_forgetting_the_oldest() {
         .map(|s| s.authorized_pubkeys.clone())
         .unwrap_or_default();
     assert_eq!(after.len(), 8, "the cap still holds");
-    assert!(after.contains(&ninth));
-    assert!(!after.contains(&pubkey_hex(0x40)), "the oldest client is forgotten");
-    assert!(after.contains(&pubkey_hex(0x41)));
+    assert!(after.contains(&crate::policy::key_of(&ninth)));
+    assert!(!after.contains(&crate::policy::key_of(&pubkey_hex(0x40))), "the oldest client is forgotten");
+    assert!(after.contains(&crate::policy::key_of(&pubkey_hex(0x41))));
 }
 
 #[test]
@@ -867,11 +867,11 @@ fn missing_new_table_allows_genuine_legacy_migration() {
     assert_eq!(slots.len(), 1, "exactly one migrated slot");
     let migrated = &slots[0];
     assert_eq!(migrated.slot_index, 0);
-    assert_eq!(migrated.secret.len(), 64, "migrated secret must be 64 hex chars");
+    assert_eq!(migrated.secret, [0x5A; 32], "migrated secret must be the legacy raw bytes");
     assert_eq!(
-        migrated.secret,
+        heartwood_common::policy::key_hex(&migrated.secret),
         secret_hex(0x5A),
-        "migrated secret must be the hex encoding of the legacy raw bytes"
+        "and its wire form the hex encoding of them"
     );
     // Empty consent: no bound identity and no approved identities yet.
     assert!(
@@ -1002,11 +1002,11 @@ fn durable_rollback_restores_prior_authority_after_failed_write() {
         .map(|s| s.authorized_pubkeys.clone())
         .unwrap_or_default();
     assert!(
-        after.contains(&pubkey_hex(0x55)),
+        after.contains(&crate::policy::key_of(&pubkey_hex(0x55))),
         "prior authority 0x55 must be restored"
     );
     assert!(
-        !after.contains(&pubkey_hex(0x66)),
+        !after.contains(&crate::policy::key_of(&pubkey_hex(0x66))),
         "new authority 0x66 must not survive rollback"
     );
 
@@ -1018,8 +1018,8 @@ fn durable_rollback_restores_prior_authority_after_failed_write() {
         .find(|s| s.slot_index == slot)
         .map(|s| s.authorized_pubkeys.clone())
         .unwrap_or_default();
-    assert!(restored.contains(&pubkey_hex(0x55)));
-    assert!(!restored.contains(&pubkey_hex(0x66)));
+    assert!(restored.contains(&crate::policy::key_of(&pubkey_hex(0x55))));
+    assert!(!restored.contains(&crate::policy::key_of(&pubkey_hex(0x66))));
 }
 
 #[test]
@@ -1344,9 +1344,9 @@ fn full_pairing_forgets_its_oldest_key_and_keeps_the_rest() {
     assert!(engine.persist_slots(&mut nvs, 0));
     let reloaded = PolicyEngine::load_from_nvs(&mut nvs, 1);
     let retained = &reloaded.list_slots(0)[0];
-    assert_eq!(retained.current_pubkey.as_deref(), Some(ninth.as_str()));
+    assert_eq!(retained.current_pubkey, Some(crate::policy::key_of(&ninth)));
     assert!(!heartwood_common::policy::slot_authorizes(retained, &clients[0]));
-    assert!(!retained.authorized_pubkeys.contains(&clients[0]));
+    assert!(!retained.authorized_pubkeys.contains(&crate::policy::key_of(&clients[0])));
     assert!(!client_identity_approved(retained, Some(&clients[0]), &identity));
     for client in &clients[1..] {
         assert!(heartwood_common::policy::slot_authorizes(retained, client));
@@ -1475,8 +1475,8 @@ fn a_ninth_key_on_a_full_pairing_lands_on_a_full_partition() {
     assert!(engine.persist_slots(&mut nvs, 0));
     let reloaded = PolicyEngine::load_from_nvs(&mut nvs, 1);
     let retained = &reloaded.list_slots(0)[0];
-    assert_eq!(retained.current_pubkey.as_deref(), Some(ninth.as_str()));
-    assert!(!retained.authorized_pubkeys.contains(&clients[0]), "the oldest is forgotten");
+    assert_eq!(retained.current_pubkey, Some(crate::policy::key_of(&ninth)));
+    assert!(!retained.authorized_pubkeys.contains(&crate::policy::key_of(&clients[0])), "the oldest is forgotten");
     for client in &clients[1..] {
         assert!(heartwood_common::policy::slot_authorizes(retained, client));
     }
@@ -2572,7 +2572,7 @@ fn a_table_the_record_cannot_hold_is_still_saved_as_json() {
     let mut engine = PolicyEngine::new();
     let slot = engine.create_slot(0, "twice".into(), secret_hex(0x21)).unwrap();
     assert!(engine.assign_pubkey_to_slot(0, slot, pubkey_hex(0x61)));
-    engine.slots_mut(0)[0].authorized_pubkeys.push(pubkey_hex(0x61));
+    engine.slots_mut(0)[0].authorized_pubkeys.push(crate::policy::key_of(&pubkey_hex(0x61)));
     assert!(engine.persist_slots(&mut nvs, 0));
     let stored = stored_table(&nvs);
     assert!(!pairing_record::is_record(&stored));
@@ -2604,7 +2604,7 @@ fn pre_record_loader(nvs: &EspNvs<NvsDefault>) -> Option<Vec<ConnectSlot>> {
                     Some(vec![ConnectSlot {
                         slot_index: 0,
                         label: "default".into(),
-                        secret: heartwood_common::hex::hex_encode(bytes),
+                        secret: bytes.try_into().expect("read as 32 bytes"),
                         current_pubkey: None,
                         allowed_methods: CONNECT_SAFE_METHODS.iter().map(|s| s.to_string()).collect(),
                         allowed_kinds: vec![],
@@ -2691,7 +2691,9 @@ fn pre_quarantine_loader(nvs: &EspNvs<NvsDefault>) -> Vec<ConnectSlot> {
         Ok(Some(bytes)) => vec![ConnectSlot {
             slot_index: 0,
             label: "default".into(),
-            secret: heartwood_common::hex::hex_encode(bytes),
+            // It took a credential of any length; a slot now holds 32
+            // bytes, and every test here seeds 32.
+            secret: bytes.try_into().expect("a 32-byte credential"),
             current_pubkey: None,
             allowed_methods: CONNECT_SAFE_METHODS.iter().map(|s| s.to_string()).collect(),
             allowed_kinds: vec![],
@@ -2812,7 +2814,7 @@ fn cut_boot(seed: &dyn Fn(&EspNvs<NvsDefault>), want: &[ConnectSlot], cut: usize
     let second = PolicyEngine::load_from_nvs(&mut nvs, 1);
     assert!(second.storage_ready(0), "cut {cut}");
     assert!(tables_identical(second.list_slots(0), want), "cut {cut}: second boot");
-    let legacy = secret_hex(0x5E);
+    let legacy = crate::policy::key_of(&secret_hex(0x5E));
     assert!(!second.list_slots(0).iter().any(|s| s.secret == legacy), "cut {cut}: no legacy pairing");
     assert!(pairing_record::is_record(&stored_table(&nvs)), "cut {cut}: migrated by the clean boot");
     cut > made

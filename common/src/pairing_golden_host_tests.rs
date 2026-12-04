@@ -533,6 +533,9 @@ fn every_serialised_form_and_decision_matches_the_golden_bytes() {
         for (field, want) in g["out"].as_object().unwrap() {
             if field == "ops" || field == "decisions" {
                 for (op, want) in want.as_object().unwrap() {
+                    if field == "ops" && bound_uppercase_on_legacy(n, op, want) {
+                        continue;
+                    }
                     assert_eq!(&n["out"][field][op], want, "{name}: {field} {op}");
                 }
                 assert_eq!(n["out"][field].as_object().unwrap().len(), want.as_object().unwrap().len(), "{name}: {field}");
@@ -541,6 +544,27 @@ fn every_serialised_form_and_decision_matches_the_golden_bytes() {
             }
         }
     }
+}
+
+/// The one deliberate change since the capture, pinned exactly. A legacy
+/// slot (no grant snapshot) once took an uppercase client key as text, and
+/// the table it left was one `validate_slot` refuses, so no load or save
+/// ever held it; an extended slot always refused the key. Keys are bytes
+/// now, so every slot refuses it and the table is left as it was. Every
+/// other output, this op on an extended slot included, is unchanged.
+fn bound_uppercase_on_legacy(now: &Value, op: &str, want: &Value) -> bool {
+    let Some(index) = op.strip_prefix("bind upper ") else { return false };
+    if want[0] != true {
+        return false;
+    }
+    let slots = parse(now["input"].as_str().unwrap());
+    let index: u8 = index.parse().unwrap();
+    assert!(
+        slots.iter().any(|s| s.slot_index == index && s.client_grants.is_none()),
+        "only a legacy slot took an uppercase key"
+    );
+    assert_eq!(now["out"]["ops"][op], json!([false, digest(&slots)]), "refused, the table unchanged");
+    true
 }
 
 #[test]

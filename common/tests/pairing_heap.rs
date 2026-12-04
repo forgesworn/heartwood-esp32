@@ -168,8 +168,12 @@ fn heap_held_per_pairing() {
 // 836 B decoded, 1,004 B live, a 320-byte struct.
 // Methods as a MethodSet: 616 B and 113 blocks (7.1 per app), 616 B decoded,
 // 688 B live, the struct unchanged.
-const CLONE_BYTES_PER_APP: usize = 616;
-const CLONE_BLOCKS_SIXTEEN: usize = 113;
-const DECODED_BYTES_PER_APP: usize = 616;
-const LIVE_BYTES_PER_APP: usize = 688;
-const STRUCT_BYTES: usize = 320;
+// Keys and secret as bytes: 448 B and 65 blocks (4.1 per app), 448 B decoded,
+// 448 B live. The struct grows to 336 B: the secret and current key are
+// inline (32 and 33 bytes) where a `String` header was 24, and each saves a
+// 64-byte block.
+const CLONE_BYTES_PER_APP: usize = 448;
+const CLONE_BLOCKS_SIXTEEN: usize = 65;
+const DECODED_BYTES_PER_APP: usize = 448;
+const LIVE_BYTES_PER_APP: usize = 448;
+const STRUCT_BYTES: usize = 336;

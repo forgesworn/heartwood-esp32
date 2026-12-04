@@ -661,15 +661,10 @@ pub fn parse_bundle(json: &str) -> Result<BundleRequest, BundleError> {
 // ---------------------------------------------------------------------------
 
 /// Every client key a slot authorises, from all three places one can live.
-fn authorised_client_keys(slot: &ConnectSlot) -> Vec<String> {
-    let mut keys: Vec<String> = slot
-        .current_pubkey
-        .iter()
-        .chain(slot.authorized_pubkeys.iter())
-        .map(|key| key.to_ascii_lowercase())
-        .collect();
+fn authorised_client_keys(slot: &ConnectSlot) -> Vec<[u8; 32]> {
+    let mut keys: Vec<[u8; 32]> = slot.current_pubkey.iter().chain(slot.authorized_pubkeys.iter()).copied().collect();
     if let Some(grants) = &slot.client_grants {
-        keys.extend(grants.client_keys().iter().map(|key| crate::hex::hex_encode(key)));
+        keys.extend(grants.client_keys());
     }
     keys.sort_unstable();
     keys.dedup();
@@ -700,7 +695,7 @@ pub fn check_bundle_slot(slot: Option<&ConnectSlot>, client_hex: &str) -> Result
         return Err(BundleError::Unauthorised);
     };
     let keys = authorised_client_keys(slot);
-    if keys.len() != 1 || decode_client_key(&keys[0]) != Some(client) {
+    if keys.len() != 1 || keys[0] != client {
         return Err(BundleError::SharedPairing);
     }
     if !slot.auto_approve {
@@ -1474,14 +1469,14 @@ mod tests {
         ConnectSlot {
             slot_index: 0,
             label: "My Signet".to_string(),
-            secret: "ab".repeat(32),
-            current_pubkey: Some(CLIENT.to_string()),
+            secret: crate::policy::key_of(&"ab".repeat(32)),
+            current_pubkey: Some(crate::policy::key_of(&CLIENT)),
             allowed_methods: vec!["nip44_encrypt".into(), "nip44_decrypt".into(), "get_public_key".into()].into(),
             allowed_kinds: vec![],
             auto_approve: true,
             signing_approved: false,
             strict_permissions: false,
-            authorized_pubkeys: vec![CLIENT.to_string()],
+            authorized_pubkeys: vec![crate::policy::key_of(&CLIENT)],
             escalate: false,
             petition_on_deny: false,
             audit_child_wrap: false,
@@ -1993,10 +1988,10 @@ mod tests {
         assert_eq!(BundleError::DeviceApprovalRequired.message(), crate::escalate::DEVICE_APPROVAL_REQUIRED);
 
         let mut shared = everything_slot();
-        shared.authorized_pubkeys.push(OTHER.to_string());
+        shared.authorized_pubkeys.push(crate::policy::key_of(&OTHER));
         assert_eq!(check_bundle_slot(Some(&shared), CLIENT), Err(BundleError::SharedPairing));
         let mut other_current = everything_slot();
-        other_current.current_pubkey = Some(OTHER.to_string());
+        other_current.current_pubkey = Some(crate::policy::key_of(&OTHER));
         assert_eq!(check_bundle_slot(Some(&other_current), CLIENT), Err(BundleError::SharedPairing));
         let mut grant_member = everything_slot();
         let mut snapshot = crate::client_grants::GrantSnapshot::from_legacy(&grant_member).unwrap();
@@ -2124,8 +2119,8 @@ mod tests {
                 if i > 0 {
                     let other = crate::hex::hex_encode(&[0x50 + i; 32]);
                     slot.label = format!("App {i}");
-                    slot.current_pubkey = Some(other.clone());
-                    slot.authorized_pubkeys = vec![other];
+                    slot.current_pubkey = Some(crate::policy::key_of(&other));
+                    slot.authorized_pubkeys = vec![crate::policy::key_of(&other)];
                 }
                 slot
             })

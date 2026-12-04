@@ -364,14 +364,13 @@ fn emit_slot(slot: &ConnectSlot, out: &mut Out<'_>) -> Result<(), EncodeError> {
         return Err(EncodeError::Unrepresentable("slot keeps legacy identity tags"));
     }
     let members = snapshot.member_count();
-    let index_of = |hex: &str| -> Result<u8, EncodeError> {
-        let key = key_bytes(hex).ok_or(EncodeError::Invalid("client key not lowercase 64-hex"))?;
+    let index_of = |key: &[u8; 32]| -> Result<u8, EncodeError> {
         snapshot
-            .member_index(&key)
+            .member_index(key)
             .map(|i| i as u8)
             .ok_or(EncodeError::Unrepresentable("client key not in the grant snapshot"))
     };
-    let current = slot.current_pubkey.as_deref().map(index_of).transpose()?;
+    let current = slot.current_pubkey.as_ref().map(index_of).transpose()?;
     // Distinct indices below `members` (at most MAX_MEMBERS), so they fit.
     let mut authorized = [0u8; MAX_MEMBERS];
     let mut authorized_len = 0;
@@ -414,7 +413,7 @@ fn emit_slot(slot: &ConnectSlot, out: &mut Out<'_>) -> Result<(), EncodeError> {
     };
     let in_order = (0..methods.len()).all(|i| usize::from(position(i)) == i);
 
-    let secret = key_bytes(&slot.secret).ok_or(EncodeError::Invalid("secret not lowercase 64-hex"))?;
+    let secret = slot.secret;
     let bound = slot
         .bound_identity
         .as_deref()
@@ -615,7 +614,7 @@ fn decode_slot(r: &mut Reader<'_>) -> Result<ConnectSlot, DecodeError> {
     let label_len = r.leb128()?;
     let label_len = usize::try_from(label_len).map_err(|_| DecodeError::Truncated)?;
     let label = r.utf8(label_len)?;
-    let secret = crate::hex::hex_encode(&r.key()?);
+    let secret = r.key()?;
 
     let mut mask_bytes = [0u8; 4];
     mask_bytes.copy_from_slice(r.take(4)?);
@@ -698,22 +697,22 @@ fn decode_slot(r: &mut Reader<'_>) -> Result<ConnectSlot, DecodeError> {
         GrantSnapshot::decode_binary_prefix(&r.bytes[r.at..]).map_err(|_| DecodeError::Snapshot)?;
     r.take(used)?;
     let members = snapshot.client_keys();
-    let member_hex = |i: u8| -> Result<String, DecodeError> {
-        members.get(usize::from(i)).map(|k| crate::hex::hex_encode(k)).ok_or(DecodeError::KeyIndex)
+    let member = |i: u8| -> Result<[u8; 32], DecodeError> {
+        members.get(usize::from(i)).copied().ok_or(DecodeError::KeyIndex)
     };
     let current = if present & P_CURRENT != 0 { Some(r.u8()?) } else { None };
-    let current_pubkey = current.map(member_hex).transpose()?;
+    let current_pubkey = current.map(member).transpose()?;
     let authorized_count = usize::from(r.u8()?);
     if authorized_count > members.len() {
         return Err(DecodeError::TooManyKeys);
     }
     let authorized = r.take(authorized_count)?;
-    let mut authorized_pubkeys: Vec<String> = Vec::with_capacity(authorized_count);
+    let mut authorized_pubkeys: Vec<[u8; 32]> = Vec::with_capacity(authorized_count);
     for (n, &i) in authorized.iter().enumerate() {
         if authorized[..n].contains(&i) {
             return Err(DecodeError::KeyListedTwice);
         }
-        authorized_pubkeys.push(member_hex(i)?);
+        authorized_pubkeys.push(member(i)?);
     }
     if !(0..members.len() as u8).all(|i| current == Some(i) || authorized.contains(&i)) {
         return Err(DecodeError::MemberWithoutKey);

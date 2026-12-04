@@ -783,8 +783,6 @@ impl SigningBackend for SoftBackend {
         let mut secret_bytes = [0u8; 32];
         getrandom::getrandom(&mut secret_bytes)
             .map_err(|e| BackendError::Internal(format!("getrandom: {e}")))?;
-        let secret_hex = hex_encode(&secret_bytes);
-
         let path = self.keyfile_path();
         let new_slot = {
             let mut guard = self.state_write();
@@ -805,7 +803,7 @@ impl SigningBackend for SoftBackend {
             let slot = ConnectSlot {
                 slot_index,
                 label: label.to_string(),
-                secret: secret_hex,
+                secret: secret_bytes,
                 current_pubkey: None,
                 allowed_methods: policy::CONNECT_SAFE_METHODS
                     .iter()
@@ -937,7 +935,7 @@ impl SigningBackend for SoftBackend {
         for relay in relays {
             uri.push_str(&format!("relay={}&", urlencoding::encode(relay)));
         }
-        uri.push_str(&format!("secret={}", slot.secret));
+        uri.push_str(&format!("secret={}", policy::key_hex(&slot.secret)));
 
         Ok(uri)
     }
@@ -2333,14 +2331,14 @@ mod tests {
             let slot = ConnectSlot {
                 slot_index: 0,
                 label: "node".into(),
-                secret: "ab".repeat(32),
-                current_pubkey: Some(client_hex.clone()),
+                secret: [0xab; 32],
+                current_pubkey: Some(client_pubkey),
                 allowed_methods: vec!["sign_event".into()].into(),
                 allowed_kinds: vec![],
                 auto_approve: true,
                 signing_approved: true,
                 strict_permissions: false,
-                authorized_pubkeys: vec![client_hex.clone()],
+                authorized_pubkeys: vec![client_pubkey],
                 escalate: false,
                 petition_on_deny: false,
                 audit_child_wrap: false,

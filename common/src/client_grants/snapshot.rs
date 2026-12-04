@@ -605,7 +605,7 @@ mod tests {
         ConnectSlot {
             slot_index: 0,
             label: String::new(),
-            secret: String::new(),
+            secret: [0; 32],
             current_pubkey: None,
             allowed_methods: crate::policy::MethodSet::new(),
             allowed_kinds: Vec::new(),
@@ -663,8 +663,8 @@ mod tests {
     #[test]
     fn legacy_ab_retained_c_empty() {
         let mut slot = empty_slot();
-        slot.current_pubkey = Some(hex32_byte(0x01));
-        slot.authorized_pubkeys = alloc::vec![hex32_byte(0x02)];
+        slot.current_pubkey = Some(crate::policy::key_of(&hex32_byte(0x01)));
+        slot.authorized_pubkeys = vec![crate::policy::key_of(&hex32_byte(0x02))];
         slot.bound_identity = Some(hex32_byte(0x0a));
         slot.approved_identities = hex8(0xaa);
 
@@ -685,7 +685,7 @@ mod tests {
     #[test]
     fn revoked_c_never_resurrects_and_bounds_independent() {
         let mut slot = empty_slot();
-        slot.current_pubkey = Some(hex32_byte(0x01));
+        slot.current_pubkey = Some(crate::policy::key_of(&hex32_byte(0x01)));
         slot.bound_identity = Some(hex32_byte(0x0a));
         slot.approved_identities = hex8(0xaa);
 
@@ -1013,7 +1013,7 @@ mod tests {
     #[test]
     fn host_clear_withdraws_legacy_bound_and_previously_revoked_identity() {
         let mut slot = empty_slot();
-        slot.current_pubkey = Some(hex32_byte(1));
+        slot.current_pubkey = Some(crate::policy::key_of(&hex32_byte(1)));
         slot.approved_identities = hex8(2);
         slot.bound_identity = Some(hex32_byte(3));
         let mut snapshot = GrantSnapshot::from_legacy(&slot).unwrap();
@@ -1028,7 +1028,7 @@ mod tests {
     #[test]
     fn host_full_legacy_tag_table_remains_revocable() {
         let mut slot = empty_slot();
-        slot.current_pubkey = Some(hex32_byte(1));
+        slot.current_pubkey = Some(crate::policy::key_of(&hex32_byte(1)));
         slot.approved_identities = (0u8..16).map(hex8).collect();
         let mut snapshot = GrantSnapshot::from_legacy(&slot).unwrap();
         assert_eq!(snapshot.revoke_identity(&key(1), &key(9)), Ok(true));

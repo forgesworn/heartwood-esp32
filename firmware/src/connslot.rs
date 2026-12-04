@@ -175,7 +175,7 @@ pub fn handle_update(
                         let target = policy_engine.list_slots(ms).iter()
                             .find(|slot| slot.slot_index == idx).ok_or("pairing not found")?;
                         if target.client_grants.is_none() { return Err("per-device consent unavailable"); }
-                        let fingerprint = heartwood_common::mgmt::credential_fingerprint(&target.secret);
+                        let fingerprint = heartwood_common::mgmt::secret_fingerprint(&target.secret);
                         if v.get("expected_secret_fingerprint").and_then(|value| value.as_str()) != Some(fingerprint.as_str()) {
                             return Err("pairing_changed: refresh the signer");
                         }
@@ -436,10 +436,11 @@ pub fn handle_uri(
                     .map(|r| format!("relay={}", r))
                     .collect::<Vec<_>>()
                     .join("&");
+                let secret = heartwood_common::policy::key_hex(&slot.secret);
                 let uri = if relay_params.is_empty() {
-                    format!("bunker://{}?secret={}", npub_hex, slot.secret)
+                    format!("bunker://{}?secret={}", npub_hex, secret)
                 } else {
-                    format!("bunker://{}?{}&secret={}", npub_hex, relay_params, slot.secret)
+                    format!("bunker://{}?{}&secret={}", npub_hex, relay_params, secret)
                 };
                 protocol::write_frame(usb, FRAME_TYPE_CONNSLOT_URI_RESP, uri.as_bytes());
             }

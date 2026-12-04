@@ -147,13 +147,13 @@ impl GrantSet {
         slot: &crate::policy::ConnectSlot,
     ) -> Result<Self, GrantError> {
         // Snapshot clients (distinct-key cap enforced before accumulating).
+        // Keys are bytes, so always well formed (the JSON reader refuses
+        // any that are not lowercase 64-hex).
         let mut keys: Vec<[u8; 32]> = Vec::new();
-        if let Some(ref current) = slot.current_pubkey {
-            let k = decode_32_lower(current).ok_or(GrantError::InvalidLegacySnapshot)?;
-            keys.push(k);
+        if let Some(current) = slot.current_pubkey {
+            keys.push(current);
         }
-        for auth in &slot.authorized_pubkeys {
-            let k = decode_32_lower(auth).ok_or(GrantError::InvalidLegacySnapshot)?;
+        for &k in &slot.authorized_pubkeys {
             if keys.contains(&k) {
                 continue;
             }
@@ -577,7 +577,7 @@ mod tests {
         ConnectSlot {
             slot_index: 0,
             label: String::new(),
-            secret: String::new(),
+            secret: [0; 32],
             current_pubkey: None,
             allowed_methods: crate::policy::MethodSet::new(),
             allowed_kinds: Vec::new(),
@@ -648,9 +648,9 @@ mod tests {
     #[test]
     fn test_from_legacy_preserves_members_and_bound_only() {
         let mut slot = empty_slot();
-        slot.current_pubkey = Some(hex32(0xa));
-        slot.authorized_pubkeys.push(hex32(0xa)); // dedup with current
-        slot.authorized_pubkeys.push(hex32(0xb));
+        slot.current_pubkey = Some(crate::policy::key_of(&hex32(0xa)));
+        slot.authorized_pubkeys.push(crate::policy::key_of(&hex32(0xa))); // dedup with current
+        slot.authorized_pubkeys.push(crate::policy::key_of(&hex32(0xb)));
         slot.bound_identity = Some(hex32(0xc));
         let s = GrantSet::from_legacy(ctx(2), &slot).unwrap();
         assert_eq!(s.member_count(), 2);
@@ -666,7 +666,7 @@ mod tests {
     #[test]
     fn test_from_legacy_tagged_approval_and_prefix_collision() {
         let mut slot = empty_slot();
-        slot.authorized_pubkeys.push(hex32(0x1));
+        slot.authorized_pubkeys.push(crate::policy::key_of(&hex32(0x1)));
         // Legacy tags are full 8-byte prefixes (16 hex chars each).
         slot.approved_identities = format!("{}{}", hex8(0x07), hex8(0x09));
         let s = GrantSet::from_legacy(ctx(3), &slot).unwrap();
@@ -703,21 +703,9 @@ mod tests {
 
     #[test]
     fn test_from_legacy_malformed_inputs_rejected() {
-        // short current pubkey
-        let mut slot = empty_slot();
-        slot.current_pubkey = Some("abc".into());
-        assert_eq!(
-            GrantSet::from_legacy(ctx(1), &slot).unwrap_err(),
-            GrantError::InvalidLegacySnapshot
-        );
-
-        // uppercase not allowed (contract: lowercase only)
-        let mut slot = empty_slot();
-        slot.authorized_pubkeys.push("AB".repeat(32));
-        assert_eq!(
-            GrantSet::from_legacy(ctx(1), &slot).unwrap_err(),
-            GrantError::InvalidLegacySnapshot
-        );
+        // A short, uppercase or non-ASCII client key can no longer reach a
+        // slot, which holds keys as bytes: the JSON reader refuses it
+        // (slot_codec's `a_secret_or_client_key_that_is_not_...` test).
 
         // bad approved_identities length (not multiple of 16)
         let mut slot = empty_slot();
@@ -750,7 +738,7 @@ mod tests {
         // overcap authorized keys (9 distinct)
         let mut slot = empty_slot();
         for i in 0..9u8 {
-            slot.authorized_pubkeys.push(hex32(i + 1));
+            slot.authorized_pubkeys.push(crate::policy::key_of(&hex32(i + 1)));
         }
         assert_eq!(
             GrantSet::from_legacy(ctx(1), &slot).unwrap_err(),
@@ -760,14 +748,6 @@ mod tests {
         // bound_identity malformed / non-ASCII
         let mut slot = empty_slot();
         slot.bound_identity = Some("not-hex-not-32-bytes".into());
-        assert_eq!(
-            GrantSet::from_legacy(ctx(1), &slot).unwrap_err(),
-            GrantError::InvalidLegacySnapshot
-        );
-
-        // current_pubkey non-ASCII
-        let mut slot = empty_slot();
-        slot.current_pubkey = Some("é".repeat(32));
         assert_eq!(
             GrantSet::from_legacy(ctx(1), &slot).unwrap_err(),
             GrantError::InvalidLegacySnapshot
@@ -808,7 +788,7 @@ mod tests {
     #[test]
     fn test_revoke_identity_legacy_tag_and_bound() {
         let mut slot = empty_slot();
-        slot.authorized_pubkeys.push(hex32(0x1));
+        slot.authorized_pubkeys.push(crate::policy::key_of(&hex32(0x1)));
         slot.approved_identities = hex8(0x07);
         slot.bound_identity = Some(hex32(0xc));
         let mut s = GrantSet::from_legacy(ctx(6), &slot).unwrap();
@@ -837,7 +817,7 @@ mod tests {
         // 8-byte prefix equals the bound identity's prefix is revoked. That
         // must not erase the exact bound approval.
         let mut slot = empty_slot();
-        slot.authorized_pubkeys.push(hex32(0x1));
+        slot.authorized_pubkeys.push(crate::policy::key_of(&hex32(0x1)));
         slot.bound_identity = Some(hex32(0xc));
         let mut s = GrantSet::from_legacy(ctx(6), &slot).unwrap();
 
@@ -1009,7 +989,7 @@ mod tests {
         // Legacy grants tag 0x07 (via prefix). A new explicit grant for a full
         // identity sharing that tag must only allow the exact full identity.
         let mut slot = empty_slot();
-        slot.authorized_pubkeys.push(hex32(0x1));
+        slot.authorized_pubkeys.push(crate::policy::key_of(&hex32(0x1)));
         slot.approved_identities = hex8(0x07);
         let mut s = GrantSet::from_legacy(ctx(14), &slot).unwrap();
 
@@ -1033,8 +1013,8 @@ mod tests {
         // Legacy snapshot: two members A and B, with a legacy tag and a bound
         // identity. Neither A nor B must inherit anything beyond legacy paths.
         let mut slot = empty_slot();
-        slot.authorized_pubkeys.push(hex32(0xa));
-        slot.authorized_pubkeys.push(hex32(0xb));
+        slot.authorized_pubkeys.push(crate::policy::key_of(&hex32(0xa)));
+        slot.authorized_pubkeys.push(crate::policy::key_of(&hex32(0xb)));
         slot.approved_identities = hex8(0x07);
         slot.bound_identity = Some(hex32(0xc));
         let mut s = GrantSet::from_legacy(ctx(20), &slot).unwrap();
@@ -1086,8 +1066,8 @@ mod tests {
         // the tag for member A. Remove and re-add A. A must not resurrect
         // legacy authority. Member B must remain unaffected throughout.
         let mut slot = empty_slot();
-        slot.authorized_pubkeys.push(hex32(0xa));
-        slot.authorized_pubkeys.push(hex32(0xb));
+        slot.authorized_pubkeys.push(crate::policy::key_of(&hex32(0xa)));
+        slot.authorized_pubkeys.push(crate::policy::key_of(&hex32(0xb)));
         slot.approved_identities = hex8(0x07);
         let mut s = GrantSet::from_legacy(ctx(21), &slot).unwrap();
 
@@ -1167,7 +1147,7 @@ mod tests {
     fn revoking_an_uninherited_legacy_tag_only_invalidates_tickets() {
         for previously_grandfathered in [false, true] {
             let mut slot = empty_slot();
-            slot.authorized_pubkeys.push(hex32(1));
+            slot.authorized_pubkeys.push(crate::policy::key_of(&hex32(1)));
             slot.approved_identities = hex8(7);
             let mut set = GrantSet::from_legacy(ctx(24), &slot).unwrap();
             let client = if previously_grandfathered {

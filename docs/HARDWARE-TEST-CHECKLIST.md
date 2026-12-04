@@ -4485,8 +4485,14 @@ live identity), and the previous beta's app image for step 8.
    Expected: on the old image the bench identity serves no pairing
    (bench-sign gets no signature), no `default` pairing appears, and
    `largest_hot` is unchanged; every other identity, at 16 or fewer below
-   index 16, serves as before. Do not restore a backup there. Back on this
-   image: every pairing back, field for field, nothing re-paired.
+   index 16, serves as before. Do not restore a backup there: a backup
+   holding more than 16 pairings for one identity (any pairing at index 16
+   or more) will not import on the older firmware. It is expected to be
+   refused as unreadable (code 1, Sapwood's "could not read this backup")
+   with nothing written; that is read from the old import code and pinned
+   only as far as `a_backup_past_sixteen_is_unreadable_to_the_cap_16_firmware`
+   goes, not bench-run. Back on this image: every pairing back, field for
+   field, nothing re-paired.
 9. Backup export with the bench identity full. Expected: it exports (32
    typical pairings on one identity fit one frame), or, with many pairings
    on other identities too, the board refuses `backup too large for one

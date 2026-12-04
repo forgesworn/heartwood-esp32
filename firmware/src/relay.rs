@@ -4924,11 +4924,16 @@ fn poll_usb_frame(
         }
         FRAME_TYPE_BACKUP_IMPORT_COMMIT => {
             // Same gates as the one-frame import. Refused while a card is up
-            // before the session is looked at, so the staged stream stays
-            // and the host may commit again.
+            // before the session is consumed, so the staged stream stays and
+            // the host may commit again.
             if !ctx.policy_engine.bridge_authenticated {
                 crate::protocol::write_frame(usb, FRAME_TYPE_NACK, heartwood_common::backup::BACKUP_NACK_AUTH);
             } else if cable_card_refused(ctx) {
+                // The host offers COMMIT again every 2 s; each refusal that
+                // names the open import keeps its staging for the next
+                // (`StreamSessions::commit_deferred`, never past the
+                // session's three-minute cap).
+                ctx.backup_sessions.commit_deferred(&frame.payload, crate::backup::now_ms());
                 crate::protocol::write_frame(usb, FRAME_TYPE_NACK, b"approval on screen");
             } else {
                 crate::backup::handle_import_commit(

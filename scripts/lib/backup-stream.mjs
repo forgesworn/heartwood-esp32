@@ -244,7 +244,7 @@ const REFUSALS = {
   5: 'backup holds the same identity twice',
   6: 'no identity in the backup is on this board',
   7: 'declined on the board',
-  8: 'board storage full; nothing was changed',
+  8: 'board could not save the pairings; nothing was changed',
   9: 'board storage fault; the restore could not be undone',
   10: 'backup transfer incomplete; nothing was changed',
   11: 'board low on memory; nothing was changed',

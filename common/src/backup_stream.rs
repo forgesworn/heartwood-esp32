@@ -97,8 +97,22 @@ pub const IMPORT_BUDGET: u16 = 3_072;
 /// can make one) cannot be exported or imported, and is refused by name.
 pub const MAX_RECORD: usize = MAX_PAYLOAD_SIZE - EXPORT_CHUNK_HEADER;
 
-/// A session ends after this long with no frame for it.
+/// A session ends after this long with no progress: an export chunk served
+/// from further on than any before it, an import chunk that moved the
+/// cursor, or (in the WiFi loop) a COMMIT refused because a relay card held
+/// the screen.
 pub const SESSION_IDLE_MS: u64 = 30_000;
+
+/// And after this long however it is going, counted from the export's hold
+/// or the import's BEGIN. A session keeps the WiFi loop from dialling a
+/// second relay or going home, and anyone who can publish to the board can
+/// keep a relay card up, so something has to end it. Three minutes is the
+/// family stream (about 110 KB, some ten seconds of bytes at the V3 bridge's
+/// 115,200 baud, a few times that for the board to stage it) with room to
+/// spare, plus the 90 s a host goes on offering COMMIT while a relay card
+/// holds the screen: a 45 s enrolment card and the 20 s its result is held
+/// fit, as does a card already queued (its queue TTL is 90 s).
+pub const SESSION_MAX_MS: u64 = 180_000;
 
 /// NACK reason for a chunk request, chunk or commit naming no live session.
 pub const NACK_SESSION_UNKNOWN: &[u8] = b"backup session unknown";
@@ -802,8 +816,13 @@ pub fn chunk_ranges(stream: &[u8], budget: usize) -> Vec<(u16, core::ops::Range<
 /// identities, each identity's table, each record's parse), so running short
 /// mid-transfer is a refusal ([`ImportRefusal::LowMemory`]) with nothing
 /// changed, not an allocation failure. serde's own allocations while parsing
-/// a record are still infallible; the question asked before each parse
-/// leaves room for them.
+/// a record are still infallible. What bounds them is the readers, not this
+/// question: every list in a record is read to a fixed limit (a pairing's
+/// methods, kinds and client keys, `slot_codec`), and the lenient fields
+/// (the inventory, the header's unreadable count) are read without building
+/// a tree, so a record's parse allocates little beyond copies of its own
+/// strings, which the question's twice the record's length covers
+/// (`common/tests/backup_record_memory.rs` measures hostile records).
 pub trait HeapRoom {
     fn room_for(&self, bytes: usize) -> bool;
 }
@@ -939,7 +958,7 @@ impl ImportStager {
                 if !room.room_for(slots * core::mem::size_of::<ConnectSlot>()) {
                     return Err(ImportRefusal::LowMemory);
                 }
-                let mut connection_slots = Vec::new();
+                let mut connection_slots = crate::backup::StagedSlots::default();
                 connection_slots.try_reserve_exact(slots).map_err(|_| ImportRefusal::LowMemory)?;
                 self.staged.masters.push(StagedMaster { slot: m.slot, pubkey: m.pubkey, connection_slots });
                 self.phase = if slots == 0 { Phase::Master } else { Phase::Slots(slots) };
@@ -1039,7 +1058,13 @@ enum Live<T> {
 /// the card counted).
 pub struct StreamSessions<T> {
     live: Live<T>,
+    /// Last progress ([`SESSION_IDLE_MS`]).
     last_ms: u64,
+    /// When the session opened ([`SESSION_MAX_MS`]).
+    started_ms: u64,
+    /// The furthest export chunk served, so a chunk asked for again does
+    /// not count as progress.
+    served_from: Option<u16>,
 }
 
 impl<T> Default for StreamSessions<T> {
@@ -1050,7 +1075,7 @@ impl<T> Default for StreamSessions<T> {
 
 impl<T> StreamSessions<T> {
     pub const fn new() -> Self {
-        StreamSessions { live: Live::Idle, last_ms: 0 }
+        StreamSessions { live: Live::Idle, last_ms: 0, started_ms: 0, served_from: None }
     }
 
     pub fn is_idle(&self) -> bool {
@@ -1070,29 +1095,39 @@ impl<T> StreamSessions<T> {
         !matches!(core::mem::replace(&mut self.live, Live::Idle), Live::Idle)
     }
 
-    /// End a session idle for [`SESSION_IDLE_MS`]. True when one ended.
+    /// End a session with no progress for [`SESSION_IDLE_MS`], or open for
+    /// [`SESSION_MAX_MS`]. True when one ended.
     pub fn expire(&mut self, now_ms: u64) -> bool {
-        if !self.is_idle() && now_ms.saturating_sub(self.last_ms) >= SESSION_IDLE_MS {
+        if !self.is_idle()
+            && (now_ms.saturating_sub(self.last_ms) >= SESSION_IDLE_MS
+                || now_ms.saturating_sub(self.started_ms) >= SESSION_MAX_MS)
+        {
             return self.end();
         }
         false
     }
 
-    /// Open an export session after the hold, replacing anything open.
-    pub fn start_export(&mut self, session: SessionId, manifest: Manifest, data: T, now_ms: u64) {
-        self.live = Live::Export { session, manifest, data };
+    fn open(&mut self, live: Live<T>, now_ms: u64) {
+        self.live = live;
         self.last_ms = now_ms;
+        self.started_ms = now_ms;
+        self.served_from = None;
     }
 
-    /// A BACKUP_CHUNK_REQUEST (0x69).
-    pub fn chunk_request(&mut self, payload: &[u8], now_ms: u64) -> ChunkAsk<'_, T> {
+    /// Open an export session after the hold, replacing anything open.
+    pub fn start_export(&mut self, session: SessionId, manifest: Manifest, data: T, now_ms: u64) {
+        self.open(Live::Export { session, manifest, data }, now_ms);
+    }
+
+    /// A BACKUP_CHUNK_REQUEST (0x69). Asking is not progress: the caller
+    /// reports a chunk it wrote with [`StreamSessions::served`].
+    pub fn chunk_request(&mut self, payload: &[u8]) -> ChunkAsk<'_, T> {
         let Some((asked, from)) = decode_chunk_request(payload) else {
             return ChunkAsk::Unknown;
         };
         if !matches!(&self.live, Live::Export { session, .. } if *session == asked) {
             return ChunkAsk::Unknown;
         }
-        self.last_ms = now_ms;
         if from == END_OF_STREAM {
             return match core::mem::replace(&mut self.live, Live::Idle) {
                 Live::Export { data, .. } => ChunkAsk::End(data),
@@ -1105,6 +1140,17 @@ impl<T> StreamSessions<T> {
         }
     }
 
+    /// The export chunk from record `from` went out. Progress, and so a
+    /// fresh [`SESSION_IDLE_MS`], only when it starts further on than any
+    /// chunk before it: the same chunk asked for again (a lost reply, a
+    /// retry after "low memory") is not.
+    pub fn served(&mut self, from: u16, now_ms: u64) {
+        if matches!(self.live, Live::Export { .. }) && self.served_from.is_none_or(|furthest| from > furthest) {
+            self.served_from = Some(from);
+            self.last_ms = now_ms;
+        }
+    }
+
     /// BACKUP_IMPORT_BEGIN (0x6B): replaces anything open, then declares a
     /// new stream under `session` (random, from the caller) if the heap can
     /// stage it.
@@ -1114,12 +1160,13 @@ impl<T> StreamSessions<T> {
             Ok(stager) => stager,
             Err(code) => return ImportReply::Refused(code),
         };
-        self.live = Live::Import { session, stager };
-        self.last_ms = now_ms;
+        self.open(Live::Import { session, stager }, now_ms);
         ImportReply::Ack(encode_import_ack(&session, 0, IMPORT_BUDGET))
     }
 
-    /// BACKUP_IMPORT_CHUNK (0x6D).
+    /// BACKUP_IMPORT_CHUNK (0x6D). Only a chunk that moves the cursor is
+    /// progress: one sent from anywhere else, or carrying no record, is
+    /// answered with the cursor and leaves the idle clock alone.
     pub fn import_chunk(&mut self, payload: &[u8], room: &dyn HeapRoom, now_ms: u64) -> ImportReply {
         let Some((asked, from, chunk)) = decode_import_chunk(payload) else {
             return ImportReply::Unknown;
@@ -1130,14 +1177,32 @@ impl<T> StreamSessions<T> {
         if *session != asked {
             return ImportReply::Unknown;
         }
-        self.last_ms = now_ms;
+        let before = stager.next();
         match stager.push_chunk(from, chunk, room) {
-            Ok(next) => ImportReply::Ack(encode_import_ack(&asked, next, IMPORT_BUDGET)),
+            Ok(next) => {
+                if next > before {
+                    self.last_ms = now_ms;
+                }
+                ImportReply::Ack(encode_import_ack(&asked, next, IMPORT_BUDGET))
+            }
             Err(code) => {
                 self.end();
                 ImportReply::Refused(code)
             }
         }
+    }
+
+    /// A BACKUP_IMPORT_COMMIT (0x6E) the WiFi loop refused because a relay
+    /// card holds the screen: when it names the open import, the staging is
+    /// kept for the host's next COMMIT with a fresh [`SESSION_IDLE_MS`],
+    /// though never past [`SESSION_MAX_MS`]. True when it named it.
+    pub fn commit_deferred(&mut self, payload: &[u8], now_ms: u64) -> bool {
+        let named = decode_commit(payload)
+            .is_some_and(|asked| matches!(&self.live, Live::Import { session, .. } if *session == asked));
+        if named {
+            self.last_ms = now_ms;
+        }
+        named
     }
 
     /// BACKUP_IMPORT_COMMIT (0x6E). Ends the session whatever it finds.

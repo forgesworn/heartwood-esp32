@@ -3600,7 +3600,48 @@ fn restore_plan(per_master: &[usize], order: &[u8]) -> Vec<(u8, Vec<ConnectSlot>
     };
     let device: Vec<(u8, [u8; 32])> = (0..3).map(|m| (m, master_key(m))).collect();
     let staged = stage_one_frame_import(&serde_json::to_vec(&payload).unwrap()).unwrap();
-    plan_restore(staged, &device).unwrap().restores
+    plan_restore(staged, &device).unwrap().restores.into_iter().map(|(m, table)| (m, table.into_vec())).collect()
+}
+
+/// The review's trigger: identity 0 quarantined, a backup of identity 0 with
+/// no pairings. The engine reports the quarantined table as one a restore
+/// replaces, so the restore asks for its card (the firmware writes nothing
+/// without one); a secret that does not decode makes the file one with
+/// nothing to restore at all.
+#[test]
+fn a_restore_over_a_quarantined_table_asks_for_its_card() {
+    use heartwood_common::backup::{plan_restore, stage_one_frame_import};
+    restart();
+    let mut nvs = EspNvs::new();
+    nvs.backend.seed(CONNSLOTS_0, &damaged_table());
+    let engine = PolicyEngine::load_from_nvs(&mut nvs, 2);
+    assert!(!engine.storage_ready(0));
+    assert!(engine.list_slots(0).is_empty());
+    assert!(engine.restore_replaces(0));
+    // Identity 1: an empty, readable table, then one with a pairing.
+    assert!(!engine.restore_replaces(1));
+    let mut holding = PolicyEngine::new();
+    let slot = holding.create_slot(1, "old".to_string(), secret_hex(0x71)).unwrap();
+    assert!(holding.assign_pubkey_to_slot(1, slot, pubkey_hex(0x71)));
+    assert!(holding.restore_replaces(1));
+
+    let file = |bridge: &str| {
+        format!(
+            r#"{{"created_at":0,"device_id":"","bridge_secret":"{bridge}","masters":[{{"slot":0,"label":"","mode":1,"pubkey":"{}","connection_slots":[]}}]}}"#,
+            heartwood_common::hex::hex_encode(&master_key(0))
+        )
+    };
+    let device = [(0u8, master_key(0)), (1u8, master_key(1))];
+    assert_eq!(
+        stage_one_frame_import(file("x").as_bytes()).err(),
+        Some(heartwood_common::backup::ImportRefusal::NothingToRestore)
+    );
+    let secret = "ab".repeat(32); // pragma: allow-secret
+    let plan = plan_restore(stage_one_frame_import(file(&secret).as_bytes()).unwrap(), &device).unwrap();
+    assert_eq!(
+        plan.prompt(|m| engine.restore_replaces(m)).as_deref(),
+        Some("Empty 1 identity?\nbackup holds no slots")
+    );
 }
 
 /// A board with three identities, each holding `old` pairings, saved.

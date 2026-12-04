@@ -514,7 +514,7 @@ fn board_import(engine: &mut [Vec<ConnectSlot>], stream: &[u8], manifest: Manife
     let mut rollback = Vec::new();
     for (device_slot, table) in plan.restores {
         let i = usize::from(device_slot);
-        rollback.push(std::mem::replace(&mut engine[i], table));
+        rollback.push(std::mem::replace(&mut engine[i], table.into_vec()));
         let record = pairing_record::encode(&engine[i], usize::MAX).ok().expect("encodes");
         drop(record);
     }

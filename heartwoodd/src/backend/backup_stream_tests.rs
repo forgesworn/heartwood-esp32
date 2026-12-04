@@ -115,7 +115,7 @@ impl Board {
             return (FRAME_TYPE_BACKUP_IMPORT_RESPONSE, ImportRefusal::Declined.response().to_vec());
         }
         for (m, table) in plan.restores {
-            self.tables[usize::from(m)] = table;
+            self.tables[usize::from(m)] = table.into_vec();
         }
         (FRAME_TYPE_BACKUP_IMPORT_RESPONSE, vec![0x01])
     }
@@ -158,7 +158,7 @@ impl Board {
                 }
                 let served = {
                     let Board { sessions, .. } = self;
-                    match sessions.chunk_request(payload, 0) {
+                    match sessions.chunk_request(payload) {
                         ChunkAsk::Unknown => return nack(stream::NACK_SESSION_UNKNOWN),
                         ChunkAsk::End(()) => return Ok((FRAME_TYPE_ACK, Vec::new())),
                         ChunkAsk::Serve { from, session, manifest, .. } => (from, session, manifest),

@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::backup::{
-    encode_export, export_len, plan_restore, stage_one_frame_import, ExportMaster, ExportView, NoteInventoryEntry,
-    RestorePlan,
+    encode_export, export_len, plan_restore, restore_card, stage_one_frame_import, ExportMaster, ExportView,
+    NoteInventoryEntry, RestorePlan,
 };
 use crate::hex::hex_encode;
 use crate::pairing_record::tables_identical;
@@ -331,7 +331,7 @@ fn device(n: u8) -> Vec<(u8, [u8; 32])> {
 }
 
 fn plan_tables(plan: &RestorePlan) -> Vec<(u8, Vec<ConnectSlot>)> {
-    plan.restores.clone()
+    plan.restores.iter().map(|(m, table)| (*m, table.to_vec())).collect()
 }
 
 #[test]
@@ -583,12 +583,16 @@ fn the_shared_checks_refuse_in_todays_order() {
 }
 
 #[test]
-fn the_card_is_asked_for_exactly_when_today_asked_for_it() {
+fn the_card_is_asked_for_exactly_when_the_restore_changes_something() {
+    // `replaces`: the engine's answer for a device identity, true when its
+    // table holds pairings or could not be read (quarantined).
+    let nothing = |_: u8| false;
+    let everything = |_: u8| true;
     // Pairings to write: the restore card.
     let plan = plan_restore(outcome(&[header(1), master(0, 1), slot_record(0, 0)]).unwrap(), &device(1)).unwrap();
-    assert_eq!(plan.prompt(false).as_deref(), Some("Restore 1 slots?\nRenew app consent"));
-    // A matched identity with no pairings in the backup, over pairings the
-    // board holds: they would be wiped, so a card.
+    assert_eq!(plan.prompt(nothing).as_deref(), Some("Restore 1 slots?\nRenew app consent"));
+    // A matched identity with no pairings in the backup is emptied when the
+    // board's table holds pairings or is quarantined: a card that says so.
     let staged = |bridge: &str| {
         outcome(&[
             (TAG_HEADER, format!(r#"{{"v":1,"bridge_secret":"{bridge}","masters":1}}"#)),
@@ -599,10 +603,64 @@ fn the_card_is_asked_for_exactly_when_today_asked_for_it() {
     let plan = plan_restore(staged(&"ab".repeat(32)), &device(1)).unwrap(); // pragma: allow-secret
     assert_eq!(plan.restores.len(), 1);
     assert!(plan.restores[0].1.is_empty());
-    assert_eq!(plan.prompt(true).as_deref(), Some("Replace pairings?\nbackup holds no slots"));
-    // Only a bridge secret, nothing held: no restore card (the secret has
-    // its own).
-    assert_eq!(plan.prompt(false), None);
+    assert_eq!(plan.emptied(everything), 1);
+    assert_eq!(plan.prompt(everything).as_deref(), Some("Empty 1 identity?\nbackup holds no slots"));
+    // Only a bridge secret, and an empty, readable table: no restore card
+    // (the secret has its own), and the caller writes no table.
+    assert_eq!(plan.emptied(nothing), 0);
+    assert_eq!(plan.prompt(nothing), None);
+    // Pairings for one identity, none for another that holds some: both.
+    let plan =
+        plan_restore(outcome(&[header(2), master(0, 1), slot_record(0, 0), master(1, 0)]).unwrap(), &device(2)).unwrap();
+    assert_eq!(plan.prompt(|m| m == 1).as_deref(), Some("Restore 1 slots?\nand empty 1 identity"));
+    assert_eq!(plan.prompt(everything).as_deref(), Some("Restore 1 slots?\nand empty 1 identity"));
+    // Identity 0 gets pairings: replaced, not emptied.
+    assert_eq!(plan.prompt(|m| m == 0).as_deref(), Some("Restore 1 slots?\nRenew app consent"));
+    // The words, plural and at their widest (ui-preview checks the fit).
+    assert_eq!(restore_card(0, 0), None);
+    assert_eq!(restore_card(256, 8).as_deref(), Some("Restore 256 slots?\nand empty 8 identities"));
+    assert_eq!(restore_card(0, 8).as_deref(), Some("Empty 8 identities?\nbackup holds no slots"));
+}
+
+/// The review's trigger, on both paths: identity 0 quarantined, a backup of
+/// `{"bridge_secret":"x"}` and identity 0 with no pairings. A secret that
+/// does not decode is no secret, so there is nothing to restore; with one
+/// that does, the quarantined identity is emptied under its card.
+#[test]
+fn a_quarantined_identity_raises_the_card_and_a_secret_that_does_not_decode_is_none() {
+    let quarantined = |m: u8| m == 0;
+    let key0 = hex_encode(&master_key(0));
+    let one_frame = |bridge: &str, slots: &str| {
+        format!(
+            r#"{{"created_at":0,"device_id":"","bridge_secret":"{bridge}","masters":[{{"slot":0,"label":"","mode":1,"pubkey":"{key0}","connection_slots":[{slots}]}}]}}"#
+        )
+    };
+    let streamed = |bridge: &str, slots: usize| {
+        let mut recs = vec![(TAG_HEADER, format!(r#"{{"v":1,"bridge_secret":"{bridge}","masters":1}}"#)), master(0, slots)];
+        recs.extend((0..slots).map(|i| slot_record(0, i as u8)));
+        outcome(&recs)
+    };
+    let good = "ab".repeat(32); // pragma: allow-secret
+    let short = "ab".repeat(31); // pragma: allow-secret
+    let long = "ab".repeat(33); // pragma: allow-secret
+    let not_hex = "zz".repeat(32);
+    for bad in ["x", short.as_str(), long.as_str(), not_hex.as_str()] {
+        let refused = Some(ImportRefusal::NothingToRestore);
+        assert_eq!(streamed(bad, 0).and_then(|s| plan_restore(s, &device(1))).err(), refused, "{bad}");
+        assert_eq!(stage_one_frame_import(one_frame(bad, "").as_bytes()).err(), refused, "{bad}");
+        // With pairings the restore goes ahead as before, without the secret.
+        let plan = plan_restore(streamed(bad, 1).unwrap(), &device(1)).unwrap();
+        assert!(plan.bridge_secret.is_empty());
+        assert_eq!(plan.restore_slots, 1);
+    }
+    let streamed_plan = plan_restore(streamed(&good, 0).unwrap(), &device(1)).unwrap();
+    let one_frame_plan =
+        plan_restore(stage_one_frame_import(one_frame(&good, "").as_bytes()).unwrap(), &device(1)).unwrap();
+    for plan in [streamed_plan, one_frame_plan] {
+        assert_eq!(plan.bridge_secret.as_str(), good);
+        assert_eq!(plan.prompt(quarantined).as_deref(), Some("Empty 1 identity?\nbackup holds no slots"));
+        assert_eq!(crate::backup::bridge_secret_bytes(&plan.bridge_secret).map(|b| *b), Some([0xab; 32]));
+    }
 }
 
 #[test]
@@ -696,32 +754,33 @@ fn a_session_serves_only_its_own_id_and_ends_on_a_new_request_or_idle() {
     let mut s: StreamSessions<u32> = StreamSessions::new();
     s.start_export(SESSION, manifest, 42, 1_000);
     // Another id: unknown, and the session is untouched.
-    assert!(matches!(s.chunk_request(&encode_chunk_request(&[8; 8], 0), 1_100), ChunkAsk::Unknown));
-    match s.chunk_request(&encode_chunk_request(&SESSION, 0), 1_200) {
+    assert!(matches!(s.chunk_request(&encode_chunk_request(&[8; 8], 0)), ChunkAsk::Unknown));
+    match s.chunk_request(&encode_chunk_request(&SESSION, 0)) {
         ChunkAsk::Serve { from: 0, session, manifest: m, data } => {
             assert_eq!((session, m, *data), (SESSION, manifest, 42));
         }
         _ => panic!("served"),
     }
-    // Idle for under 30 s from the last frame: still open.
+    s.served(0, 1_200);
+    // Idle for under 30 s from the last chunk served: still open.
     assert!(!s.expire(1_200 + SESSION_IDLE_MS - 1));
     assert!(s.expire(1_200 + SESSION_IDLE_MS));
-    assert!(matches!(s.chunk_request(&encode_chunk_request(&SESSION, 0), 40_000), ChunkAsk::Unknown));
+    assert!(matches!(s.chunk_request(&encode_chunk_request(&SESSION, 0)), ChunkAsk::Unknown));
 
     // A stale export session after a new export request: the old id is gone.
     s.start_export(SESSION, manifest, 1, 0);
     s.end();
     s.start_export([9; 8], manifest, 2, 0);
-    assert!(matches!(s.chunk_request(&encode_chunk_request(&SESSION, 0), 1), ChunkAsk::Unknown));
+    assert!(matches!(s.chunk_request(&encode_chunk_request(&SESSION, 0)), ChunkAsk::Unknown));
     // The end of the stream hands the data back and ends the session.
-    assert!(matches!(s.chunk_request(&encode_chunk_request(&[9; 8], END_OF_STREAM), 2), ChunkAsk::End(2)));
+    assert!(matches!(s.chunk_request(&encode_chunk_request(&[9; 8], END_OF_STREAM)), ChunkAsk::End(2)));
     assert!(s.is_idle());
 
     // An import BEGIN replaces an export.
     s.start_export(SESSION, manifest, 3, 0);
     let (stream, im) = import_stream(&payload_of(&b)).unwrap();
     assert!(matches!(s.begin_import(&begin_payload(&im), [5; 8], &Plenty, 0), ImportReply::Ack(_)));
-    assert!(matches!(s.chunk_request(&encode_chunk_request(&SESSION, 0), 1), ChunkAsk::Unknown));
+    assert!(matches!(s.chunk_request(&encode_chunk_request(&SESSION, 0)), ChunkAsk::Unknown));
     assert!(s.import_open());
     let _ = stream;
 }
@@ -759,6 +818,67 @@ fn an_import_session_binds_its_chunks_and_commits_once() {
     let ImportReply::Ack(_) = s.begin_import(&begin_payload(&manifest), [6; 8], &Plenty, 0) else { panic!() };
     assert!(matches!(s.commit(&[6; 8]), CommitReply::Refused(ImportRefusal::TransferIncomplete)));
     assert!(s.is_idle());
+}
+
+#[test]
+fn only_progress_keeps_a_session_open_and_nothing_keeps_it_past_its_cap() {
+    let b = board(&[6]);
+    let (stream, manifest) = import_stream(&payload_of(&b)).unwrap();
+    let chunks = chunk_ranges(&stream, 400);
+    assert!(chunks.len() >= 3);
+    let id = [1; 8];
+    let chunk = |i: usize| encode_import_chunk(&id, chunks[i].0, &stream[chunks[i].1.clone()]);
+    let mut s: StreamSessions<()> = StreamSessions::new();
+
+    // A chunk sent from anywhere but the cursor, an empty one, or another
+    // session's: answered, and none of them progress.
+    let _ = s.begin_import(&begin_payload(&manifest), id, &Plenty, 0);
+    let t = SESSION_IDLE_MS - 1;
+    assert_eq!(s.import_chunk(&encode_import_chunk(&id, 5, &[]), &Plenty, t), ImportReply::Ack(encode_import_ack(&id, 0, IMPORT_BUDGET)));
+    assert!(matches!(s.import_chunk(&encode_import_chunk(&id, 0, &[]), &Plenty, t), ImportReply::Ack(_)));
+    assert_eq!(s.import_chunk(&encode_import_chunk(&[2; 8], 0, &[]), &Plenty, t), ImportReply::Unknown);
+    assert!(!s.commit_deferred(&[2; 8], t));
+    assert!(s.expire(SESSION_IDLE_MS));
+
+    // A chunk that moves the cursor is progress; the same chunk again is not.
+    let _ = s.begin_import(&begin_payload(&manifest), id, &Plenty, 0);
+    assert!(matches!(s.import_chunk(&chunk(0), &Plenty, 20_000), ImportReply::Ack(_)));
+    assert!(matches!(s.import_chunk(&chunk(0), &Plenty, 45_000), ImportReply::Ack(_)));
+    assert!(!s.expire(20_000 + SESSION_IDLE_MS - 1));
+    assert!(s.expire(20_000 + SESSION_IDLE_MS));
+
+    // A COMMIT refused under a relay card keeps the staging, though no
+    // longer than the cap from BEGIN.
+    let _ = s.begin_import(&begin_payload(&manifest), id, &Plenty, 0);
+    let mut t = 0;
+    while t + 20_000 < SESSION_MAX_MS {
+        t += 20_000;
+        assert!(s.commit_deferred(&id, t));
+        assert!(!s.expire(t), "{t}");
+    }
+    assert!(!s.expire(SESSION_MAX_MS - 1));
+    assert!(s.expire(SESSION_MAX_MS));
+    assert!(!s.commit_deferred(&id, SESSION_MAX_MS));
+
+    // Export: a chunk served is progress only when it starts further on.
+    let (em, _) = export_manifest(&view(&b, &b.masters())).unwrap();
+    s.start_export(SESSION, em, (), 0);
+    s.served(0, 10_000);
+    s.served(0, 25_000);
+    assert!(!s.expire(10_000 + SESSION_IDLE_MS - 1));
+    assert!(s.expire(10_000 + SESSION_IDLE_MS));
+    s.start_export(SESSION, em, (), 0);
+    let mut t = 0;
+    for from in 0u16.. {
+        t += 20_000;
+        if t >= SESSION_MAX_MS {
+            break;
+        }
+        s.served(from, t);
+        assert!(!s.expire(t));
+    }
+    assert!(s.expire(SESSION_MAX_MS));
+    let _ = (stream, chunks);
 }
 
 /// The bench driver's library (`scripts/lib/backup-stream.mjs`) is tested

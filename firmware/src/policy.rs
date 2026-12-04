@@ -369,6 +369,15 @@ impl PolicyEngine {
         !self.quarantined_masters.contains(&master)
     }
 
+    /// Whether restoring a table over `master`'s replaces anything: the
+    /// pairings it holds, or a table it could not read, which the restore's
+    /// recovery (`recover_pairings_for_backup_restore`) erases whatever it
+    /// held. Only an empty, readable table has nothing to lose, and only
+    /// then may a restore that writes no pairing go without its card.
+    pub fn restore_replaces(&self, master: u8) -> bool {
+        !self.storage_ready(master) || !self.list_slots(master).is_empty()
+    }
+
     fn quarantine(&mut self, master: u8) {
         if !self.quarantined_masters.contains(&master) { self.quarantined_masters.push(master); }
         self.invalidate_approvals();

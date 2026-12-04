@@ -124,13 +124,18 @@ pub fn build_note_inventory(store: &NoteStore) -> Vec<NoteInventoryEntry> {
 /// A backup's job is to restore identities and pairings. The inventory is a
 /// record of something that is already gone, so it must never be able to stop
 /// that job: a file written by a future firmware, or corrupted in storage,
-/// still has to give an owner their app slots back. Hence the second variant,
-/// and hence [`BackupPayload`]'s deserialiser accepting anything at all here.
+/// still has to give an owner their app slots back. Hence the variants other
+/// than `Entries`, and hence [`BackupPayload`]'s deserialiser accepting any
+/// well-formed JSON at all here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoteInventory {
-    /// Entries this firmware understands. Well-formedness is a separate
-    /// question, reported by [`InventoryReport::malformed`].
+    /// Entries this firmware understands, no more than
+    /// [`MAX_NOTE_INVENTORY`] of them when read from a file. Well-formedness
+    /// is a separate question, reported by [`InventoryReport::malformed`].
     Entries(Vec<NoteInventoryEntry>),
+    /// More entries than any locker holds, each one readable: counted as
+    /// they were read, and not kept.
+    OverCap { entries: usize, malformed: usize },
     /// Something was in the field and it was not a list of entries this
     /// firmware can read. Kept as a fact rather than an error: the restore
     /// carries on, and the operator is told the inventory was ignored.
@@ -141,7 +146,7 @@ impl NoteInventory {
     pub fn entries(&self) -> &[NoteInventoryEntry] {
         match self {
             NoteInventory::Entries(entries) => entries,
-            NoteInventory::Unreadable => &[],
+            NoteInventory::OverCap { .. } | NoteInventory::Unreadable => &[],
         }
     }
 }
@@ -151,31 +156,341 @@ impl Serialize for NoteInventory {
         match self {
             NoteInventory::Entries(entries) => entries.serialize(s),
             // Never produced by an export. A payload re-serialised after an
-            // import (heartwoodd relays one) drops a field it could not read
-            // rather than passing on a shape it does not understand.
-            NoteInventory::Unreadable => s.serialize_none(),
+            // import (heartwoodd relays one) drops a field it could not read,
+            // or did not keep, rather than passing on something else.
+            NoteInventory::OverCap { .. } | NoteInventory::Unreadable => s.serialize_none(),
         }
     }
 }
 
 impl<'de> Deserialize<'de> for NoteInventory {
-    /// Read the field as free-form JSON first, then try to make entries of
-    /// it. Only the first step can fail, and it fails only where the whole
-    /// document was already malformed, so a `note_inventory` this firmware
-    /// does not understand costs the inventory and nothing else.
+    /// Read the field once, an element at a time, keeping at most
+    /// [`MAX_NOTE_INVENTORY`] entries. An element that is not an entry makes
+    /// the whole field [`NoteInventory::Unreadable`], as it always has; it
+    /// is still read to its end, so the document around it parses on. Only
+    /// JSON that is not well formed is an error, and the whole document was
+    /// malformed then anyway.
     ///
-    /// Deliberately not `#[serde(untagged)]`, which would do the same job:
-    /// untagged pulls in serde's own self-describing buffer type and its
-    /// `Deserialize` impl, and measured on the Heltec release image that is
-    /// about 5 KB of a slot with a few tens of KB spare. `serde_json::Value`
-    /// is already linked into this firmware many times over (it is how every
-    /// note command arrives), so routing through it is free.
+    /// Until 2026-12 this read the field as a `serde_json::Value` first,
+    /// which costs memory out of all proportion to the input (a `0` is one
+    /// byte of JSON and a whole `Value`), and a streamed import parses one
+    /// record against a heap check of twice its length. The visitors here
+    /// allocate nothing but the strings of the entries they keep. Not
+    /// `#[serde(untagged)]` either: that pulls in serde's own buffered
+    /// content type, about 5 KB of a Heltec image.
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let raw = serde_json::Value::deserialize(d)?;
-        Ok(match serde_json::from_value::<Vec<NoteInventoryEntry>>(raw) {
-            Ok(entries) => NoteInventory::Entries(entries),
-            Err(_) => NoteInventory::Unreadable,
-        })
+        d.deserialize_any(lenient::InventoryVisitor)
+    }
+}
+
+/// Readers that accept any well-formed JSON and say what they found, for
+/// the fields a backup reads leniently. None of them holds more than the
+/// strings it is asked to keep.
+mod lenient {
+    use super::{NoteInventory, NoteInventoryEntry, MAX_NOTE_INVENTORY};
+    use alloc::{borrow::ToOwned, string::String, vec::Vec};
+    use core::fmt;
+    use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+
+    /// One JSON value, as far as a lenient field cares.
+    enum Loose {
+        Text(String),
+        Number(u64),
+        Null,
+        Other,
+    }
+
+    impl Loose {
+        fn text(self) -> Option<String> {
+            match self {
+                Loose::Text(t) => Some(t),
+                _ => None,
+            }
+        }
+        fn number(&self) -> Option<u64> {
+            match self {
+                Loose::Number(n) => Some(*n),
+                _ => None,
+            }
+        }
+        fn count(&self) -> Option<u32> {
+            self.number().and_then(|n| u32::try_from(n).ok())
+        }
+    }
+
+    fn drain_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+
+    fn drain_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+
+    /// Every `visit_*` a JSON value can reach, each answering `other`
+    /// except where the reader says otherwise.
+    macro_rules! accept_anything {
+        ($other:expr) => {
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok($other)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok($other)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok($other)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                drain_seq(seq)?;
+                Ok($other)
+            }
+        };
+    }
+
+    struct LooseVisitor;
+
+    impl<'de> Visitor<'de> for LooseVisitor {
+        type Value = Loose;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Loose, E> {
+            Ok(Loose::Other)
+        }
+        fn visit_i64<E>(self, v: i64) -> Result<Loose, E> {
+            Ok(u64::try_from(v).map_or(Loose::Other, Loose::Number))
+        }
+        fn visit_u64<E>(self, v: u64) -> Result<Loose, E> {
+            Ok(Loose::Number(v))
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Loose, E> {
+            Ok(Loose::Other)
+        }
+        fn visit_str<E>(self, v: &str) -> Result<Loose, E> {
+            Ok(Loose::Text(v.to_owned()))
+        }
+        fn visit_string<E>(self, v: String) -> Result<Loose, E> {
+            Ok(Loose::Text(v))
+        }
+        fn visit_unit<E>(self) -> Result<Loose, E> {
+            Ok(Loose::Null)
+        }
+        fn visit_none<E>(self) -> Result<Loose, E> {
+            Ok(Loose::Null)
+        }
+        fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Loose, D::Error> {
+            Loose::deserialize(d)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Loose, A::Error> {
+            drain_seq(seq)?;
+            Ok(Loose::Other)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Loose, A::Error> {
+            drain_map(map)?;
+            Ok(Loose::Other)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for Loose {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(LooseVisitor)
+        }
+    }
+
+    /// A [`NoteInventoryEntry`]'s field names; anything else is skipped, as
+    /// the derived reader skipped it.
+    enum Field {
+        Id,
+        Commitment,
+        State,
+        Amount,
+        Host,
+        KeyIndex,
+        Created,
+        Updated,
+        Unknown,
+    }
+
+    struct FieldVisitor;
+
+    impl<'de> Visitor<'de> for FieldVisitor {
+        type Value = Field;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a field name")
+        }
+        fn visit_str<E>(self, v: &str) -> Result<Field, E> {
+            Ok(match v {
+                "id" => Field::Id,
+                "commitment" => Field::Commitment,
+                "state" => Field::State,
+                "amount_msat" => Field::Amount,
+                "host" => Field::Host,
+                "key_index" => Field::KeyIndex,
+                "created_at" => Field::Created,
+                "updated_at" => Field::Updated,
+                _ => Field::Unknown,
+            })
+        }
+    }
+
+    impl<'de> Deserialize<'de> for Field {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_identifier(FieldVisitor)
+        }
+    }
+
+    /// One inventory element: `Some` when the derived reader would have
+    /// read it (every field present once, each of its type; unknown fields
+    /// skipped; `key_index` may be absent or null), else `None`.
+    struct LooseEntry(Option<NoteInventoryEntry>);
+
+    struct EntryVisitor;
+
+    impl<'de> Visitor<'de> for EntryVisitor {
+        type Value = LooseEntry;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an inventory entry")
+        }
+        accept_anything!(LooseEntry(None));
+        fn visit_i64<E>(self, _: i64) -> Result<LooseEntry, E> {
+            Ok(LooseEntry(None))
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<LooseEntry, E> {
+            Ok(LooseEntry(None))
+        }
+        fn visit_str<E>(self, _: &str) -> Result<LooseEntry, E> {
+            Ok(LooseEntry(None))
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<LooseEntry, A::Error> {
+            let (mut id, mut commitment, mut state, mut host) = (None, None, None, None);
+            let (mut amount, mut created, mut updated, mut key_index) = (None, None, None, None);
+            let mut readable = true;
+            while let Some(field) = map.next_key::<Field>()? {
+                if matches!(field, Field::Unknown) {
+                    map.next_value::<IgnoredAny>()?;
+                    continue;
+                }
+                let value: Loose = map.next_value()?;
+                // A second copy of a field, or a value of the wrong type,
+                // is what made the derived reader fail.
+                let fresh = match field {
+                    Field::Id => id.replace(value.text()).is_none(),
+                    Field::Commitment => commitment.replace(value.text()).is_none(),
+                    Field::State => state.replace(value.text()).is_none(),
+                    Field::Host => host.replace(value.text()).is_none(),
+                    Field::Amount => amount.replace(value.number()).is_none(),
+                    Field::Created => created.replace(value.count()).is_none(),
+                    Field::Updated => updated.replace(value.count()).is_none(),
+                    Field::KeyIndex => key_index
+                        .replace(match value {
+                            Loose::Null => Some(None),
+                            other => other.count().map(Some),
+                        })
+                        .is_none(),
+                    Field::Unknown => true,
+                };
+                readable &= fresh;
+            }
+            let entry = (|| {
+                Some(NoteInventoryEntry {
+                    id: id??,
+                    commitment: commitment??,
+                    state: state??,
+                    amount_msat: amount??,
+                    host: host??,
+                    key_index: key_index.unwrap_or(Some(None))?,
+                    created_at: created??,
+                    updated_at: updated??,
+                })
+            })();
+            Ok(LooseEntry(entry.filter(|_| readable)))
+        }
+    }
+
+    impl<'de> Deserialize<'de> for LooseEntry {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(EntryVisitor)
+        }
+    }
+
+    pub(super) struct InventoryVisitor;
+
+    impl<'de> Visitor<'de> for InventoryVisitor {
+        type Value = NoteInventory;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a note inventory")
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<NoteInventory, E> {
+            Ok(NoteInventory::Unreadable)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<NoteInventory, E> {
+            Ok(NoteInventory::Unreadable)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<NoteInventory, E> {
+            Ok(NoteInventory::Unreadable)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<NoteInventory, E> {
+            Ok(NoteInventory::Unreadable)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<NoteInventory, E> {
+            Ok(NoteInventory::Unreadable)
+        }
+        fn visit_unit<E>(self) -> Result<NoteInventory, E> {
+            Ok(NoteInventory::Unreadable)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<NoteInventory, A::Error> {
+            drain_map(map)?;
+            Ok(NoteInventory::Unreadable)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<NoteInventory, A::Error> {
+            let mut kept: Vec<NoteInventoryEntry> = Vec::new();
+            let (mut carried, mut malformed, mut readable) = (0usize, 0usize, true);
+            while let Some(LooseEntry(entry)) = seq.next_element()? {
+                carried += 1;
+                match entry {
+                    Some(entry) if readable => {
+                        malformed += usize::from(!entry.well_formed());
+                        if kept.len() < MAX_NOTE_INVENTORY {
+                            kept.push(entry);
+                        }
+                    }
+                    Some(_) => {}
+                    None => readable = false,
+                }
+            }
+            Ok(if !readable {
+                NoteInventory::Unreadable
+            } else if carried > MAX_NOTE_INVENTORY {
+                NoteInventory::OverCap { entries: carried, malformed }
+            } else {
+                NoteInventory::Entries(kept)
+            })
+        }
+    }
+
+    /// The visitor behind [`super::lenient_count`].
+    pub(super) struct CountVisitor;
+
+    impl<'de> Visitor<'de> for CountVisitor {
+        type Value = u32;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a count")
+        }
+        accept_anything!(0);
+        fn visit_i64<E>(self, v: i64) -> Result<u32, E> {
+            Ok(u32::try_from(v).unwrap_or(0))
+        }
+        fn visit_u64<E>(self, v: u64) -> Result<u32, E> {
+            Ok(u32::try_from(v).unwrap_or(0))
+        }
+        fn visit_str<E>(self, _: &str) -> Result<u32, E> {
+            Ok(0)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<u32, A::Error> {
+            drain_map(map)?;
+            Ok(0)
+        }
     }
 }
 
@@ -230,6 +545,12 @@ pub fn inspect_inventory(inventory: Option<&NoteInventory>, unreadable_notes: u3
             report.entries = entries.len();
             report.malformed = entries.iter().filter(|e| !e.well_formed()).count();
             report.over_cap = entries.len() > MAX_NOTE_INVENTORY;
+            report
+        }
+        Some(NoteInventory::OverCap { entries, malformed }) => {
+            report.entries = *entries;
+            report.malformed = *malformed;
+            report.over_cap = true;
             report
         }
     }
@@ -610,7 +931,64 @@ pub struct StagedImport {
 pub struct StagedMaster {
     pub slot: u8,
     pub pubkey: String,
-    pub connection_slots: Vec<ConnectSlot>,
+    pub connection_slots: StagedSlots,
+}
+
+/// One identity's pairings while a restore holds them, from staging to the
+/// moment the engine takes them ([`StagedSlots::into_vec`]): dropped any
+/// other way (the session expires or ends, a check refuses, the card is
+/// declined), every pairing's secret is wiped first. `ConnectSlot` itself
+/// has no `Drop`, which would reach every table on the board.
+#[derive(Debug, Clone, Default)]
+pub struct StagedSlots(Vec<ConnectSlot>);
+
+impl StagedSlots {
+    pub fn new(slots: Vec<ConnectSlot>) -> Self {
+        StagedSlots(slots)
+    }
+
+    /// The pairings, for the engine to install. Nothing is wiped: they are
+    /// the board's pairings from here on.
+    pub fn into_vec(mut self) -> Vec<ConnectSlot> {
+        core::mem::take(&mut self.0)
+    }
+}
+
+impl core::ops::Deref for StagedSlots {
+    type Target = Vec<ConnectSlot>;
+    fn deref(&self) -> &Vec<ConnectSlot> {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for StagedSlots {
+    fn deref_mut(&mut self) -> &mut Vec<ConnectSlot> {
+        &mut self.0
+    }
+}
+
+impl Drop for StagedSlots {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for slot in self.0.iter_mut() {
+            slot.secret.zeroize();
+        }
+    }
+}
+
+/// A backup's `bridge_secret` as a restore may write it: 64 hex digits, 32
+/// bytes, as every export writes it. Anything else is treated as no secret
+/// at all ([`plan_restore`]); the firmware decodes the secret it installs
+/// through this same function.
+pub fn bridge_secret_bytes(hex: &str) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+    use zeroize::Zeroize;
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut decoded = crate::hex::hex_decode(hex).ok()?;
+    let secret = <[u8; 32]>::try_from(decoded.as_slice()).ok().map(zeroize::Zeroizing::new);
+    decoded.zeroize();
+    secret
 }
 
 /// More pairings for one identity than a board holds is refused whole
@@ -638,15 +1016,15 @@ pub fn stage_one_frame_import(bytes: &[u8]) -> Result<StagedImport, ImportRefusa
     let backup: BackupPayload = serde_json::from_slice(bytes).map_err(|_| ImportRefusal::Malformed)?;
     let inventory = inspect_imported_inventory(&backup);
     let total_slots: usize = backup.masters.iter().map(|m| m.connection_slots.len()).sum();
-    if total_slots == 0 && backup.bridge_secret.is_empty() {
+    if total_slots == 0 && bridge_secret_bytes(&backup.bridge_secret).is_none() {
         return Err(ImportRefusal::NothingToRestore);
     }
     let mut masters = Vec::with_capacity(backup.masters.len());
     let mut signing_stripped = 0usize;
     for bm in backup.masters {
-        check_imported_slot_count(bm.connection_slots.len())?;
-        let mut connection_slots = bm.connection_slots;
-        for slot in &mut connection_slots {
+        let mut connection_slots = StagedSlots::new(bm.connection_slots);
+        check_imported_slot_count(connection_slots.len())?;
+        for slot in connection_slots.iter_mut() {
             signing_stripped += usize::from(admit_imported_slot(slot)?);
         }
         masters.push(StagedMaster { slot: bm.slot, pubkey: bm.pubkey, connection_slots });
@@ -663,9 +1041,12 @@ pub fn stage_one_frame_import(bytes: &[u8]) -> Result<StagedImport, ImportRefusa
 /// the device's own master slot it matched, in the backup's order.
 #[derive(Debug)]
 pub struct RestorePlan {
-    pub restores: Vec<(u8, Vec<ConnectSlot>)>,
+    pub restores: Vec<(u8, StagedSlots)>,
     /// Pairings that will actually be written (matched identities only).
     pub restore_slots: usize,
+    /// Empty, or 64 hex digits [`bridge_secret_bytes`] decodes: a secret it
+    /// cannot decode was dropped here, so it can neither be restored nor
+    /// count as something to restore.
     pub bridge_secret: zeroize::Zeroizing<String>,
     pub signing_stripped: usize,
     pub inventory: InventoryReport,
@@ -678,7 +1059,10 @@ pub struct RestorePlan {
 /// identities are validated like the rest, then dropped. `device_masters` is
 /// each provisioned master's slot and x-only key.
 pub fn plan_restore(staged: StagedImport, device_masters: &[(u8, [u8; 32])]) -> Result<RestorePlan, ImportRefusal> {
-    let StagedImport { mut masters, bridge_secret, signing_stripped, inventory } = staged;
+    let StagedImport { mut masters, mut bridge_secret, signing_stripped, inventory } = staged;
+    if bridge_secret_bytes(&bridge_secret).is_none() {
+        zeroize::Zeroize::zeroize(&mut *bridge_secret);
+    }
     let total_slots: usize = masters.iter().map(|m| m.connection_slots.len()).sum();
     if total_slots == 0 && bridge_secret.is_empty() {
         return Err(ImportRefusal::NothingToRestore);
@@ -710,19 +1094,34 @@ pub fn plan_restore(staged: StagedImport, device_masters: &[(u8, [u8; 32])]) -> 
 }
 
 impl RestorePlan {
-    /// The RESTORE card's two lines, or `None` when there is nothing to hold
-    /// for: no pairing to write and none to replace (`has_existing`: a
-    /// matched identity already holds pairings). A matched identity with no
-    /// slots in the backup has its pairings wiped by the restore, so that
-    /// needs the card too.
-    pub fn prompt(&self, has_existing: bool) -> Option<String> {
-        if self.restore_slots > 0 {
-            Some(format!("Restore {} slots?\nRenew app consent", self.restore_slots))
-        } else if has_existing {
-            Some("Replace pairings?\nbackup holds no slots".to_string())
-        } else {
-            None
-        }
+    /// How many of the matched identities this restore empties: the backup
+    /// holds none of their pairings, and the board holds some, or cannot
+    /// say (`replaces`, the engine's `restore_replaces`: a quarantined table
+    /// is erased by the restore's recovery, whatever it held).
+    pub fn emptied(&self, replaces: impl Fn(u8) -> bool) -> usize {
+        self.restores.iter().filter(|(slot, table)| table.is_empty() && replaces(*slot)).count()
+    }
+
+    /// The RESTORE card's two lines ([`restore_card`]), or `None` when the
+    /// restore writes no pairing and empties no identity. With no card, every
+    /// table in it is an empty one over an empty, readable one, and the
+    /// caller writes nothing.
+    pub fn prompt(&self, replaces: impl Fn(u8) -> bool) -> Option<String> {
+        restore_card(self.restore_slots, self.emptied(replaces))
+    }
+}
+
+/// The RESTORE card for a restore that writes `restore_slots` pairings and
+/// empties `emptied` identities, or `None` when it does neither. Every line
+/// fits the narrowest panel in the card's small font (ui-preview checks the
+/// widest: 256 pairings, 8 identities).
+pub fn restore_card(restore_slots: usize, emptied: usize) -> Option<String> {
+    let identities = if emptied == 1 { "identity" } else { "identities" };
+    match (restore_slots, emptied) {
+        (0, 0) => None,
+        (n, 0) => Some(format!("Restore {n} slots?\nRenew app consent")),
+        (0, m) => Some(format!("Empty {m} {identities}?\nbackup holds no slots")),
+        (n, m) => Some(format!("Restore {n} slots?\nand empty {m} {identities}")),
     }
 }
 
@@ -737,8 +1136,7 @@ pub const BACKUP_NACK_DECLINED: &[u8] = b"declined on the board";
 /// error, so a garbage count cannot block the restore of identities and
 /// slots.
 pub(crate) fn lenient_count<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
-    let raw = serde_json::Value::deserialize(d)?;
-    Ok(raw.as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0))
+    d.deserialize_any(lenient::CountVisitor)
 }
 
 #[cfg(test)]

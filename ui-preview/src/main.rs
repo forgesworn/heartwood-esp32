@@ -1308,6 +1308,40 @@ mod error_card_tests {
         }
     }
 
+    /// The RESTORE card's words (`backup::restore_card`, the text
+    /// `firmware/src/backup.rs::restore_staged` hands to
+    /// `show_change_approval`) read whole on every panel at their widest:
+    /// 256 pairings, 8 identities emptied. The first line drops to the small
+    /// font when the body font is too wide, as `show_titled_approval` does;
+    /// the second is always small. Both inside the span clear of the tags.
+    #[test]
+    fn the_restore_card_fits_every_panel_at_its_widest() {
+        use heartwood_common::backup::restore_card;
+        let cards: Vec<String> = [(256, 0), (256, 8), (0, 8), (1, 1), (0, 1)]
+            .into_iter()
+            .map(|(slots, emptied)| restore_card(slots, emptied).expect("a card"))
+            .collect();
+        for (w, h) in [(128, 64), (240, 135), (172, 320), (320, 172)] {
+            let l = Layout::new(w, h);
+            let (left, right) = l.text_span(None);
+            for card in &cards {
+                let mut lines = card.lines();
+                let (first, second) = (lines.next().unwrap(), lines.next().unwrap());
+                assert!(lines.next().is_none(), "{card:?}: two lines at most");
+                let first_font = if first.len() as i32 * Layout::glyph_w(l.font_body()) <= l.w - l.sx(4) {
+                    l.font_body()
+                } else {
+                    l.font_small()
+                };
+                for (text, font) in [(first, first_font), (second, l.font_small())] {
+                    let width = text.len() as i32 * Layout::glyph_w(font);
+                    let x = l.center_x(width);
+                    assert!(x >= left && x + width <= right, "{text:?} leaves the span on {w}x{h}: {x}..{} of {left}..{right}", x + width);
+                }
+            }
+        }
+    }
+
     /// A FULL ACCESS card the one-card rule closes draws its refusal whether
     /// or not it reached the screen (review round 3, S1), and so does one
     /// that closes unopened for any other reason (F2): the `Refused` arm

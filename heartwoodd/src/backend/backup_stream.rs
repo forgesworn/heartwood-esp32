@@ -49,9 +49,12 @@ const COMMIT_SECS: u64 = 90;
 const LOW_MEMORY_RETRIES: usize = 3;
 const LOW_MEMORY_PAUSE_MS: u64 = 500;
 /// Times COMMIT is sent again while a relay card holds the board's screen
-/// ("approval on screen": the staging stays, but only until the session's
-/// 30 s idle end), and the pause between.
-const COMMIT_RETRIES: usize = 10;
+/// ("approval on screen"), and the pause between: 90 s in all, long enough
+/// for a 45 s enrolment card and the 20 s its result holds the screen, or a
+/// card already queued (whose queue TTL is 90 s). Each refused COMMIT keeps
+/// the board's staging for the next one (`StreamSessions::commit_deferred`),
+/// within the session's three-minute cap (`SESSION_MAX_MS`).
+const COMMIT_RETRIES: usize = 45;
 const COMMIT_PAUSE_MS: u64 = 2_000;
 
 /// The board's NACK when a card of its own is on screen.
@@ -255,7 +258,7 @@ pub(crate) fn import_refusal_words(code: u8) -> String {
         c if c == ImportRefusal::InvalidSlot as u8 => "backup holds a pairing that fails the board's policy checks",
         c if c == ImportRefusal::DuplicateIdentity as u8 => "backup holds the same identity twice",
         c if c == ImportRefusal::NoMatchingIdentity as u8 => "no identity in the backup is on this board",
-        c if c == ImportRefusal::StorageFailed as u8 => "board storage full; nothing was changed",
+        c if c == ImportRefusal::StorageFailed as u8 => "board could not save the pairings; nothing was changed",
         c if c == ImportRefusal::StorageFault as u8 => "board storage fault; the restore could not be undone",
         c if c == ImportRefusal::TransferIncomplete as u8 => "backup transfer incomplete; nothing was changed",
         c if c == ImportRefusal::LowMemory as u8 => "board low on memory; nothing was changed",

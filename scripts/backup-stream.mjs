@@ -184,10 +184,19 @@ async function importFile() {
     sent += 1
   }
   console.log(`${sent} chunks sent. COMMIT: hold the button on the RESTORE card (and the bridge-secret card, if shown).`)
-  const answer = await session.requestApproval(FRAME.IMPORT_COMMIT, [FRAME.IMPORT_RESPONSE], {
-    payload: ack.session,
-    timeoutMs: 95_000,
-  })
+  // A relay card on a WiFi board's screen refuses COMMIT "approval on
+  // screen" and keeps the staging for the next one, as heartwoodd does:
+  // offered again every 2 s for 90 s, within the session's 3-minute cap.
+  let answer
+  for (let tries = 0; ; tries += 1) {
+    answer = await session.requestApproval(FRAME.IMPORT_COMMIT, [FRAME.IMPORT_RESPONSE], {
+      payload: ack.session,
+      timeoutMs: 95_000,
+    })
+    if (!(answer?.type === NACK && nackWords(answer) === 'approval on screen' && tries < 45)) break
+    if (tries === 0) console.log('A relay card holds the screen; offering COMMIT again every 2 s.')
+    await new Promise((resolve) => setTimeout(resolve, 2_000))
+  }
   if (!answer) fail('No answer to COMMIT.')
   if (answer.type === NACK) fail(`COMMIT refused: ${nackWords(answer)}`)
   const result = importAnswer(answer.payload)

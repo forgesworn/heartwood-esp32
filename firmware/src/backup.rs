@@ -372,7 +372,7 @@ pub fn handle_chunk_request(
     sessions: &mut BackupSessions,
     screen_free: bool,
 ) {
-    let served = match sessions.chunk_request(payload, now_ms()) {
+    let (from, served) = match sessions.chunk_request(payload) {
         ChunkAsk::Unknown => {
             protocol::write_frame(usb, FRAME_TYPE_NACK, stream::NACK_SESSION_UNKNOWN);
             return;
@@ -398,12 +398,14 @@ pub fn handle_chunk_request(
                 note_inventory_unreadable: data.unreadable,
                 redacted: false,
             };
-            stream::serve_export_chunk(&view, &session, &manifest, from)
+            (from, stream::serve_export_chunk(&view, &session, &manifest, from))
         }
     };
     match served {
         Ok(chunk) => {
-            protocol::write_owned_frame_bytes(usb, FRAME_TYPE_BACKUP_CHUNK, chunk);
+            if protocol::write_owned_frame_bytes(usb, FRAME_TYPE_BACKUP_CHUNK, chunk) {
+                sessions.served(from, now_ms());
+            }
         }
         Err(ServeError::Changed) => {
             sessions.end();
@@ -636,12 +638,17 @@ fn restore_staged(
     };
 
     // Content summary on the OLED before the hold (FW-H2). The card renders
-    // at most two ~25-glyph lines; a matched identity with no slots in the
-    // backup has its pairings wiped by the replace, so that needs the card.
-    let has_existing = plan.restores.iter().any(|(device_slot, _)| !policy_engine.list_slots(*device_slot).is_empty());
-    if let Some(prompt) = plan.prompt(has_existing) {
+    // at most two ~25-glyph lines. An identity is emptied when the backup
+    // holds none of its pairings and the board holds some or cannot read its
+    // table (a quarantined one, which the restore's recovery erases), so that
+    // needs the card as much as pairings to write do. With no card there is
+    // nothing to write: every table in the plan is empty over an empty,
+    // readable one, so the restore itself is skipped, and only the bridge
+    // secret's own card below can change anything.
+    let prompt = plan.prompt(|device_slot| policy_engine.restore_replaces(device_slot));
+    if let Some(prompt) = &prompt {
         let result = crate::approval::run_approval_loop(display, buttons, 30, |d, remaining| {
-            crate::oled::show_change_approval(d, &prompt, remaining, 30);
+            crate::oled::show_change_approval(d, prompt, remaining, 30);
         });
         if !matches!(result, crate::approval::ApprovalResult::Approved) {
             log::info!("Backup import denied by user");
@@ -651,48 +658,43 @@ fn restore_staged(
     }
 
     let heartwood_common::backup::RestorePlan { restores, bridge_secret, .. } = plan;
-    let outcome = policy_engine.apply_backup_restore(nvs, restores);
-    if outcome != BackupApply::Applied {
-        let verified = outcome == BackupApply::StorageFailed;
-        crate::oled::show_error(display, if verified { "Restore failed\nStorage error" } else { "Storage fault\nUse USB recovery" });
-        // Long enough to read: it flashed past before Sapwood repainted.
-        esp_idf_hal::delay::FreeRtos::delay_ms(2500);
-        let code = if verified { ImportRefusal::StorageFailed } else { ImportRefusal::StorageFault };
-        protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &code.response());
-        return;
+    if prompt.is_some() {
+        let tables = restores.into_iter().map(|(device_slot, table)| (device_slot, table.into_vec())).collect();
+        let outcome = policy_engine.apply_backup_restore(nvs, tables);
+        if outcome != BackupApply::Applied {
+            let verified = outcome == BackupApply::StorageFailed;
+            crate::oled::show_error(display, if verified { "Restore failed\nStorage error" } else { "Storage fault\nUse USB recovery" });
+            // Long enough to read: it flashed past before Sapwood repainted.
+            esp_idf_hal::delay::FreeRtos::delay_ms(2500);
+            let code = if verified { ImportRefusal::StorageFailed } else { ImportRefusal::StorageFault };
+            protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &code.response());
+            return;
+        }
+    } else {
+        drop(restores);
     }
 
     // Restore the bridge secret only under its OWN distinct approval: it
     // decides who can open an authenticated USB session at all, so it must
     // never ride the slot-restore hold (FW-H2). Denial skips the secret but
-    // keeps the restored slots.
-    if bridge_secret.len() == 64 {
-        let decoded: Option<[u8; 32]> = heartwood_common::hex::hex_decode(&bridge_secret).ok().and_then(|mut v| {
-            let secret = <[u8; 32]>::try_from(v.as_slice()).ok();
-            v.zeroize();
-            secret
+    // keeps the restored slots. `plan_restore` has already dropped a secret
+    // `bridge_secret_bytes` cannot decode, so a non-empty one decodes.
+    if let Some(secret_bytes) = heartwood_common::backup::bridge_secret_bytes(&bridge_secret) {
+        let action = if session::read_bridge_secret(nvs).is_some() {
+            "Replace bridge\nsecret?"
+        } else {
+            "Set bridge\nsecret?"
+        };
+        let result = crate::approval::run_approval_loop(display, buttons, 30, |d, remaining| {
+            crate::oled::show_change_approval(d, action, remaining, 30);
         });
-        match decoded {
-            Some(mut secret_bytes) => {
-                let action = if session::read_bridge_secret(nvs).is_some() {
-                    "Replace bridge\nsecret?"
-                } else {
-                    "Set bridge\nsecret?"
-                };
-                let result = crate::approval::run_approval_loop(display, buttons, 30, |d, remaining| {
-                    crate::oled::show_change_approval(d, action, remaining, 30);
-                });
-                if matches!(result, crate::approval::ApprovalResult::Approved) {
-                    match session::write_bridge_secret(nvs, &secret_bytes) {
-                        Ok(()) => log::info!("Backup import: bridge secret restored"),
-                        Err(e) => log::error!("Backup import: failed to write bridge secret: {e}"),
-                    }
-                } else {
-                    log::info!("Backup import: bridge secret skipped (denied by user)");
-                }
-                secret_bytes.zeroize();
+        if matches!(result, crate::approval::ApprovalResult::Approved) {
+            match session::write_bridge_secret(nvs, &secret_bytes) {
+                Ok(()) => log::info!("Backup import: bridge secret restored"),
+                Err(e) => log::error!("Backup import: failed to write bridge secret: {e}"),
             }
-            None => log::warn!("Backup import: bridge secret is not valid 32-byte hex, skipped"),
+        } else {
+            log::info!("Backup import: bridge secret skipped (denied by user)");
         }
     }
     drop(bridge_secret);

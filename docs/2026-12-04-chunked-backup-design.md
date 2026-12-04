@@ -603,3 +603,14 @@ little in the legacy import.
    registry, is outside this design and worth deciding separately.
 8. **Unbenched figures.** Every board figure above is an estimate from host
    measurements.
+
+## Decisions (owner, 2026-12-04)
+
+All recommendations accepted:
+
+1. Plaintext over USB stays, under the "USB is physical" model; SECURITY-MODEL says so plainly. On-board encryption is a separate design.
+2. The backup file format (v1) is kept byte for byte.
+3. Export: one hold, then the host pulls whole records (header, master, pairing, note inventory), with a session id, a 30 s idle end, an abort on any table change, and a SHA-256 the host checks before sealing.
+4. Import: declare count, bytes and SHA-256, send every record, board checks, then one hold, then apply with today's rollback across masters. New hosts always use the chunked import.
+5. Heltec V4: out of scope while Heltec releases are paused.
+6. The persona registry joins the backup as a follow-up, as another record type in the same stream.

@@ -4635,13 +4635,16 @@ and `largest_block` before and after each transfer.
    `backup_personas_v1`, locked or not; in WiFi mode the operator's
    `get_status` lists both, and a delegate's `get_status` carries no new
    key.
-2. The family target: three identities, about 15 personas across them
-   (some with labels, one without), about 50 pairings, some bound to
-   personas. `export --out <file> --compare`. Expected: "BEGIN: version
-   2"; the export card's second line counts personas (`3m 50sl 15p`, read
-   whole on the panel either way up); the driver's summary names the
-   personas; "The streamed export equals the one-frame export." (compared
-   without personas). Record the time taken and the heap after.
+2. First, while the backup still fits one frame (a few pairings, a few
+   personas): `export --compare`. Expected: "BEGIN: version 2", then the
+   one-frame export's hold, and "The streamed export equals the one-frame
+   export." (compared without personas; the one frame carries none). Then
+   the family target: three identities, about 15 personas across them (some
+   with labels, one without), about 50 pairings, some bound to personas.
+   `export --out <file>`. Expected: the export card's second line counts
+   personas (`3m 50sl 15p`, read whole on the panel either way up); the
+   driver's summary names the personas. Record the time taken and the heap
+   after.
 3. Restore onto a wiped board: factory-reset, re-provision the same
    identities in the same modes, `import --in <file>`. Expected: the
    RESTORE card reads "Restore N slots? / and add 15 personas"; hold;
@@ -4655,16 +4658,23 @@ and `largest_block` before and after each transfer.
 5. Merge: on the restored board rename one persona and derive one more;
    restore the file. Expected: nothing added (the rename stands: the
    board's label wins), the new persona stays.
-6. A mismatched mode: re-provision identity 0 in the other mode (tree
-   mnemonic against bunker) and restore. Expected: refused before any card,
-   code 12, "backup holds a persona this board's identity does not derive;
-   restore without personas"; nothing changed. Then `import --in <file>
-   --without-personas`: the pairings restore, no persona added.
+6. A mismatched mode: re-provision identity 0's same 32-byte secret under
+   the other mode (bunker against a tree mode: the master's pubkey is the
+   stored secret's in every mode, but the personas differ). Confirm
+   PROVISION_LIST shows the same npub as before, then restore. Expected: refused before any card, code 12, "backup holds a
+   persona this board's identity does not derive; restore without
+   personas"; nothing changed. (A different master pubkey would be code 6
+   instead.) Then `import --in <file> --without-personas`: the pairings
+   restore, no persona added.
 7. Room: on a board holding enough personas that the file's would pass the
    cap (64 on the T-Display), restore. Expected: code 13 before any card,
    nothing changed.
-8. Locked identity: with a PIN or vault set and the board locked, restore.
-   Expected: code 12 (a locked identity cannot re-derive), nothing changed.
+8. Locked board: with a PIN or vault set and the board locked, try the
+   restore. Expected: the locked loop does not serve the stream frames
+   (no BEGIN ACK); unlock, and it restores as step 3. (An identity still
+   locked inside the main loop would refuse code 12; that path is not
+   reachable on the bench and is not host-tested either, since the
+   re-derivation glue is firmware.)
 9. Power cuts, timed by hand (record where each landed): pull the cable
    (USB power) during the "Restoring" screen after the hold, on a wiped
    board and on a board with a few personas. Expected after boot: the

@@ -600,6 +600,10 @@ documentation.
   boot (after the fail-closed recovery loop, best-effort, logged), and does
   nothing while a removal journal is pending or the registry is still in
   the legacy layout.
+- **Heap before the card.** The list of additions, and their places in
+  `loaded_personas`, are reserved fallibly before the card (code 11 if the
+  heap cannot), so nothing proportional to the backup is allocated
+  infallibly and nothing can fail for want of heap after the commit.
 - **No `secp` context is passed**: re-derivation uses
   `derive::persona_root` and `derive::derives_to` (the latter also requires
   the derived index to be the requested one), which zeroise what they
@@ -651,8 +655,9 @@ would have asked:
 | 32 pairings, no personas | 15,646 | 17,340 | 17,340 |
 
 The old formula under-asked in two cases; the new one covers every case
-measured. The check before the card (plan and 15 re-derivations) peaks at
-5,376 bytes. The one-frame import of the family file peaks at 33,674 bytes
+measured. The check before the card (plan and re-derivation) peaks at
+5,376 bytes for the family's 15 personas and 6,256 for 64 at the cap
+lengths. The one-frame import of the family file peaks at 33,674 bytes
 without personas, and 33,682 with 15 or with 192 escaped ones (serde's
 skip scratch). The registry apply peaks at 3,464 bytes onto 49 registered
 entries and 13,824 for 64 at the caps.
@@ -665,7 +670,13 @@ leaves the registry wholly old or wholly new and the tables old or new
 together with it, and the boot trim leaves nothing past the count; injected
 slot-apply and registry write failures put the count back; a restore of
 personas alone writes no table; the room check counts the cap and the
-tables' floor; the trim clears only what lies past the count.
+tables' floor; the trim clears only what lies past the count. Two more
+sweeps cut inside the rollback (a slot apply that fails, then a cut after
+every later write, so inside the tables' rollback, the count's return and
+its trim) and inside the boot trim (a restore cut before its count, then a
+boot whose trim is cut after every write, then a second boot): the
+registry stays wholly old or wholly new, then nothing is left past the
+count.
 
 ### 7.4 heartwoodd
 
@@ -706,9 +717,10 @@ byte for byte against `common/tests/fixtures/backup-stream-v2.json`.
 
 `import_backup_file` matched each backup master on the `list_masters`
 row's `pubkey`, which only Soft mode's rows carry: Hard mode's
-PROVISION_LIST rows name an `npub` only, so every heartwoodd Hard-mode
-restore reached the board empty and was refused "nothing to restore". It
-now matches `pubkey` or the decoded `npub`, and never a persona row
+PROVISION_LIST rows name an `npub` only, so, read from the code (never
+seen on a bench), a heartwoodd Hard-mode restore matched no identity and
+sent the board none, which then restored at most the bridge secret under
+its own card, and otherwise refused. It now matches `pubkey` or the decoded `npub`, and never a persona row
 (`8b3389e`). Whether Sapwood's own matching has the same gap was not
 checked.
 
@@ -745,6 +757,11 @@ top of the chunked backup's contract (chunked design 13.6):
 
 - Nothing is bench-run (checklist section 51), including the time to
   re-derive 64 personas before the card on a T-Display.
+- Images (M4 release builds at the final source): T-Display 2,372,384
+  bytes against 2,354,704 at 6569060 (+17,680), 773,344 spare of
+  3,145,728; C6 2,311,792 bytes, 833,936 spare of its 3 MB slot (no
+  baseline built). Heltec V3 2,140,256 bytes, 43,104 over its 2 MB slot
+  (no baseline built).
 - Heltec V4 (M4 builds only, which run about 30 KB above CI's figures):
   6569060 is already 2,126,704 bytes, 29,552 over the 2 MB slot, and this
   branch is 2,141,872 (+15,168). A `backup-personas` feature off on the

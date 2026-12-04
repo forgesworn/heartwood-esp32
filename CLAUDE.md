@@ -781,10 +781,12 @@ secret-redacted `backup::ExportView` (`export_len`: the view with no tables,
 then one slot at a time in a scratch buffer, through the same `Vec<u8>`
 writer, since a counting writer of its own cost about 6 KB of image), never
 by building it, and refuses `backup too large for one frame` before any
-hold: 5.6 KB peak at the
-family target (17/17/16, 53,002 B) against 130 KB with a 64 KB block for
-building it whole (`common/tests/backup_export_memory.rs`, the family fixture
-of the backup-chunks design). A fitting export is written once into one
+hold: 5.6 KB peak at the family target (17/17/16, 53,002 B) against 130 KB
+with a 64 KB block for building it whole (`common/tests/backup_export_memory.rs`,
+the family fixture of the backup-chunks design). The count adds each slot's
+label before writing the slot and stops, with a lower bound, once the frame
+is passed, so an uncapped stored label is never copied for it (40,000 bytes:
+4.9 KB peak). A fitting export is written once into one
 buffer reserved fallibly at its counted length plus the frame
 (`backup::encode_export`) and framed in place, NACK `low memory` if there is
 no block; a chunked backup is not built. A pairing request that may change
@@ -794,7 +796,7 @@ slot authority clones its identity's whole table first
 14,365 B in 129 blocks at 32 typical pairings on the host, the largest the
 table vector (10,752 B, 336 B a slot), a known peak; a bounded alternative
 would need an error path at a dozen call sites. Image: T-Display
-+4,544 B against `origin/main` `4805b5b` (2,321,744 to 2,326,288 of
++4,592 B against `origin/main` `4805b5b` (2,321,744 to 2,326,336 of
 3,145,728, M4 release builds of the merged tree); Heltec not built (paused).
 
 Next: bench the note locker (checklist section 13) and the remaining hardware verification of the encrypted-at-rest flows (USB auto-unlock and Hard-mode signing passed on real hardware 2026-08-13; see docs/HARDWARE-TEST-CHECKLIST.md section 7), the 2026-08-14 fixes and features (checklist section 8, not yet bench-run), and the Soft-mode approval path (fixed 2026-08-08: approvals were re-queued and the signed envelope dropped). Task watchdog landed 2026-08-08 (60 s, panic → crash crumb, fed by every blocking loop). JTAG disable is deliberately excluded — it requires eFuse burning, which permanently locks the chip (see docs/memory/feedback_no_efuse.md); physical security is the model. Sapwood tier badge/unlock/approvals/backup UI is in the sapwood repo.

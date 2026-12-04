@@ -199,7 +199,10 @@ no `next`. A client can treat a missing `next` as the whole list.
   the family target (17/17/16 persona-bound apps, a 53,002-byte export), the
   count peaks at 5,564 B on the host, its largest block 2,976 B
   (`common/tests/backup_export_memory.rs`): the view with no tables, then one
-  slot at a time in a scratch buffer (`backup::export_len`). Building the export whole, as
+  slot at a time in a scratch buffer (`backup::export_len`). It adds each
+  slot's label before writing the slot and stops once the frame is passed,
+  so a long label stored before the cap is never copied to be counted (one
+  of 40,000 bytes: a 4.9 KB peak). Building the export whole, as
   the first phase C refusal did, peaked at 130 KB with one 64 KB block. That
   is more than a T-Display has free, and a failed allocation there resets
   the board. A fitting export is written once, into

@@ -605,6 +605,49 @@ merge of main; the third review round added V4 +112 B and V3 +160 B on top
 of that merge. The Heltec images do NOT fit on this branch alone: read the
 branch's CI sizes, and make room, before this merges.
 
+Pairing tables are compact records on flash (2026-12-04, phase A of the
+compact pairing record, checklist section 48, NOT YET BENCH-RUN). Each
+identity's `connslots_N` was one JSON blob of about 885 bytes per typical
+pairing, so the growth gate refused the owner's T-Display a seventh pairing;
+it is now `common/src/pairing_record.rs`'s binary record in the same key,
+about 141 bytes per typical pairing (816 bytes for that board's six), which
+the gate lets fill to the 16-per-identity cap. Layout: a magic byte (0xB5,
+never JSON's first byte), version 1, count, the slots, CRC-32. A slot is its
+index, the eight booleans in one byte, a presence byte, a LEB128-prefixed
+label, the raw secret, a 32-bit mask over the frozen `METHODS_V1` name table
+(permanent format, pinned by a test; any other name is stored as a string,
+and an order list only when the stored order is not the table's), LEB128
+kinds, the bound identity, then the grant snapshot in its binary form
+(`GrantSnapshot::encode_binary_into`, the bytes its hex form always carried),
+whose member list is the slot's only copy of its client keys; the current key
+and `authorized_pubkeys` are indices into it. The decoder is strict and
+canonical (one encoding per table: it re-encodes what it read and refuses any
+difference) and runs `validate_slot_table`. Only snapshot-bearing slots are
+representable; since the client-grants migration every slot that reaches a
+save has one, and a valid table that cannot be a record (no snapshot, or a key
+listed twice) is still saved as JSON. Saves encode straight from the slots
+into one buffer sized and reserved first (`try_reserve_exact`); the empty
+table is the 7-byte empty record. Every reader of the key takes either codec
+(`pairing_record::decode_stored`), and `slot_table_unsaved` compares in the
+stored codec. Boot migration (`PolicyEngine::migrate_table_format`): a JSON
+table whose slots needed no repair is rewritten as a record in place only,
+never erased first, after `clear_legacy_connection`, once the record decodes
+back to the RAM table, and read back and compared again; any failure serves the
+JSON and retries next boot, never quarantines (a write that fails part-way
+blocks the key for the boot, and a record that does not read back is replaced
+by the JSON again). A table the client-grants migration or ambiguity removal
+changed is still persisted through the save path and quarantines on failure,
+as before. Older firmware reads a record as an unreadable table and
+quarantines that identity without resurrecting `master_N_conn`; the pairings
+return on re-upgrade, and a backup (JSON, unchanged) restores on either.
+Host-tested in `common/src/pairing_record_host_tests.rs` and
+`firmware_policy_host_tests.rs` (migration faults, a power cut at every write,
+the downgrade loader frozen, sizes and capacity). The in-RAM `ConnectSlot`,
+the cap, `list_clients` and the growth gate are unchanged (phase B is the
+in-RAM struct). Image cost, M4 release builds against `fd790af`: T-Display
++13,200 B (2,298,576 to 2,311,776 of 3,145,728); the Heltec images were not
+built and had about 2 KB spare.
+
 Next: bench the note locker (checklist section 13) and the remaining hardware verification of the encrypted-at-rest flows (USB auto-unlock and Hard-mode signing passed on real hardware 2026-08-13; see docs/HARDWARE-TEST-CHECKLIST.md section 7), the 2026-08-14 fixes and features (checklist section 8, not yet bench-run), and the Soft-mode approval path (fixed 2026-08-08: approvals were re-queued and the signed envelope dropped). Task watchdog landed 2026-08-08 (60 s, panic → crash crumb, fed by every blocking loop). JTAG disable is deliberately excluded — it requires eFuse burning, which permanently locks the chip (see docs/memory/feedback_no_efuse.md); physical security is the model. Sapwood tier badge/unlock/approvals/backup UI is in the sapwood repo.
 
 ## Build & flash

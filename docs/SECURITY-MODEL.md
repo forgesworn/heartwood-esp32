@@ -968,6 +968,32 @@ table rewrite from several KB to one pairing, so a full board would erase
 far less on a fallback. It needs a migration and a new boot loader, and is
 not built.
 
+**Pairing tables are compact records.** `connslots_N` now holds a binary
+record (`common/src/pairing_record.rs`) rather than JSON, about a sixth of
+the size, under the same key. The decoder is strict: a bad CRC, a truncated
+or extended record, a non-minimal varint, an unknown flag or method bit, a
+repeated or out-of-range client-key index, a cap exceeded or any rule
+`validate_slot_table` enforces refuses the whole table, which the loader then
+treats as any unreadable table: the identity is quarantined and no default
+pairing is made from `master_N_conn`. The first boot on this firmware
+rewrites a JSON table as a record only in place, beside the JSON, after the
+legacy credential is removed and the record has decoded back to the table in
+RAM; it reads the record back and compares it again before it counts. A cut
+at any point leaves the JSON or the record, never neither, and any failure
+keeps serving the JSON and tries again at the next boot rather than
+quarantining. A table the boot changes (the client-grants migration, or
+removing an ambiguous client key) is still saved through the ordinary save
+path, which quarantines if that save fails, as before.
+
+Downgrade: firmware without the record reads a record as a present table it
+cannot parse, so it quarantines that identity: no pairing is served, and
+since only a proven-absent table lets it rebuild a default pairing from
+`master_N_conn`, nothing is resurrected. Being quarantined, the identity's
+table is not rewritten either, so upgrading again brings every pairing back.
+A backup file is unchanged (it is still JSON through `slot_codec`) and
+restores on either firmware; after a downgrade, the backup recovery path
+replaces the quarantined table.
+
 ### Adding an unlock phone
 
 An enrolled phone holds a slot secret that, with the board's flash, releases

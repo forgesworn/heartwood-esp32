@@ -1024,23 +1024,46 @@ are lost, and a backup is the way back. Absent also sends that firmware to
 beside that credential (above), so nothing is rebuilt and no authority is
 gained. OTA has no version floor, so nothing stops such a downgrade.
 
-**The cap of 32 pairings per identity** (phase C, 2026-12-04). Firmware
-before it holds 16, and its decoders refuse a table holding more than 16
-slots or any slot index of 16 or more: the record's `TooManySlots` and
-`SlotIndex`, and for a table still stored as JSON, the extended reader's
-index check and `validate_slot_table`. A downgrade therefore quarantines
-such an identity exactly as above: no pairing is served, nothing is rebuilt
-from `master_N_conn`, nothing is rewritten, and the pairings return on
-re-upgrade. A table of at most 16 slots at indices below 16 is the same
-version 1 record and reads on that firmware. Revoking down to 16 pairings is
-not enough while one holds index 16 or more, since a new pairing takes the
-lowest free index. A backup holding a pairing at index 16 or more is refused
-by that firmware as unreadable (code 1), because every exported slot is in
-the extended shape whose reader refuses the index; on this firmware a backup
-past 32 for one identity is refused as code 3. heartwoodd before the change
-fails a Soft-mode unlock whole on a keyfile slot at index 16 or more.
-Pinned in `firmware_policy_host_tests.rs` against a hand copy of the old
-rule; not bench-run.
+**The cap of 32 pairings per identity** (phase C, 2026-12-04). Every
+release up to 0.18.0-beta.43 holds 16. What a downgrade does to an identity
+holding more than 16 pairings, or any at index 16 or more, depends on the
+release:
+
+- A release that reads the compact record (up to beta.43) refuses such a
+  table, the record's `TooManySlots` and `SlotIndex`, and for a table still
+  stored as JSON, the extended reader's index check and
+  `validate_slot_table`. It quarantines the identity: no pairing is served
+  and nothing is rebuilt from `master_N_conn`. Pinned in
+  `firmware_policy_host_tests.rs` against a hand copy of that rule.
+- A release from beta.13 that predates the record reads it as a table it
+  cannot parse and quarantines the identity the same way (above).
+- beta.12 and older read it as no table (above): nothing is rebuilt, since
+  no record is ever written beside the credential, but the next pairing made
+  there writes a new table over it and the old pairings are lost.
+
+A quarantined table is not rewritten, so the pairings return on re-upgrade,
+unless a backup is restored on the old firmware first. Restoring a backup
+that firmware can read empties the quarantined table after the hold
+(`recover_pairings_for_backup_restore`) and writes the backup's pairings in
+its place, so every pairing past the 16 is gone for good. A table of at most
+16 slots at indices below 16 is the same version 1 record and reads on any
+release that knows the record. Revoking down to 16 pairings is not enough
+while one holds index 16 or more, since a new pairing takes the lowest free
+index. A backup holding a pairing at index 16 or more is refused by a cap-16
+release as unreadable (code 1), because every exported slot is in the
+extended shape whose reader refuses the index (read from that import code;
+the test pins the shape and the old rule, nothing runs the old parser); on
+this firmware a backup past 32 for one identity is refused as code 3.
+heartwoodd before the change fails a Soft-mode unlock whole on a keyfile
+slot at index 16 or more. Not bench-run.
+
+**Slot labels are capped at 64 bytes** (the same change), at a character
+boundary, where a pairing is made or renamed: refused where the owner or the
+operator typed it (`create_client`, `update_client`, the USB slot frames,
+Soft mode), cut where an app named itself (`nostrconnect`, `connect`
+metadata). A stored label of any length still loads, lists, exports and
+imports and is never rewritten, so a list page may still be large on a board
+that holds one.
 
 Paging `list_clients` (the same change) widens nothing: a page is built from
 the table of the identity the request is routed to, behind the same

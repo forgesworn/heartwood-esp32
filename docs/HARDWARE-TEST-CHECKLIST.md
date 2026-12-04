@@ -4379,11 +4379,14 @@ board as above. The previous beta's app image to hand for step 6.
    T-Display builds with its console off (`CONFIG_ESP_CONSOLE_NONE`), so
    read the outcome from `nvs_blobs`, not a log line. Reboot once more:
    the same.
-3. Add pairings on that identity until it has 16 (32 on firmware
-   advertising `list_clients_paged_v1`: see section 49). Expected: each is
-   saved; the 17th is refused for the slot cap, not `storage_full`. Read `nvs` and
-   `nvs_blobs` after the 16th (the model's sixteen typical pairings take
-   about 2.2 KB). Revoke the extra pairings afterwards.
+3. Add pairings on that identity until the slot cap refuses one (the
+   runner's `fill` does this and stops there). The cap is the board's
+   FIRMWARE_INFO `max_client_slots`: 32 from phase C (section 49), 16 on
+   firmware that does not name one, such as beta.43. Expected: each is
+   saved up to the cap; the next is refused for the slot cap, not
+   `storage_full`, at the cap the board names. Read `nvs` and `nvs_blobs`
+   after the 16th (the model's sixteen typical pairings take about
+   2.2 KB). Revoke the extra pairings afterwards.
 4. Power cut during the first boot, scratch board only (never the owner's
    board): put the previous beta on it with a few pairings, so its table is
    JSON, flash this image, and pull the power within a second or two of the
@@ -4453,8 +4456,10 @@ live identity), and the previous beta's app image for step 8.
    `nvs_blobs`, `free_heap`, `min_free_heap`; and `list_clients` for every
    identity.
 2. Flash this image (app only, 0x10000). Expected: `capabilities` includes
-   `list_clients_paged_v1`; `list_clients` with no params answers every
-   pairing exactly as in step 1 (same entries, same order).
+   `list_clients_paged_v1`; `get_status` and FIRMWARE_INFO carry
+   `"max_client_slots": 32`, and a delegate's `get_status` does not;
+   `list_clients` with no params answers every pairing exactly as in step 1
+   (same entries, same order).
 3. Paged read on each identity: `node scripts/mgmt-request.mjs --method
    list_clients --params '{"from":0}'` (plus `--target` for a non-primary
    identity), then again with `from` set to each reply's `next` until it is
@@ -4494,11 +4499,20 @@ live identity), and the previous beta's app image for step 8.
    goes, not bench-run. Back on this image: every pairing back, field for
    field, nothing re-paired.
 9. Backup export with the bench identity full. Expected: it exports (32
-   typical pairings on one identity fit one frame), or, with many pairings
-   on other identities too, the board refuses `backup too large for one
-   frame` and shows "Backup too large / for one frame"; it must not show
-   "Backup exported" without sending. Record the export's size.
-10. Revoke the bench pairings (`bench-pairing-record.mjs cleanup`).
+   typical pairings on one identity fit one frame, with 64 bytes spare), or,
+   with many pairings on other identities too, the board refuses `backup
+   too large for one frame` and shows "Backup too large / for one frame"
+   BEFORE any export card: no hold is asked for, and no reset
+   (`last_reset` unchanged). It must not show "Backup exported" without
+   sending. Record the export's size, and `free_heap` and `min_free_heap`
+   before and after.
+10. Labels: `create_client` with a 65-byte label is refused `label too
+    long: at most 64 bytes` and nothing is made; a 64-byte one is saved
+    whole. `nostrconnect` with a 100-byte `params.label` makes the pairing
+    with its first 64 bytes. An `update_client` with no label on a pairing
+    whose label is longer (from older firmware or a restore) leaves it
+    whole.
+11. Revoke the bench pairings (`bench-pairing-record.mjs cleanup`).
 
 On failure: record the request, its raw reply or error, `last_reset`,
 `crashed_during`, the heap figures and `nvs`.

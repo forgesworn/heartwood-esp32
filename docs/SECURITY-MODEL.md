@@ -981,7 +981,10 @@ legacy credential is removed and the record has decoded back to the table in
 RAM; it reads the record back and compares it again before it counts. A cut
 at any point leaves the JSON or the record, never neither, and any failure
 keeps serving the JSON and tries again at the next boot rather than
-quarantining. A table the boot changes (the client-grants migration, or
+quarantining. A record that does not read back is replaced by the JSON
+again; if that write also fails, the next boot reads whichever table is on
+flash, and a record that is truly damaged quarantines the identity like any
+unreadable table. No test covers that double failure. A table the boot changes (the client-grants migration, or
 removing an ambiguous client key) is still saved through the ordinary save
 path, which quarantines if that save fails, as before.
 

@@ -635,7 +635,9 @@ never erased first, after `clear_legacy_connection`, once the record decodes
 back to the RAM table, and read back and compared again; any failure serves the
 JSON and retries next boot, never quarantines (a write that fails part-way
 blocks the key for the boot, and a record that does not read back is replaced
-by the JSON again). A table the client-grants migration or ambiguity removal
+by the JSON again; if that write also fails, the next boot reads whichever
+table is on flash, and a record that is truly damaged quarantines, as any
+unreadable table does). A table the client-grants migration or ambiguity removal
 changed is still persisted through the save path and quarantines on failure,
 as before. Older firmware reads a record as an unreadable table and
 quarantines that identity without resurrecting `master_N_conn`; the pairings
@@ -645,8 +647,11 @@ Host-tested in `common/src/pairing_record_host_tests.rs` and
 the downgrade loader frozen, sizes and capacity). The in-RAM `ConnectSlot`,
 the cap, `list_clients` and the growth gate are unchanged (phase B is the
 in-RAM struct). Image cost, M4 release builds against `fd790af`: T-Display
-+13,200 B (2,298,576 to 2,311,776 of 3,145,728); the Heltec images were not
-built and had about 2 KB spare.
++13,200 B (2,298,576 to 2,311,776 of 3,145,728), heltec-v4 +10,464 B
+(2,077,936 to 2,088,400 on the M4, whose absolute sizes differ from CI's for
+the same source). Main's V4 had about 2 KB spare on CI, so the Heltec images
+very likely no longer fit their 2,097,152-byte slot: read the branch's CI
+sizes, and make room, before this merges. heltec-v3 was not built.
 
 Next: bench the note locker (checklist section 13) and the remaining hardware verification of the encrypted-at-rest flows (USB auto-unlock and Hard-mode signing passed on real hardware 2026-08-13; see docs/HARDWARE-TEST-CHECKLIST.md section 7), the 2026-08-14 fixes and features (checklist section 8, not yet bench-run), and the Soft-mode approval path (fixed 2026-08-08: approvals were re-queued and the signed envelope dropped). Task watchdog landed 2026-08-08 (60 s, panic → crash crumb, fed by every blocking loop). JTAG disable is deliberately excluded — it requires eFuse burning, which permanently locks the chip (see docs/memory/feedback_no_efuse.md); physical security is the model. Sapwood tier badge/unlock/approvals/backup UI is in the sapwood repo.
 

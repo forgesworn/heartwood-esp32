@@ -4365,12 +4365,10 @@ quarantines an identity whose table is a record. Host tests:
 A T-Display with pairings on at least one identity, ideally the owner's
 board as above. The previous beta's app image to hand for step 6.
 
-1. Before flashing: export a Sapwood backup, then take a raw dump of the NVS
-   partition (0x9000, 0x6000 bytes on the T-Display) with `esptool
-   read_flash` and keep it off the board. Read `get_status` (relay, device
-   operator) or FIRMWARE_INFO: record `nvs` and `nvs_blobs` (`largest_hot`
-   should be the JSON table's length, `largest_hot_key` `connslots_0`), and
-   `list_clients` for each identity.
+1. Before flashing: export a Sapwood backup. Read `get_status` (relay,
+   device operator) or FIRMWARE_INFO: record `nvs` and `nvs_blobs`
+   (`largest_hot` should be the JSON table's length, `largest_hot_key`
+   `connslots_0`), and `list_clients` for each identity.
 2. Flash this image (app only, 0x10000) and let it boot. Expected: every
    pairing listed as before (labels, methods in the same order, kinds, keys)
    and each paired app signs as before without a new card. `nvs_blobs`:
@@ -4382,10 +4380,12 @@ board as above. The previous beta's app image to hand for step 6.
    the 17th is refused for the slot cap, not `storage_full`. Read `nvs` and
    `nvs_blobs` after the 16th (the model's sixteen typical pairings take
    about 2.2 KB). Revoke the extra pairings afterwards.
-4. Power cut during the first boot: restore the step 1 dump (or flash the
-   previous beta and re-pair to recreate a JSON table), flash this image
-   again, and pull the power within a second or two of the boot starting;
-   repeat at a few different moments. Expected after each power-up: every
+4. Power cut during the first boot, scratch board only (never the owner's
+   board): put the previous beta on it with a few pairings, so its table is
+   JSON, flash this image, and pull the power within a second or two of the
+   boot starting; repeat at a few different moments, flashing the previous
+   beta and re-pairing in between whenever a boot has completed the
+   migration. Expected after each power-up: every
    pairing served, none missing and no `default` pairing; `largest_hot` is
    either the JSON length (the migration had not landed; it runs again) or
    the record length.
@@ -4404,5 +4404,7 @@ A table this image cannot hold as a record (a slot with no grant snapshot,
 or a client key listed twice) stays JSON; nothing in Sapwood makes one, so
 it is host-tested only (`a_table_the_record_cannot_hold_is_still_saved_as_json`).
 
-On failure: keep the board as it is, take a second raw NVS dump, and record
-the log lines from the first boot, `nvs`, `nvs_blobs` and `list_clients`.
+On failure: keep the board as it is and record the log lines from the first
+boot, `nvs`, `nvs_blobs` and `list_clients`. A raw NVS dump holds slot
+secrets (and the seeds on a board without a PIN or vault key): take one only
+from a scratch board, and treat it as key material.

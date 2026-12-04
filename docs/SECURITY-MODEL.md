@@ -1383,6 +1383,27 @@ is always a press on the board, whichever way the request arrives:
   card writes no table at all. A `bridge_secret` that is not 64 hex digits is
   treated as none, so a file carrying only such a secret has nothing to
   restore; a good one still installs only under its own hold.
+- **A backup carries the persona registry (stream version 2, from
+  2026-12-04).** A board listing `backup_personas_v1` exports every
+  identity's personas, each with its purpose, index, label and pubkey: a
+  durable copy, under the file's passphrase, of which personas an identity
+  holds, whether paired or not. That linkage is not new to anyone who
+  sees the plaintext: PROVISION_LIST already answers any USB host, locked
+  or not, with every persona's npub, owning identity and label, and the
+  pairings already name bound personas' keys. The plaintext goes only where
+  the slot secrets and the bridge secret already go (the host doing the
+  backup, and the cable, under "USB is physical"); nothing is published,
+  and the board still never signs a persona in to a relay. The file never
+  holds a derived private key, nor the master secret the purposes need. A
+  restore never trusts the file's keys: before the card the board
+  re-derives every carried persona under its own identity, in that
+  identity's mode, and refuses the whole restore (code 12) if one does not
+  match, zeroising what it derived; it then adds only the personas it does
+  not already hold (its own labels stand), and the RESTORE card names how
+  many. The additions are written past the registry count and committed by
+  one count write before any pairing table; a failed table write puts the
+  count back. A restore with no card adds nothing. The one-frame paths
+  carry no personas, as before.
 - **Legacy NIP-04 is a decryption oracle for weak crypto.** Permitting the
   legacy `nip04_decrypt` method in a slot policy makes the device a decryption
   oracle for AES-256-CBC — unauthenticated legacy encryption — so prefer the

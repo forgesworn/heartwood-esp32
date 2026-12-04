@@ -1,6 +1,10 @@
 # Persona registry in backups (design, 2026-12-04)
 
-Status: design only, NOT BUILT. It follows the chunked backup
+Status: BUILT 2026-12-04, NOT YET BENCH-RUN (checklist section 51). The
+owner's decisions are under "Decisions (owner, 2026-12-04)" after section
+4; what was built, and where it differs from sections 1 to 6, is section
+7. Sections 1 to 6 are the design as reviewed and are left as written.
+It follows the chunked backup
 (`docs/2026-12-04-chunked-backup-design.md`, #325, beta.45), whose owner
 decision 6 reads "the persona registry joins the backup as a follow-up, as
 another record type in the same stream". The stream reserved the tag
@@ -469,6 +473,41 @@ format (`chunk_format_is_frozen`).
     read CI's V4 size; if it does not fit, a `backup-personas` feature off
     on the Heltec, as #325's D9 proposed.
 
+## Decisions (owner, 2026-12-04)
+
+Each recommendation of section 4 was taken, with one addition:
+
+1. Merge, add only: a restore adds the personas the board lacks.
+2. One commit point: every addition lands in a single `pcnt` write; a
+   failed slot apply puts the count back and trims, and boot trims too.
+   After any cut each identity's registry is wholly old or wholly new, with
+   no new journal.
+3. A check value that does not re-derive refuses the whole restore before
+   the card, code 12; the host offers "restore without personas".
+4. A registry cap or flash that cannot take the additions refuses before
+   the card, code 13.
+5. Personas travel only on the stream; the one-frame export and import stay
+   byte-identical to beta.45.
+6. The pubkey is carried as the check value.
+7. Labels are carried.
+8. On a label conflict the board's label wins.
+9. The RESTORE card names the personas it adds, in the strings of 3.5, and
+   passes ui-preview on every panel and orientation; the export summary
+   counts personas.
+10. Unreadable registry entries are reported in `H` and in the file.
+11. The file gains an optional `personas` list inside each identity and
+    stays v1; hosts read it leniently.
+12. Stream version 2 and capability `backup_personas_v1`; hosts choose by
+    capability.
+13. heartwoodd Hard mode re-reads the identity list, and so the relay
+    subscription, after a successful import.
+14. Build every board, and read the Heltec V4 size if it builds; a feature
+    off on the Heltec if it does not fit. Heltec releases are paused, so
+    report rather than spend effort.
+
+Also: fix BEGIN's admission under-count (risk 3 of section 6), tested with
+the counting allocator.
+
 ## 5. Work breakdown
 
 **common:** `backup.rs`: `BackupMaster.personas` (lenient file read),
@@ -515,3 +554,203 @@ the bench: a family restore onto a wiped T-Display, a cut in each step of
 6. **Label text is unchecked** on the board (rename and raw purposes take
    control bytes); the stream bounds them by length, and the cards already
    draw such labels elsewhere. Tightening rename is a separate change.
+
+## 7. As built (2026-12-04)
+
+Commits on `feat/persona-registry-backup` after the design: `b6d10f7`
+(common codec, plan and cards), `179af5b` (the registry's one commit
+point), `a078e77` (firmware export, check and restore; capability;
+ui-preview), `8b3389e` (a heartwoodd Hard-mode matching fix found on the
+way, 7.6), `0c4acc9` (heartwoodd), `8392bbb` (bench scripts), and this
+documentation.
+
+### 7.1 Deviations from the design
+
+- **BEGIN declares the persona count.** A version 2 import BEGIN is 41
+  bytes: `[2][records u16][bytes u32][sha256 32][personas u16]`. The board
+  sizes its admission and the stager's reservations from it before any
+  record arrives; an `M` that promises more than BEGIN declared is
+  Malformed at once, and a stream whose `P` records do not number it is
+  Malformed at COMMIT. The design sized admission from bytes alone.
+- **The 64 cap is summed over the stream**, as 3.3 said, and also bounded
+  by records minus two; a declared count above either is Malformed at
+  BEGIN. The host refuses a file of more than 64 before asking the board
+  (`backup holds more personas than one restore carries; restore without
+  personas`).
+- **A version 1 stream ignores `M.personas`** (beta.45 ignored unknown
+  fields), and a `P` record in it is Malformed. In version 2 an absent
+  `M.personas` reads as 0; the board's own writer always writes it.
+- **Admission (risk 3 fixed).** `import_admission_bytes_for(bytes, p)` is
+  `bytes / 2 + p * STAGED_PERSONA_EXTRA + 4096`, where
+  `STAGED_PERSONA_EXTRA` is a staged persona's fixed heap
+  (`size_of::<StagedPersona>()` plus two 16-byte block headers) plus half
+  the bytes its largest strings can stage beyond the record's own minimum.
+  Version 1 is unchanged (`p` = 0). Measured below.
+- **The export card.** Version 2's summary is held to 24 glyphs, the
+  128x64 span (ui-preview found 25 did not fit): `3m 50sl 15p`, the note
+  count only when there are notes (`4nt`, with `+amt/mint` when it fits),
+  and the unreadable count is notes and persona entries together, `99+`
+  past 99, outranking the note count. Version 1 and the one-frame export
+  draw exactly what they drew before (`backup::export_summary`, now pure
+  and tested).
+- **Unreadable count on export.** `H.personas_unreadable` is the stored
+  `pcnt` less the entries exported, so entries in a chunk that does not
+  load and entries whose master is not loaded both count.
+- **Trim scope.** `trim_past_count` runs after a rolled-back restore and at
+  boot (after the fail-closed recovery loop, best-effort, logged), and does
+  nothing while a removal journal is pending or the registry is still in
+  the legacy layout.
+- **No `secp` context is passed**: re-derivation uses
+  `derive::persona_root` and `derive::derives_to` (the latter also requires
+  the derived index to be the requested one), which zeroise what they
+  derive. A locked master answers "does not derive", so a restore carrying
+  personas for a locked identity is refused code 12, not skipped.
+- **heartwoodd** probes FIRMWARE_INFO before an export as well as an
+  import (a beta.45 board answers `[0x02]` with its one-frame export), and
+  reports what it left out rather than warning in a log only (7.4).
+
+### 7.2 Wire as built
+
+- FIRMWARE_INFO `capabilities` and `get_status.capabilities`:
+  `["backup_stream_v1","backup_personas_v1"]`. Neither delegate reply
+  shape changes beyond that string.
+- Export: 0x50 `[0x02]` answers 0x68 with version byte 2 (still 49 bytes);
+  `[0x01]` is version 1 exactly as beta.45; anything else is the one frame.
+- Records, version 2: `H` gains `"personas_unreadable":u` (omitted when 0);
+  `M` gains `"personas":p` before `"slots"`; `p` `P` records follow each
+  `M`, before its `S` records: `{"purpose","index","name"?,"pubkey"}`,
+  `pubkey` 64 lowercase hex, `name` 1 to 64 bytes, `purpose` at most 128
+  bytes and valid for `validate_purpose`. A `P` record is 104 to 1,536
+  bytes (`MIN_PERSONA_RECORD`, `MAX_PERSONA_RECORD`, checked before it is
+  parsed); its strings are read by bounded visitors. Two `P` records with
+  one pubkey, or a persona key equal to an identity's key, are Malformed.
+- File: each master's optional `personas` array, top-level optional
+  `persona_registry_unreadable`; v1 envelope unchanged. A `personas` value
+  that is not an array of well-formed entries (at most 64) reads as
+  unreadable, and `null` as absent.
+- 0x53 codes: 12 `PersonaMismatch`, 13 `PersonaRoom`. Code 8 or 9 for a
+  registry write that fails, as for the tables.
+- One-frame import: the board parses 0x52 through a mirror of the payload
+  that skips `personas` (`OneFramePayload`), so a nested list costs
+  serde's skip and nothing else, and is never restored.
+
+### 7.3 Measured (host, 64-bit, counting allocator)
+
+From `common/tests/persona_backup_memory.rs` against the real codec;
+staging peak, the version 2 admission, and what the version 1 formula
+would have asked:
+
+| Restore | Staging peak | Admission v2 | v1 formula |
+| --- | ---: | ---: | ---: |
+| family (43,638 B, 15 personas) | 25,190 | 28,390 | 25,915 |
+| family personas only | 2,266 | 7,943 | 5,468 |
+| 64 personas, minimal | 5,904 | 18,134 | 7,574 |
+| 64 personas at the caps, plain | 18,128 | 24,854 | 14,294 (under) |
+| 64 at the caps, escaped | 18,256 | 55,574 | 45,014 |
+| 64 plain caps and 32 pairings | 33,566 | 37,949 | 27,389 (under) |
+| 32 pairings, no personas | 15,646 | 17,340 | 17,340 |
+
+The old formula under-asked in two cases; the new one covers every case
+measured. The check before the card (plan and 15 re-derivations) peaks at
+5,376 bytes. The one-frame import of the family file peaks at 33,674 bytes
+without personas, and 33,682 with 15 or with 192 escaped ones (serde's
+skip scratch). The registry apply peaks at 3,464 bytes onto 49 registered
+entries and 13,824 for 64 at the caps.
+
+Power cuts (`common/src/firmware_policy_host_tests.rs`, running the real
+`personas.rs` and `apply_backup_restore` over the NVS model): a cut after
+every write of the combined registry and table apply, from four starting
+registries (no count, empty, 3 entries, 14 so the additions cross a chunk),
+leaves the registry wholly old or wholly new and the tables old or new
+together with it, and the boot trim leaves nothing past the count; injected
+slot-apply and registry write failures put the count back; a restore of
+personas alone writes no table; the room check counts the cap and the
+tables' floor; the trim clears only what lies past the count.
+
+### 7.4 heartwoodd
+
+- `board_backup` reads FIRMWARE_INFO once per export or import. With
+  `backup_personas_v1`: export `[0x02]`, import a version 2 stream with the
+  41-byte BEGIN. Otherwise: `[0x01]` and the file without persona lists, by
+  stream or one frame as before.
+- `POST /api/backup/import` answers, beside `ok` and `masters` (now with
+  each identity's `persona_count`), `personas_left_out` (readable personas
+  of matched identities not restored: asked for, or a board or tier that
+  cannot take them) and `persona_registry_unreadable` (from the file).
+  `?without_personas=true` restores without them.
+- After a successful Hard-mode import the serial backend reads
+  PROVISION_LIST again on the port it already holds and keeps every key in
+  it; `signing_pubkeys` returns them and the relay loop's refresher, which
+  polls it every 5 s, subscribes any it does not know. A failed read is a
+  warning, not an error: the restore is done.
+- Soft mode keeps no persona registry: its restore reports every persona
+  as left out.
+
+### 7.5 Compatibility as tested
+
+| Host | Board | Export | Import |
+| --- | --- | --- | --- |
+| new heartwoodd | before the stream | one frame (probe, then `[0x01]`) | one frame, persona lists dropped, counted |
+| new heartwoodd | beta.45 | `[0x01]`, version 1 | version 1 stream, persona lists dropped, counted |
+| new heartwoodd | this firmware | `[0x02]`, version 2 | version 2: added, merged, refused 12 or 13 as the board decides |
+| old host | this firmware | `[0x01]` or one frame, unchanged | version 1 or one frame; registry untouched |
+| new heartwoodd, Soft | none | no personas | personas reported left out |
+
+The heartwoodd rows run against a mock board built from common's real
+stager, `plan_restore` and `check_personas`
+(`heartwoodd/src/backend/backup_stream_tests.rs`); the old-host rows are
+common's v1 tests and fixture, unchanged. The JavaScript codec is graded
+byte for byte against `common/tests/fixtures/backup-stream-v2.json`.
+
+### 7.6 Found on the way
+
+`import_backup_file` matched each backup master on the `list_masters`
+row's `pubkey`, which only Soft mode's rows carry: Hard mode's
+PROVISION_LIST rows name an `npub` only, so every heartwoodd Hard-mode
+restore reached the board empty and was refused "nothing to restore". It
+now matches `pubkey` or the decoded `npub`, and never a persona row
+(`8b3389e`). Whether Sapwood's own matching has the same gap was not
+checked.
+
+### 7.7 Sapwood contract
+
+Sapwood follows heartwoodd (`heartwoodd/src/backend/backup_stream.rs`), on
+top of the chunked backup's contract (chunked design 13.6):
+
+1. Read FIRMWARE_INFO. `backup_personas_v1` (with `backup_stream_v1`)
+   means version 2. Never send `[0x02]` or a 41-byte BEGIN to a board that
+   does not list it.
+2. Export: send 0x50 `[0x02]`; 0x68's version byte is 2; rebuild each
+   master's `personas` from its `P` records (`assembleExport(stream,
+   manifest, 2)` in `scripts/lib/backup-stream.mjs`) and keep
+   `persona_registry_unreadable`. Seal as today: the file stays v1.
+3. Say what is missing: "N personas on the signer could not be read and
+   are not in this backup" when `persona_registry_unreadable` is non-zero.
+4. Import: read `personas` leniently (not an array of well-formed entries:
+   none). With the capability, send a version 2 stream
+   (`importStream(payload, 2)`, `encodeImportBeginV2(manifest,
+   personas)`); without it, drop every persona list first
+   (`withoutPersonas`) and say "N personas not restored: update the
+   signer's firmware". More than 64 in all: offer the restore without
+   them.
+5. Words for code 12, "backup holds a persona this board's identity does
+   not derive; restore without personas", and code 13, "board has no room
+   for the backup's personas; nothing was changed". A refusal whose words
+   end in "restore without personas" is the cue to offer that restore:
+   the same file with every persona list dropped.
+6. The restore preview (`matchBackup`) shows each identity's persona count.
+7. Nothing changes on the one-frame path.
+
+### 7.8 Open
+
+- Nothing is bench-run (checklist section 51), including the time to
+  re-derive 64 personas before the card on a T-Display.
+- Heltec V4 (M4 builds only, which run about 30 KB above CI's figures):
+  6569060 is already 2,126,704 bytes, 29,552 over the 2 MB slot, and this
+  branch is 2,141,872 (+15,168). A `backup-personas` feature off on the
+  Heltec would not make it fit, so none was added; Heltec builds stay out
+  of CI and releases as before.
+- Sapwood support is a follow-up in its own repository (7.7).
+- A restored pairing whose persona the file does not carry is restored
+  deaf, as before (3.6); no host names those slots yet.
+- Labels are still unchecked text on the board (risk 6).

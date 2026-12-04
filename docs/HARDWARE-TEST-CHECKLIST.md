@@ -4611,3 +4611,82 @@ in WiFi-standalone mode unless it says otherwise. Read FIRMWARE_INFO's
 
 On failure: record the step, the driver's output, `last_reset`,
 `crashed_during`, `crash_detail` and the heap figures.
+
+## 51. Persona registry in backups (added 2026-12-04, NOT YET BENCH-RUN)
+
+Why: a restore brought every pairing back but not the persona registry, so
+a pairing bound to a persona came back deaf. Stream version 2 carries the
+registry as `P` records; a restore adds the personas the board lacks, with
+one commit point (`pcnt`). Design, owner decisions and as-built record:
+`docs/2026-12-04-persona-registry-backup-design.md` (section 7). Host
+tests: `common/src/backup_stream_tests.rs`, the registry sweeps in
+`firmware_policy_host_tests.rs`, `common/tests/persona_backup_memory.rs`,
+`heartwoodd/src/backend/backup_stream_tests.rs`,
+`scripts/lib/backup-stream.test.mjs`. Bench driver: section 50's
+`scripts/backup-stream.mjs`, which now chooses the version.
+
+A T-Display with this image, the bench bridge secret, and throwaway bench
+identities only. Derive bench personas with `scripts/bench-personas.mjs`
+(section 9) or `heartwood_derive_persona`. Read FIRMWARE_INFO's `free_heap`
+and `largest_block` before and after each transfer.
+
+1. `info`. Expected: "It carries personas (backup_personas_v1): stream
+   version 2."; FIRMWARE_INFO `capabilities` lists `backup_stream_v1` and
+   `backup_personas_v1`, locked or not; in WiFi mode the operator's
+   `get_status` lists both, and a delegate's `get_status` carries no new
+   key.
+2. The family target: three identities, about 15 personas across them
+   (some with labels, one without), about 50 pairings, some bound to
+   personas. `export --out <file> --compare`. Expected: "BEGIN: version
+   2"; the export card's second line counts personas (`3m 50sl 15p`, read
+   whole on the panel either way up); the driver's summary names the
+   personas; "The streamed export equals the one-frame export." (compared
+   without personas). Record the time taken and the heap after.
+3. Restore onto a wiped board: factory-reset, re-provision the same
+   identities in the same modes, `import --in <file>`. Expected: the
+   RESTORE card reads "Restore N slots? / and add 15 personas"; hold;
+   PROVISION_LIST lists every persona with its label; a client paired to a
+   persona signs as it. Time from COMMIT to the card (the re-derivation of
+   every persona happens before it). In WiFi mode, a request to a restored
+   persona is answered without a reboot.
+4. Restore again onto the same board. Expected: no persona added; the card
+   is the pairings' alone ("Restore N slots? / Renew app consent"); with no
+   pairings in the file, no card and nothing changed.
+5. Merge: on the restored board rename one persona and derive one more;
+   restore the file. Expected: nothing added (the rename stands: the
+   board's label wins), the new persona stays.
+6. A mismatched mode: re-provision identity 0 in the other mode (tree
+   mnemonic against bunker) and restore. Expected: refused before any card,
+   code 12, "backup holds a persona this board's identity does not derive;
+   restore without personas"; nothing changed. Then `import --in <file>
+   --without-personas`: the pairings restore, no persona added.
+7. Room: on a board holding enough personas that the file's would pass the
+   cap (64 on the T-Display), restore. Expected: code 13 before any card,
+   nothing changed.
+8. Locked identity: with a PIN or vault set and the board locked, restore.
+   Expected: code 12 (a locked identity cannot re-derive), nothing changed.
+9. Power cuts, timed by hand (record where each landed): pull the cable
+   (USB power) during the "Restoring" screen after the hold, on a wiped
+   board and on a board with a few personas. Expected after boot: the
+   registry is either as before the restore or with every addition, never
+   some; the log shows the boot trim when it ran; FIRMWARE_INFO's `nvs`
+   free entries are not lower than after a clean restore.
+10. A beta.45 board (or a board flashed with it): `info`, `export`,
+    `import --in <file>` with a version 2 file. Expected: version 1 both
+    ways, "N personas left out (the board does not list
+    backup_personas_v1)", pairings restored, registry untouched.
+11. One frame: Sapwood without the stream, or the driver's `--compare`
+    half, on this firmware. Expected: the one-frame export carries no
+    `personas`; a one-frame import of a file that does is restored without
+    them and nothing about the registry changes.
+12. heartwoodd in Hard mode, if to hand: `POST /api/backup/export`, then
+    `/api/backup/import` onto a wiped board. Expected: the answer carries
+    `personas_left_out: 0`, each master's `persona_count`, and
+    `persona_registry_unreadable`; within about 5 s heartwoodd logs
+    "Subscribed to N new master pubkey(s)" and a request to a restored
+    persona through it is answered without a restart.
+    `?without_personas=true` restores the pairings alone.
+13. Delete every plaintext file and revoke the bench pairings and personas.
+
+On failure: record the step, the driver's output, `last_reset`,
+`crashed_during`, `crash_detail` and the heap figures.

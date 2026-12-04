@@ -756,7 +756,10 @@ fn restore_staged(
                 log::warn!("Backup import: the registry cannot take the personas: {e}");
                 ImportRefusal::PersonaRoom
             })
-        });
+        })
+        // Their places in RAM, reserved before the card: once the count is
+        // committed nothing may fail for want of heap.
+        .and_then(|()| loaded_personas.try_reserve(plan.additions.len()).map_err(|_| ImportRefusal::LowMemory));
     if let Err(code) = checked {
         log::warn!("Backup import refused before the card: {code:?}");
         protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &code.response());

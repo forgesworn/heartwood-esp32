@@ -520,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "heartwood-esp8266"
-version = "0.18.0-beta.44"
+version = "0.18.0-beta.45"
 dependencies = [
  "crc32fast",
  "critical-section",

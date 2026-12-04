@@ -2558,6 +2558,7 @@ fn backup_export_payload(per_master: &[usize]) -> (heartwood_common::backup::Bac
     }
     let masters = (0..per_master.len() as u8)
         .map(|m| BackupMaster {
+            personas: None,
             slot: m,
             label: format!("Identity {m}"),
             mode: 1,
@@ -2567,6 +2568,7 @@ fn backup_export_payload(per_master: &[usize]) -> (heartwood_common::backup::Bac
         })
         .collect();
     let payload = BackupPayload {
+        persona_registry_unreadable: 0,
         created_at: 0,
         device_id: "cd".repeat(32),
         masters,
@@ -2586,6 +2588,7 @@ fn export_view_bytes(payload: &heartwood_common::backup::BackupPayload, engine: 
         .masters
         .iter()
         .map(|m| ExportMaster {
+            personas: &[],
             slot: m.slot,
             label: &m.label,
             mode: m.mode,
@@ -2595,6 +2598,8 @@ fn export_view_bytes(payload: &heartwood_common::backup::BackupPayload, engine: 
         })
         .collect();
     let view = ExportView {
+        stream_version: heartwood_common::backup_stream::STREAM_VERSION,
+        personas_unreadable: 0,
         device_id: &payload.device_id,
         masters: &masters,
         bridge_secret: &payload.bridge_secret,
@@ -2612,6 +2617,7 @@ fn export_len_of(payload: &heartwood_common::backup::BackupPayload, engine: &Pol
         .masters
         .iter()
         .map(|m| ExportMaster {
+            personas: &[],
             slot: m.slot,
             label: &m.label,
             mode: m.mode,
@@ -2621,6 +2627,8 @@ fn export_len_of(payload: &heartwood_common::backup::BackupPayload, engine: &Pol
         })
         .collect();
     export_len(&ExportView {
+        stream_version: heartwood_common::backup_stream::STREAM_VERSION,
+        personas_unreadable: 0,
         device_id: &payload.device_id,
         masters: &masters,
         bridge_secret: &payload.bridge_secret,
@@ -2681,6 +2689,7 @@ fn the_export_view_writes_the_payload_byte_for_byte() {
                 .masters
                 .iter()
                 .map(|m| heartwood_common::backup::ExportMaster {
+                    personas: &[],
                     slot: m.slot,
                     label: &m.label,
                     mode: m.mode,
@@ -2690,6 +2699,8 @@ fn the_export_view_writes_the_payload_byte_for_byte() {
                 })
                 .collect();
             let view = heartwood_common::backup::ExportView {
+                stream_version: heartwood_common::backup_stream::STREAM_VERSION,
+                personas_unreadable: 0,
                 device_id: &payload.device_id,
                 masters: &masters,
                 bridge_secret: &payload.bridge_secret,
@@ -3582,6 +3593,7 @@ fn restore_plan(per_master: &[usize], order: &[u8]) -> Vec<(u8, Vec<ConnectSlot>
     let masters = order
         .iter()
         .map(|&m| BackupMaster {
+            personas: None,
             slot: m,
             label: format!("Identity {m}"),
             mode: 1,
@@ -3591,6 +3603,7 @@ fn restore_plan(per_master: &[usize], order: &[u8]) -> Vec<(u8, Vec<ConnectSlot>
         })
         .collect();
     let payload = BackupPayload {
+        persona_registry_unreadable: 0,
         created_at: 0,
         device_id: String::new(),
         masters,

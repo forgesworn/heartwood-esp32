@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
 use heartwood_common::backup::{stage_one_frame_import, BackupMaster, ImportRefusal, MAX_BACKUP_IDENTITIES};
 use heartwood_common::policy::{ConnectSlot, MAX_CONNECT_SLOTS};
-use heartwood_common::backup_stream::{push_record, records, HeapRoom, ImportStager, Manifest};
+use heartwood_common::backup_stream::{ImportBegin, STREAM_VERSION, push_record, records, HeapRoom, ImportStager, Manifest};
 use sha2::{Digest, Sha256};
 
 struct Counting;
@@ -82,7 +82,7 @@ fn streamed_within(label: &str, recs: &[(u8, String)], bound: usize) {
         bytes: stream.len() as u32,
         sha256: Sha256::digest(&stream).into(),
     };
-    let mut stager = ImportStager::begin(manifest, &Room).unwrap();
+    let mut stager = ImportStager::begin(ImportBegin::v1(manifest), &Room).unwrap();
     let (last, before) = recs.split_last().unwrap();
     let mut prefix = Vec::new();
     for (tag, body) in before {

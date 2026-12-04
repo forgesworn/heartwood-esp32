@@ -128,7 +128,7 @@ pub(crate) fn export(e: &mut dyn Exchange) -> Result<BackupPayload, BackendError
     }
     // The manifest first, then the parse: nothing is read from a stream
     // that is not the one the board declared.
-    assemble_export(&records, &manifest).map_err(|e| internal(format!("backup stream failed its check: {e:?}")))
+    assemble_export(&records, &manifest, begin.version).map_err(|e| internal(format!("backup stream failed its check: {e:?}")))
 }
 
 /// One chunk, asked again after "low memory" a few times.

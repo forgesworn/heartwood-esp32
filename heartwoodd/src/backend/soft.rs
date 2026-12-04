@@ -1104,6 +1104,7 @@ impl SigningBackend for SoftBackend {
             let pubkey_hex = hex_encode(&pubkey_bytes);
 
             masters.push(BackupMaster {
+                personas: None,
                 slot: m.slot,
                 label: m.label.clone(),
                 // Soft mode always uses mode=0 (Bunker equivalent) as the provisioning mode.
@@ -1115,6 +1116,7 @@ impl SigningBackend for SoftBackend {
         }
 
         Ok(BackupPayload {
+            persona_registry_unreadable: 0,
             created_at: 0,
             device_id: String::new(),
             bridge_secret: String::new(),

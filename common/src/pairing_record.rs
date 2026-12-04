@@ -501,6 +501,16 @@ pub fn encode(slots: &[ConnectSlot], limit: usize) -> Result<Vec<u8>, EncodeErro
     Ok(buf)
 }
 
+/// The length [`encode`] would write for `slots`, from its counting pass
+/// alone: no buffer. A restore sizes the room its tables will need before
+/// its card from this.
+pub fn encoded_len(slots: &[ConnectSlot]) -> Result<usize, EncodeError> {
+    crate::policy::validate_slot_table(slots).map_err(EncodeError::Invalid)?;
+    let mut count = Out::new(Sink::Count);
+    emit(slots, &mut count)?;
+    Ok(count.len + CRC_LEN)
+}
+
 /// Whether `bytes` are exactly the record of `slots`, which the caller has
 /// validated. Streams the encoding against them: no buffer, so a short heap
 /// can never make an intact table look non-canonical.

@@ -3152,6 +3152,7 @@ mod tests {
 
         // Serialise the whole payload, exactly as the export does.
         let payload = crate::backup::BackupPayload {
+            persona_registry_unreadable: 0,
             created_at: 1,
             device_id: "dd".repeat(32),
             bridge_secret: "ee".repeat(32),
@@ -3224,6 +3225,7 @@ mod tests {
         let carried_len = carried.len();
 
         let payload = crate::backup::BackupPayload {
+            persona_registry_unreadable: 0,
             created_at: 1,
             device_id: "dd".repeat(32),
             bridge_secret: "ee".repeat(32),

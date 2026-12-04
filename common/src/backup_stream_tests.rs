@@ -89,6 +89,7 @@ impl Board {
             .iter()
             .enumerate()
             .map(|(m, t)| ExportMaster {
+                personas: &[],
                 slot: m as u8,
                 label: &self.labels[m],
                 mode: 1,
@@ -102,6 +103,8 @@ impl Board {
 
 fn view<'a>(b: &'a Board, masters: &'a [ExportMaster<'a>]) -> ExportView<'a> {
     ExportView {
+        stream_version: STREAM_VERSION,
+        personas_unreadable: 0,
         device_id: &b.device_id,
         masters,
         bridge_secret: &b.bridge,
@@ -154,7 +157,7 @@ fn the_stream_rebuilds_the_one_frame_export_value_for_value() {
             let (stream, _) = walk(&v, budget);
             assert_eq!(stream.len(), manifest.bytes as usize);
             assert!(records(&stream).all(|r| r.unwrap().1.len() + RECORD_HEADER <= largest));
-            let rebuilt = assemble_export(&stream, &manifest).unwrap();
+            let rebuilt = assemble_export(&stream, &manifest, STREAM_VERSION).unwrap();
             let counted = export_len(&v).unwrap();
             let one_frame = encode_export(&v, counted).unwrap();
             let want: serde_json::Value = serde_json::from_str(&one_frame).unwrap();
@@ -240,7 +243,7 @@ fn a_pairing_too_large_for_a_frame_is_refused_by_name_before_it_is_copied() {
     let (manifest, largest) = export_manifest(&v).unwrap();
     assert!(largest > 20_000 && largest <= MAX_RECORD);
     let (stream, _) = walk(&v, usize::from(EXPORT_BUDGET));
-    assert!(assemble_export(&stream, &manifest).is_ok());
+    assert!(assemble_export(&stream, &manifest, STREAM_VERSION).is_ok());
 }
 
 #[test]
@@ -260,18 +263,21 @@ fn every_record_index_is_one_item_and_a_cursor_past_the_end_is_refused() {
 #[test]
 fn frames_round_trip_and_refuse_other_versions_and_lengths() {
     let manifest = Manifest { records: 9, bytes: 1234, sha256: [3; 32] };
-    let begin = ExportBegin { session: SESSION, manifest, budget: EXPORT_BUDGET };
+    let begin = ExportBegin { version: STREAM_VERSION, session: SESSION, manifest, budget: EXPORT_BUDGET };
     let wire = begin.encode();
     assert_eq!(wire.len(), 49);
     assert_eq!(ExportBegin::decode(&wire), Some(begin));
     let mut v2 = wire;
-    v2[0] = 2;
-    assert_eq!(ExportBegin::decode(&v2), None);
+    v2[0] = STREAM_VERSION_PERSONAS;
+    assert_eq!(ExportBegin::decode(&v2), Some(ExportBegin { version: STREAM_VERSION_PERSONAS, ..begin }));
+    let mut v3 = wire;
+    v3[0] = 3;
+    assert_eq!(ExportBegin::decode(&v3), None);
     assert_eq!(ExportBegin::decode(&wire[..48]), None);
 
     let ib = encode_import_begin(&manifest);
     assert_eq!(ib.len(), 39);
-    assert_eq!(decode_import_begin(&ib), Ok(manifest));
+    assert_eq!(decode_import_begin(&ib), Ok(ImportBegin::v1(manifest)));
     let mut bad = ib;
     bad[0] = 2;
     assert_eq!(decode_import_begin(&bad), Err(ImportRefusal::Malformed));
@@ -317,7 +323,7 @@ fn payload_of(b: &Board) -> BackupPayload {
 
 /// Send a whole stream in `budget` chunks; the stager after the last.
 fn send(stream: &[u8], manifest: Manifest, budget: usize, room: &dyn HeapRoom) -> Result<ImportStager, ImportRefusal> {
-    let mut stager = ImportStager::begin(manifest, room)?;
+    let mut stager = ImportStager::begin(ImportBegin::v1(manifest), room)?;
     for (from, range) in chunk_ranges(stream, budget) {
         let n = records(&stream[range.clone()]).count() as u16;
         let next = stager.push_chunk(from, &stream[range], room)?;
@@ -378,14 +384,14 @@ fn truncation_and_a_commit_before_the_last_record_change_nothing() {
     let chunks = chunk_ranges(&stream, 400);
     assert!(chunks.len() > 2);
     for keep in 0..chunks.len() {
-        let mut stager = ImportStager::begin(manifest, &Plenty).unwrap();
+        let mut stager = ImportStager::begin(ImportBegin::v1(manifest), &Plenty).unwrap();
         for (from, range) in &chunks[..keep] {
             stager.push_chunk(*from, &stream[range.clone()], &Plenty).unwrap();
         }
         assert_eq!(stager.finish().err(), Some(ImportRefusal::TransferIncomplete), "commit after {keep} chunks");
     }
     // A chunk cut mid-record is malformed.
-    let mut stager = ImportStager::begin(manifest, &Plenty).unwrap();
+    let mut stager = ImportStager::begin(ImportBegin::v1(manifest), &Plenty).unwrap();
     let (from, range) = chunks[0].clone();
     assert_eq!(stager.push_chunk(from, &stream[range.start..range.end - 1], &Plenty), Err(ImportRefusal::Malformed));
 }
@@ -396,7 +402,7 @@ fn a_resent_or_early_chunk_is_answered_with_the_cursor_and_never_parsed_twice() 
     let (stream, manifest) = import_stream(&payload_of(&b)).unwrap();
     let chunks = chunk_ranges(&stream, 300);
     assert!(chunks.len() >= 3);
-    let mut stager = ImportStager::begin(manifest, &Plenty).unwrap();
+    let mut stager = ImportStager::begin(ImportBegin::v1(manifest), &Plenty).unwrap();
     // Ahead of the board: ignored.
     let (f2, r2) = chunks[2].clone();
     assert_eq!(stager.push_chunk(f2, &stream[r2], &Plenty), Ok(0));
@@ -428,7 +434,7 @@ fn reordered_or_spliced_streams_are_refused_before_the_hold() {
     let ca = chunk_ranges(&sa, 400);
     let cb = chunk_ranges(&sb, 400);
     for manifest in [ma, mb] {
-        let mut stager = ImportStager::begin(manifest, &Plenty).unwrap();
+        let mut stager = ImportStager::begin(ImportBegin::v1(manifest), &Plenty).unwrap();
         let mut result = Ok(0);
         for (i, (from, range)) in ca.iter().enumerate() {
             let (bytes, from) = if i < ca.len() / 2 {
@@ -524,7 +530,7 @@ fn records_out_of_place_unknown_or_reserved_are_malformed() {
         vec![header(2), master(0, 0)],                              // fewer: incomplete
         vec![header(1), master(0, 2), slot_record(0, 0)],           // fewer slots than declared
         vec![header(1), master(0, 0), (b'X', "{}".into())],         // unknown tag
-        vec![header(1), master(0, 0), (TAG_PERSONAS_RESERVED, "[]".into())], // reserved, not v1
+        vec![header(1), master(0, 0), (TAG_PERSONA, "[]".into())], // version 2 only
         vec![(TAG_HEADER, r#"{"v":2,"bridge_secret":"","masters":0}"#.into())],
         vec![(TAG_HEADER, "not json".into())],
         vec![header(1), (TAG_MASTER, r#"{"slot":0}"#.into())],
@@ -617,9 +623,9 @@ fn the_card_is_asked_for_exactly_when_the_restore_changes_something() {
     // Identity 0 gets pairings: replaced, not emptied.
     assert_eq!(plan.prompt(|m| m == 0).as_deref(), Some("Restore 1 slots?\nRenew app consent"));
     // The words, plural and at their widest (ui-preview checks the fit).
-    assert_eq!(restore_card(0, 0), None);
-    assert_eq!(restore_card(256, 8).as_deref(), Some("Restore 256 slots?\nand empty 8 identities"));
-    assert_eq!(restore_card(0, 8).as_deref(), Some("Empty 8 identities?\nbackup holds no slots"));
+    assert_eq!(restore_card(0, 0, 0), None);
+    assert_eq!(restore_card(256, 8, 0).as_deref(), Some("Restore 256 slots?\nand empty 8 identities"));
+    assert_eq!(restore_card(0, 8, 0).as_deref(), Some("Empty 8 identities?\nbackup holds no slots"));
 }
 
 /// The review's trigger, on both paths: identity 0 quarantined, a backup of
@@ -975,7 +981,7 @@ fn the_script_fixture_is_this_codecs_output() {
         from = decode_export_chunk(&chunk).unwrap().2;
         chunks.push(hex_encode(&chunk));
     }
-    let begin = ExportBegin { session: SESSION, manifest, budget: BUDGET as u16 };
+    let begin = ExportBegin { version: STREAM_VERSION, session: SESSION, manifest, budget: BUDGET as u16 };
     let payload = payload_of(&b);
     let (import, import_manifest) = import_stream(&payload).unwrap();
     let import_chunks: Vec<serde_json::Value> = chunk_ranges(&import, usize::from(IMPORT_BUDGET))
@@ -1006,4 +1012,519 @@ fn the_script_fixture_is_this_codecs_output() {
     }
     let on_disk = std::fs::read_to_string(PATH).expect("common/tests/fixtures/backup-stream.json");
     assert_eq!(on_disk, text, "the script fixture is stale: regenerate it with HEARTWOOD_WRITE_FIXTURES=1");
+}
+
+// ---- stream version 2: the persona registry ----
+
+/// A test master's stored secret (tree mode): what its personas derive from.
+fn secret_of(m: u8) -> [u8; 32] {
+    [m.wrapping_add(0x31); 32] // pragma: allow-secret
+}
+
+/// A registry entry as the board would hold it: derived for real.
+fn persona(m: u8, purpose: &str, index: u32, name: Option<&str>) -> (String, u32, Option<String>, [u8; 32]) {
+    let root = crate::derive::persona_root(&secret_of(m), true).unwrap();
+    let id = crate::derive::derive(&root, purpose, index).unwrap();
+    assert_eq!(id.index, index);
+    (purpose.to_string(), index, name.map(str::to_string), id.public_key)
+}
+
+type Registry = Vec<Vec<(String, u32, Option<String>, [u8; 32])>>;
+
+fn registry(per_master: &[u8]) -> Registry {
+    per_master
+        .iter()
+        .enumerate()
+        .map(|(m, &n)| {
+            (0..n)
+                .map(|i| {
+                    let name = format!("p{i}");
+                    persona(m as u8, &format!("nostr:persona:{name}"), 0, (i % 2 == 0).then_some(name.as_str()))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn export_personas(r: &Registry) -> Vec<Vec<crate::backup::ExportPersona<'_>>> {
+    r.iter()
+        .map(|list| {
+            list.iter()
+                .map(|(purpose, index, name, pubkey)| crate::backup::ExportPersona {
+                    purpose,
+                    index: *index,
+                    name: name.as_deref(),
+                    pubkey: *pubkey,
+                })
+                .collect()
+        })
+        .collect()
+}
+
+impl Board {
+    fn masters_v2<'a>(&'a self, personas: &'a [Vec<crate::backup::ExportPersona<'a>>]) -> Vec<ExportMaster<'a>> {
+        let mut masters = self.masters();
+        for (m, master) in masters.iter_mut().enumerate() {
+            master.personas = personas.get(m).map_or(&[], Vec::as_slice);
+        }
+        masters
+    }
+}
+
+fn view_v2<'a>(b: &'a Board, masters: &'a [ExportMaster<'a>], unreadable: u32) -> ExportView<'a> {
+    ExportView { stream_version: STREAM_VERSION_PERSONAS, personas_unreadable: unreadable, ..view(b, masters) }
+}
+
+fn derives(slot: u8, p: &StagedPersona) -> bool {
+    let root = crate::derive::persona_root(&secret_of(slot), true).unwrap();
+    crate::derive::derives_to(&root, &p.purpose, p.index, &p.pubkey)
+}
+
+/// Send a version 2 stream with BEGIN's persona count.
+fn send_v2(stream: &[u8], manifest: Manifest, personas: u16, room: &dyn HeapRoom) -> Result<ImportStager, ImportRefusal> {
+    let begin = decode_import_begin(&encode_import_begin_v2(&manifest, personas))?;
+    let mut stager = ImportStager::begin(begin, room)?;
+    for (from, range) in chunk_ranges(stream, 600) {
+        stager.push_chunk(from, &stream[range], room)?;
+    }
+    Ok(stager)
+}
+
+#[test]
+fn a_version_2_export_carries_the_registry_and_version_1_is_unchanged() {
+    let b = board(&[2, 0, 1]);
+    let r = registry(&[3, 1, 0]);
+    let ps = export_personas(&r);
+    let masters = b.masters_v2(&ps);
+    // Version 1 of the same board writes no persona: the very bytes it wrote
+    // before personas existed.
+    let plain = b.masters();
+    let v1_with = view(&b, &masters);
+    let v1_without = view(&b, &plain);
+    assert_eq!(export_manifest(&v1_with).unwrap(), export_manifest(&v1_without).unwrap());
+    assert_eq!(walk(&v1_with, 600).0, walk(&v1_without, 600).0);
+    assert!(!records(&walk(&v1_with, 600).0).any(|r| r.unwrap().0 == TAG_PERSONA));
+    // The one-frame JSON ignores the stream version altogether.
+    let v2 = view_v2(&b, &masters, 5);
+    assert_eq!(encode_export(&v2, export_len(&v2).unwrap()).unwrap(), encode_export(&v1_without, export_len(&v1_without).unwrap()).unwrap());
+
+    use ExportItem::*;
+    let items: Vec<_> = (0..export_record_count(&v2)).map(|n| export_item(&v2, n).unwrap()).collect();
+    assert_eq!(
+        items,
+        [
+            Header, Master(0), Persona(0, 0), Persona(0, 1), Persona(0, 2), Slot(0, 0), Slot(0, 1),
+            Master(1), Persona(1, 0), Master(2), Slot(2, 0), Inventory
+        ]
+    );
+    let (manifest, _) = export_manifest(&v2).unwrap();
+    for budget in [1, 600, usize::from(EXPORT_BUDGET)] {
+        let (stream, _) = walk(&v2, budget);
+        // BEGIN's version decides: read as version 1 the header is wrong.
+        assert_eq!(assemble_export(&stream, &manifest, STREAM_VERSION).err(), Some(StreamFormatError::Malformed("header version")));
+        let rebuilt = assemble_export(&stream, &manifest, STREAM_VERSION_PERSONAS).unwrap();
+        assert_eq!(rebuilt.persona_registry_unreadable, 5);
+        for (m, master) in rebuilt.masters.iter().enumerate() {
+            let want: Vec<crate::backup::BackupPersona> = r[m]
+                .iter()
+                .map(|(purpose, index, name, pubkey)| crate::backup::BackupPersona {
+                    purpose: purpose.clone(),
+                    index: *index,
+                    name: name.clone(),
+                    pubkey: hex_encode(pubkey),
+                })
+                .collect();
+            assert_eq!(master.personas, Some(crate::backup::PersonaList::Entries(want)), "identity {m}");
+        }
+        // The file: the v1 payload with each identity's list beside its
+        // pairings, read back by the lenient reader as it was written.
+        let file = serde_json::to_string(&rebuilt).unwrap();
+        assert!(file.contains(r#""personas":[{"purpose":"nostr:persona:p0","index":0,"name":"p0","pubkey":""#));
+        assert!(file.contains(r#""persona_registry_unreadable":5"#));
+        let back: BackupPayload = serde_json::from_str(&file).unwrap();
+        assert_eq!(serde_json::to_string(&back).unwrap(), file);
+        // And without its personas it is the version 1 file.
+        let (stripped, dropped) = rebuilt.without_personas();
+        assert_eq!(dropped, 4);
+        let v1 = assemble_export(&walk(&v1_without, budget).0, &export_manifest(&v1_without).unwrap().0, STREAM_VERSION).unwrap();
+        assert_eq!(serde_json::to_string(&stripped).unwrap(), serde_json::to_string(&v1).unwrap());
+    }
+    // No unreadable entries: the header says nothing of them.
+    let v2 = view_v2(&b, &masters, 0);
+    let (stream, _) = walk(&v2, 8_192);
+    let (_, header) = records(&stream).next().unwrap().unwrap();
+    assert!(!core::str::from_utf8(header).unwrap().contains("personas_unreadable"));
+}
+
+#[test]
+fn a_version_2_import_stages_the_registry_and_plans_only_what_the_board_lacks() {
+    let b = board(&[1, 1]);
+    let r = registry(&[3, 2]);
+    let ps = export_personas(&r);
+    let masters = b.masters_v2(&ps);
+    let v = view_v2(&b, &masters, 1);
+    let (manifest, _) = export_manifest(&v).unwrap();
+    let payload = assemble_export(&walk(&v, 8_192).0, &manifest, STREAM_VERSION_PERSONAS).unwrap();
+
+    let (stream, im, count) = import_stream_for(&payload, STREAM_VERSION_PERSONAS).unwrap();
+    assert_eq!(count, 5);
+    assert_eq!(records(&stream).filter(|r| r.unwrap().0 == TAG_PERSONA).count(), 5);
+    // Its persona records are the board's, byte for byte.
+    let personas_of = |s: &[u8]| -> Vec<Vec<u8>> {
+        records(s).map(Result::unwrap).filter(|r| r.0 == TAG_PERSONA).map(|r| r.1.to_vec()).collect()
+    };
+    assert_eq!(personas_of(&stream), personas_of(&walk(&v, 8_192).0));
+    let staged = send_v2(&stream, im, count, &Plenty).unwrap().finish().unwrap();
+    assert_eq!(staged.personas_unreadable, 1);
+    assert_eq!(staged.masters[0].personas.len(), 3);
+    assert_eq!(staged.masters[0].personas[0].pubkey, r[0][0].3);
+    assert_eq!(staged.masters[0].personas[1].name, None);
+
+    // The board serves identity 0's first persona already, and only
+    // identity 0 is here: two additions, the board's own entry kept.
+    let mut plan = plan_restore(staged, &device(1)).unwrap();
+    let held = r[0][0].3;
+    plan.check_personas(derives, |k| *k == held, 64).unwrap();
+    assert_eq!(plan.additions.len(), 2);
+    assert!(plan.additions.iter().all(|(slot, p)| *slot == 0 && p.pubkey != held));
+    assert_eq!(plan.prompt(|_| false).as_deref(), Some("Restore 1 slots?\nand add 2 personas"));
+    assert!(plan.writes_tables(|_| false));
+
+    // Room for one only: refused, code 13.
+    let staged = send_v2(&stream, im, count, &Plenty).unwrap().finish().unwrap();
+    let mut plan = plan_restore(staged, &device(2)).unwrap();
+    assert_eq!(plan.check_personas(derives, |_| false, 4), Err(ImportRefusal::PersonaRoom));
+    // A persona that does not re-derive under the board's identity (the
+    // same identity provisioned in another mode): refused whole, code 12.
+    let staged = send_v2(&stream, im, count, &Plenty).unwrap().finish().unwrap();
+    let mut plan = plan_restore(staged, &device(2)).unwrap();
+    let bunker = |slot: u8, p: &StagedPersona| {
+        let root = crate::derive::persona_root(&secret_of(slot), false).unwrap();
+        crate::derive::derives_to(&root, &p.purpose, p.index, &p.pubkey)
+    };
+    assert_eq!(plan.check_personas(bunker, |_| false, 64), Err(ImportRefusal::PersonaMismatch));
+    // Even when every carried persona is already on the board: the check
+    // comes first, as a locked identity is refused rather than skipped.
+    let staged = send_v2(&stream, im, count, &Plenty).unwrap().finish().unwrap();
+    let mut plan = plan_restore(staged, &device(2)).unwrap();
+    assert_eq!(plan.check_personas(|_, _| false, |_| true, 64), Err(ImportRefusal::PersonaMismatch));
+    assert_eq!(ImportRefusal::PersonaMismatch as u8, 12);
+    assert_eq!(ImportRefusal::PersonaRoom as u8, 13);
+}
+
+#[test]
+fn personas_alone_are_a_restore_and_count_towards_matching() {
+    let b = board(&[0]);
+    let r = registry(&[2]);
+    let ps = export_personas(&r);
+    let masters = b.masters_v2(&ps);
+    let mut v = view_v2(&b, &masters, 0);
+    v.bridge_secret = "";
+    let (manifest, _) = export_manifest(&v).unwrap();
+    let payload = assemble_export(&walk(&v, 8_192).0, &manifest, STREAM_VERSION_PERSONAS).unwrap();
+    let (stream, im, count) = import_stream_for(&payload, STREAM_VERSION_PERSONAS).unwrap();
+    let stage = || send_v2(&stream, im, count, &Plenty).unwrap().finish().unwrap();
+    let mut plan = plan_restore(stage(), &device(1)).unwrap();
+    plan.check_personas(derives, |_| false, 64).unwrap();
+    assert_eq!(plan.prompt(|_| false).as_deref(), Some("Add 2 personas?\nbackup holds no slots"));
+    assert!(!plan.writes_tables(|_| false), "only personas: no table is written");
+    assert_eq!(plan.prompt(|_| true).as_deref(), Some("Empty 1 identity?\nand add 2 personas"));
+    // All already held: nothing to do, so no card and nothing written.
+    let mut plan = plan_restore(stage(), &device(1)).unwrap();
+    plan.check_personas(derives, |_| true, 0).unwrap();
+    assert_eq!(plan.prompt(|_| false), None);
+    // No identity of this board: refused as before.
+    assert_eq!(plan_restore(stage(), &[(0, [9; 32])]).err(), Some(ImportRefusal::NoMatchingIdentity));
+}
+
+fn persona_record(m: u8, purpose: &str, index: u32, name: Option<&str>) -> (u8, String) {
+    let (purpose, index, name, key) = persona(m, purpose, index, name);
+    let name = name.map(|n| format!(r#","name":"{n}""#)).unwrap_or_default();
+    (TAG_PERSONA, format!(r#"{{"purpose":"{purpose}","index":{index}{name},"pubkey":"{}"}}"#, hex_encode(&key)))
+}
+
+fn header_v2(masters: u32) -> (u8, String) {
+    (TAG_HEADER, format!(r#"{{"v":2,"bridge_secret":"","masters":{masters}}}"#))
+}
+
+fn master_v2(m: u8, personas: usize, slots: usize) -> (u8, String) {
+    (
+        TAG_MASTER,
+        format!(r#"{{"slot":{m},"pubkey":"{}","personas":{personas},"slots":{slots}}}"#, hex_encode(&master_key(m))),
+    )
+}
+
+/// Stage `recs` as a version 2 stream declaring `declared` personas.
+fn outcome_v2(recs: &[(u8, String)], declared: u16) -> Result<StagedImport, ImportRefusal> {
+    let (stream, manifest) = stream_of(recs);
+    send_v2(&stream, manifest, declared, &Plenty)?.finish()
+}
+
+#[test]
+fn every_persona_record_out_of_place_or_out_of_bounds_is_malformed() {
+    let p = |name: &str| persona_record(0, &format!("nostr:persona:{name}"), 0, Some(name));
+    let ok = [header_v2(1), master_v2(0, 2, 1), p("a"), p("b"), slot_record(0, 0)];
+    assert_eq!(outcome_v2(&ok, 2).unwrap().masters[0].personas.len(), 2);
+    let raw = |json: &str| (TAG_PERSONA, json.to_string());
+    let key = hex_encode(&r_key());
+    fn r_key() -> [u8; 32] {
+        [0xab; 32]
+    }
+    let long_purpose = format!("nostr:persona:{}", "x".repeat(115));
+    assert_eq!(long_purpose.len(), 129);
+    let cases: Vec<(Vec<(u8, String)>, u16)> = vec![
+        (vec![header_v2(1), master_v2(0, 1, 0)], 1),                          // fewer than M said
+        (vec![header_v2(1), master_v2(0, 1, 1), slot_record(0, 0), p("a")], 1), // after the slots
+        (vec![header_v2(1), p("a"), master_v2(0, 0, 0)], 1),                    // before its identity
+        (vec![header_v2(1), master_v2(0, 1, 0), p("a"), p("b")], 2),            // more than M said
+        (vec![header_v2(1), master_v2(0, 2, 0), p("a"), p("b")], 1),            // more than BEGIN said
+        (vec![header_v2(1), master_v2(0, 1, 0), p("a")], 2),                    // fewer than BEGIN said
+        (vec![header_v2(1), master_v2(0, 2, 0), p("a"), p("a")], 2),            // one key twice
+        (vec![header_v2(1), master_v2(0, 1, 0), raw(&format!(r#"{{"purpose":"x","index":0,"pubkey":"{}"}}"#, hex_encode(&master_key(0))))], 1), // an identity's key
+        (vec![header(1), master_v2(0, 1, 0), p("a")], 1),                       // a version 1 header
+        (vec![header_v2(1), master_v2(0, 1, 0), raw(&format!(r#"{{"purpose":"x","index":0,"pubkey":"{}"}}"#, key.to_uppercase()))], 1),
+        (vec![header_v2(1), master_v2(0, 1, 0), raw(&format!(r#"{{"purpose":"x","index":0,"pubkey":"{}"}}"#, &key[..62]))], 1),
+        (vec![header_v2(1), master_v2(0, 1, 0), raw(&format!(r#"{{"purpose":"a|b","index":0,"pubkey":"{key}"}}"#))], 1),
+        (vec![header_v2(1), master_v2(0, 1, 0), raw(&format!(r#"{{"purpose":"","index":0,"pubkey":"{key}"}}"#))], 1),
+        (vec![header_v2(1), master_v2(0, 1, 0), raw(&format!(r#"{{"purpose":"  ","index":0,"pubkey":"{key}"}}"#))], 1),
+        (vec![header_v2(1), master_v2(0, 1, 0), raw(&format!(r#"{{"purpose":"{long_purpose}","index":0,"pubkey":"{key}"}}"#))], 1),
+        (vec![header_v2(1), master_v2(0, 1, 0), raw(&format!(r#"{{"purpose":"x","index":0,"name":"","pubkey":"{key}"}}"#))], 1),
+        (vec![header_v2(1), master_v2(0, 1, 0), raw(&format!(r#"{{"purpose":"x","index":0,"name":"{}","pubkey":"{key}"}}"#, "n".repeat(65)))], 1),
+        (vec![header_v2(1), master_v2(0, 1, 0), raw(&format!(r#"{{"purpose":"x","index":4294967296,"pubkey":"{key}"}}"#))], 1),
+        (vec![header_v2(1), master_v2(0, 1, 0), raw(&format!(r#"{{"purpose":"x","pubkey":"{key}"}}"#))], 1),
+        (vec![header_v2(1), master_v2(0, 1, 0), raw("[]")], 1),
+        // Longer than any writer makes: refused before it is parsed.
+        (vec![header_v2(1), master_v2(0, 1, 0), raw(&format!(r#"{{"purpose":"x","index":0,"pubkey":"{key}","pad":"{}"}}"#, " ".repeat(MAX_PERSONA_RECORD)))], 1),
+    ];
+    for (case, declared) in cases {
+        assert_eq!(outcome_v2(&case, declared).err(), Some(ImportRefusal::Malformed), "{case:?} / {declared}");
+    }
+    // Unknown fields are skipped, and escapes read as what they spell.
+    let escaped = raw(&format!(r#"{{"purpose":"nostr:persona:a","index":0,"later":[1,2],"pubkey":"{}"}}"#, hex_encode(&persona(0, "nostr:persona:a", 0, None).3)));
+    let staged = outcome_v2(&[header_v2(1), master_v2(0, 1, 0), escaped], 1).unwrap();
+    assert_eq!(staged.masters[0].personas[0].purpose, "nostr:persona:a");
+    // The largest a writer makes fits under the record cap.
+    let widest = format!(
+        r#"{{"purpose":"{}","index":4294967295,"name":"{}","pubkey":"{key}"}}"#,
+        "\\u0001".repeat(crate::persona_pack::MAX_PURPOSE_LEN),
+        "\\u0001".repeat(crate::persona_pack::MAX_NAME_LEN)
+    );
+    assert!(RECORD_HEADER + widest.len() <= MAX_PERSONA_RECORD, "{}", widest.len());
+    // A version 1 stream ignores an M's persona count, as beta.45 did, and
+    // still refuses any P.
+    assert!(outcome(&[header(1), master_v2(0, 3, 1), slot_record(0, 0)]).is_ok());
+}
+
+#[test]
+fn a_version_2_begin_declares_its_personas_and_admission_prices_them() {
+    let manifest = Manifest { records: 9, bytes: 1234, sha256: [3; 32] };
+    let wire = encode_import_begin_v2(&manifest, 5);
+    assert_eq!(wire.len(), IMPORT_BEGIN_V2_LEN);
+    assert_eq!(wire.len(), 41);
+    assert_eq!(decode_import_begin(&wire), Ok(ImportBegin { version: 2, manifest, personas: 5 }));
+    // The version and the length go together.
+    assert_eq!(decode_import_begin(&wire[..39]), Err(ImportRefusal::Malformed));
+    let mut v1_long = wire;
+    v1_long[0] = STREAM_VERSION;
+    assert_eq!(decode_import_begin(&v1_long), Err(ImportRefusal::Malformed));
+    // No more personas than records leave room for, or than any registry.
+    assert!(decode_import_begin(&encode_import_begin_v2(&manifest, 7)).is_ok());
+    assert_eq!(decode_import_begin(&encode_import_begin_v2(&manifest, 8)), Err(ImportRefusal::Malformed));
+    let big = Manifest { records: 200, bytes: 60_000, sha256: [3; 32] };
+    assert!(decode_import_begin(&encode_import_begin_v2(&big, 64)).is_ok());
+    assert_eq!(decode_import_begin(&encode_import_begin_v2(&big, 65)), Err(ImportRefusal::Malformed));
+    // A version 2 BEGIN with no personas asks what version 1 asks.
+    assert_eq!(import_admission_bytes_for(46_000, 0), import_admission_bytes(46_000));
+    assert_eq!(import_admission_bytes_for(46_000, 64), import_admission_bytes(46_000) + 64 * STAGED_PERSONA_EXTRA);
+    // A board short of that refuses at BEGIN.
+    struct Below(usize);
+    impl HeapRoom for Below {
+        fn room_for(&self, bytes: usize) -> bool {
+            bytes < self.0
+        }
+    }
+    let room = Below(import_admission_bytes_for(big.bytes, 64));
+    assert!(ImportStager::begin(ImportBegin { version: 2, manifest: big, personas: 63 }, &room).is_ok());
+    assert!(matches!(ImportStager::begin(ImportBegin { version: 2, manifest: big, personas: 64 }, &room), Err(ImportRefusal::LowMemory)));
+}
+
+#[test]
+fn a_host_never_sends_more_personas_than_a_registry_holds() {
+    let b = board(&[0, 0]);
+    let r = registry(&[33, 32]);
+    let ps = export_personas(&r);
+    let masters = b.masters_v2(&ps);
+    let mut payload = payload_of(&b);
+    for (m, master) in payload.masters.iter_mut().enumerate() {
+        master.personas = Some(crate::backup::PersonaList::Entries(
+            masters[m]
+                .personas
+                .iter()
+                .map(|p| crate::backup::BackupPersona {
+                    purpose: p.purpose.into(),
+                    index: p.index,
+                    name: p.name.map(Into::into),
+                    pubkey: hex_encode(&p.pubkey),
+                })
+                .collect(),
+        ));
+    }
+    assert_eq!(import_stream_for(&payload, STREAM_VERSION_PERSONAS).err(), Some(ExportStreamError::TooManyPersonas));
+    // Version 1 never writes them, so it is not refused.
+    assert!(import_stream_for(&payload, STREAM_VERSION).is_ok());
+    payload.masters[0].personas = None;
+    assert_eq!(import_stream_for(&payload, STREAM_VERSION_PERSONAS).unwrap().2, 32);
+}
+
+#[test]
+fn the_restore_card_names_the_personas_in_the_designs_words() {
+    let cases: [((usize, usize, usize), Option<&str>); 9] = [
+        ((0, 0, 0), None),
+        ((3, 0, 0), Some("Restore 3 slots?\nRenew app consent")),
+        ((3, 2, 0), Some("Restore 3 slots?\nand empty 2 identities")),
+        ((3, 0, 4), Some("Restore 3 slots?\nand add 4 personas")),
+        ((3, 2, 4), Some("Restore 3 slots?\n+4 personas, empty 2")),
+        ((0, 2, 0), Some("Empty 2 identities?\nbackup holds no slots")),
+        ((0, 2, 4), Some("Empty 2 identities?\nand add 4 personas")),
+        ((0, 0, 4), Some("Add 4 personas?\nbackup holds no slots")),
+        ((1, 1, 1), Some("Restore 1 slots?\n+1 persona, empty 1")),
+    ];
+    for ((n, m, k), want) in cases {
+        assert_eq!(restore_card(n, m, k).as_deref(), want, "{n} {m} {k}");
+    }
+    assert_eq!(restore_card(0, 0, 1).as_deref(), Some("Add 1 persona?\nbackup holds no slots"));
+}
+
+#[test]
+fn the_export_summary_counts_personas_only_in_version_2() {
+    use crate::backup::export_summary;
+    // Version 1: exactly the lines the firmware drew before.
+    assert_eq!(export_summary(3, 50, None, 0, 0), "3 masters/50 slots");
+    assert_eq!(export_summary(3, 50, None, 4, 0), "3m 50sl 4nt+amt/mint");
+    assert_eq!(export_summary(3, 50, None, 4, 2), "3m 50sl 4nt 2 UNREAD");
+    // Version 2.
+    assert_eq!(export_summary(3, 50, Some(15), 4, 0), "3m 50sl 15p 4nt+amt/mint");
+    assert_eq!(export_summary(3, 50, Some(15), 0, 0), "3m 50sl 15p 0nt");
+    assert_eq!(export_summary(8, 256, Some(64), 16, 0), "8m 256sl 64p 16nt");
+    assert_eq!(export_summary(8, 256, Some(64), 16, 3), "8m 256sl 64p 3 UNREAD");
+    assert_eq!(export_summary(3, 50, Some(15), 4, 3), "3m 50sl 15p 4nt 3 UNREAD");
+    assert_eq!(export_summary(8, 256, Some(64), 16, 99), "8m 256sl 64p 99 UNREAD");
+    assert_eq!(export_summary(8, 256, Some(64), 16, 1000), "8m 256sl 64p 99+ UNREAD");
+    for masters in [0, 8, 255] {
+        for slots in [0, 256, 9999] {
+            for personas in [None, Some(0), Some(64)] {
+                for notes in [0, 16] {
+                    for unread in [0, 99, 1000, u32::MAX] {
+                        let line = export_summary(masters, slots, personas, notes, unread);
+                        if masters <= 8 && slots <= 256 && (personas.is_some() || unread <= 99) {
+                            assert!(line.len() <= 25, "{line}");
+                        }
+                        if unread > 0 && personas.is_some() {
+                            assert!(line.contains("UNREAD"), "{line}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_file_reads_personas_leniently_and_the_one_frame_import_never_sees_them() {
+    let b = board(&[1]);
+    let key0 = hex_encode(&master_key(0));
+    let good = format!(r#"{{"purpose":"nostr:persona:a","index":0,"name":"a","pubkey":"{}"}}"#, hex_encode(&[0x42; 32]));
+    let file = |personas: &str| {
+        let mut v: serde_json::Value = serde_json::from_str(&serde_json::to_string(&payload_of(&b)).unwrap()).unwrap();
+        let personas: serde_json::Value = serde_json::from_str(personas).unwrap();
+        v["masters"][0]["personas"] = personas;
+        v["persona_registry_unreadable"] = serde_json::json!(2);
+        serde_json::to_string(&v).unwrap()
+    };
+    let read = |personas: &str| serde_json::from_str::<BackupPayload>(&file(personas)).unwrap();
+    let p = read(&format!("[{good}]"));
+    assert_eq!(p.masters[0].personas.as_ref().unwrap().entries().len(), 1);
+    assert_eq!(p.persona_registry_unreadable, 2);
+    let too_many = format!("[{}]", (0..65).map(|_| good.clone()).collect::<Vec<_>>().join(","));
+    let bad_key = format!(r#"[{{"purpose":"x","index":0,"pubkey":"{key0}X"}}]"#);
+    for shape in [
+        "7", "\"x\"", "{}", "true", "[1]", r#"[{"purpose":"x"}]"#, r#"[{"purpose":"x","index":-1,"pubkey":"00"}]"#,
+        r#"[{"purpose":"a|b","index":0,"pubkey":"4242424242424242424242424242424242424242424242424242424242424242"}]"#,
+        &bad_key, &too_many,
+    ] {
+        let p = read(shape);
+        assert_eq!(p.masters[0].personas, Some(crate::backup::PersonaList::Unreadable), "{shape}");
+        // The pairings are read as ever.
+        assert_eq!(p.masters[0].connection_slots.len(), 1, "{shape}");
+    }
+    // An absent or null list is no list.
+    assert_eq!(read("null").masters[0].personas, None);
+    assert!(serde_json::from_str::<BackupPayload>(&serde_json::to_string(&payload_of(&b)).unwrap()).unwrap().masters[0].personas.is_none());
+    // The one-frame import of the file is the import of the file without
+    // them: no persona staged, same answer.
+    let with = stage_one_frame_import(file(&format!("[{good}]")).as_bytes()).unwrap();
+    assert!(with.masters.iter().all(|m| m.personas.is_empty()));
+    assert_eq!(with.personas_unreadable, 0);
+    let without = stage_one_frame_import(serde_json::to_string(&payload_of(&b)).unwrap().as_bytes()).unwrap();
+    assert_eq!(format!("{:?}", with.masters[0].connection_slots.len()), format!("{:?}", without.masters[0].connection_slots.len()));
+    assert_eq!(stage_one_frame_import(file(&too_many).as_bytes()).is_ok(), true);
+}
+
+/// The version 2 fixture for `scripts/lib/backup-stream.mjs`, as
+/// [`the_script_fixture_is_this_codecs_output`] is for version 1.
+#[test]
+fn the_version_2_script_fixture_is_this_codecs_output() {
+    const PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/backup-stream-v2.json");
+    const BUDGET: usize = 600;
+    let b = board(&[2, 1]);
+    let r = registry(&[3, 1]);
+    let ps = export_personas(&r);
+    let masters = b.masters_v2(&ps);
+    let v = view_v2(&b, &masters, 1);
+    let (manifest, largest) = export_manifest(&v).unwrap();
+    let mut chunks = Vec::new();
+    let mut from = 0u16;
+    while from != END_OF_STREAM {
+        let chunk = encode_export_chunk(&v, &SESSION, from, BUDGET, largest).unwrap();
+        from = decode_export_chunk(&chunk).unwrap().2;
+        chunks.push(hex_encode(&chunk));
+    }
+    let begin = ExportBegin { version: STREAM_VERSION_PERSONAS, session: SESSION, manifest, budget: BUDGET as u16 };
+    let (stream, _) = walk(&v, BUDGET);
+    let payload = assemble_export(&stream, &manifest, STREAM_VERSION_PERSONAS).unwrap();
+    let (import, import_manifest, personas) = import_stream_for(&payload, STREAM_VERSION_PERSONAS).unwrap();
+    let import_chunks: Vec<serde_json::Value> = chunk_ranges(&import, usize::from(IMPORT_BUDGET))
+        .into_iter()
+        .map(|(from, range)| serde_json::json!({ "from": from, "payload": hex_encode(&encode_import_chunk(&SESSION, from, &import[range])) }))
+        .collect();
+    let manifest_json = |m: &Manifest| serde_json::json!({ "records": m.records, "bytes": m.bytes, "sha256": hex_encode(&m.sha256) });
+    let (v1_payload, _) = payload.without_personas();
+    let (v1_import, v1_manifest) = import_stream(&v1_payload).unwrap();
+    let fixture = serde_json::json!({
+        "note": "Generated by common/src/backup_stream_tests.rs; dummy keys only.",
+        "export": {
+            "begin": hex_encode(&begin.encode()),
+            "manifest": manifest_json(&manifest),
+            "chunks": chunks,
+            "payload_json": serde_json::to_string(&payload).unwrap(),
+        },
+        "import": {
+            "personas": personas,
+            "begin": hex_encode(&encode_import_begin_v2(&import_manifest, personas)),
+            "manifest": manifest_json(&import_manifest),
+            "stream": hex_encode(&import),
+            "chunks": import_chunks,
+        },
+        "import_v1": {
+            "payload_json": serde_json::to_string(&v1_payload).unwrap(),
+            "begin": hex_encode(&encode_import_begin(&v1_manifest)),
+            "stream": hex_encode(&v1_import),
+        },
+    });
+    let text = serde_json::to_string_pretty(&fixture).unwrap() + "\n";
+    if std::env::var_os("HEARTWOOD_WRITE_FIXTURES").is_some() {
+        std::fs::write(PATH, &text).unwrap();
+    }
+    let on_disk = std::fs::read_to_string(PATH).expect("common/tests/fixtures/backup-stream-v2.json");
+    assert_eq!(on_disk, text, "the v2 script fixture is stale: regenerate it with HEARTWOOD_WRITE_FIXTURES=1");
 }

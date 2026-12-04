@@ -469,6 +469,150 @@ mod lenient {
         }
     }
 
+    /// A [`super::BackupPersona`]'s field names; anything else is skipped.
+    enum PersonaField {
+        Purpose,
+        Index,
+        Name,
+        Pubkey,
+        Unknown,
+    }
+
+    struct PersonaFieldVisitor;
+
+    impl<'de> Visitor<'de> for PersonaFieldVisitor {
+        type Value = PersonaField;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a field name")
+        }
+        fn visit_str<E>(self, v: &str) -> Result<PersonaField, E> {
+            Ok(match v {
+                "purpose" => PersonaField::Purpose,
+                "index" => PersonaField::Index,
+                "name" => PersonaField::Name,
+                "pubkey" => PersonaField::Pubkey,
+                _ => PersonaField::Unknown,
+            })
+        }
+    }
+
+    impl<'de> Deserialize<'de> for PersonaField {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_identifier(PersonaFieldVisitor)
+        }
+    }
+
+    /// One persona element: `Some` when it has a text `purpose` and
+    /// `pubkey`, a u32 `index`, and a text `name` or none (absent or null);
+    /// else `None`. Well-formedness is the list's next question.
+    struct LoosePersona(Option<super::BackupPersona>);
+
+    struct PersonaEntryVisitor;
+
+    impl<'de> Visitor<'de> for PersonaEntryVisitor {
+        type Value = LoosePersona;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a persona entry")
+        }
+        accept_anything!(LoosePersona(None));
+        fn visit_i64<E>(self, _: i64) -> Result<LoosePersona, E> {
+            Ok(LoosePersona(None))
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<LoosePersona, E> {
+            Ok(LoosePersona(None))
+        }
+        fn visit_str<E>(self, _: &str) -> Result<LoosePersona, E> {
+            Ok(LoosePersona(None))
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<LoosePersona, A::Error> {
+            let (mut purpose, mut index, mut name, mut pubkey) = (None, None, None, None);
+            while let Some(field) = map.next_key::<PersonaField>()? {
+                if matches!(field, PersonaField::Unknown) {
+                    map.next_value::<IgnoredAny>()?;
+                    continue;
+                }
+                let value: Loose = map.next_value()?;
+                match field {
+                    PersonaField::Purpose => purpose = Some(value.text()),
+                    PersonaField::Pubkey => pubkey = Some(value.text()),
+                    PersonaField::Index => index = Some(value.count()),
+                    PersonaField::Name => {
+                        name = Some(match value {
+                            Loose::Null => Some(None),
+                            other => other.text().map(Some),
+                        })
+                    }
+                    PersonaField::Unknown => {}
+                }
+            }
+            let entry = (|| {
+                Some(super::BackupPersona {
+                    purpose: purpose??,
+                    index: index??,
+                    name: name.unwrap_or(Some(None))?,
+                    pubkey: pubkey??,
+                })
+            })();
+            Ok(LoosePersona(entry))
+        }
+    }
+
+    impl<'de> Deserialize<'de> for LoosePersona {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(PersonaEntryVisitor)
+        }
+    }
+
+    /// The visitor behind [`super::PersonaList`]'s reader: a list of
+    /// well-formed entries, at most [`super::MAX_BACKUP_PERSONAS`], kept;
+    /// anything else read to its end and reported unreadable.
+    pub(super) struct PersonaListVisitor;
+
+    impl<'de> Visitor<'de> for PersonaListVisitor {
+        type Value = super::PersonaList;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a persona list")
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<super::PersonaList, E> {
+            Ok(super::PersonaList::Unreadable)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<super::PersonaList, E> {
+            Ok(super::PersonaList::Unreadable)
+        }
+        fn visit_unit<E>(self) -> Result<super::PersonaList, E> {
+            Ok(super::PersonaList::Unreadable)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<super::PersonaList, E> {
+            Ok(super::PersonaList::Unreadable)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<super::PersonaList, E> {
+            Ok(super::PersonaList::Unreadable)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<super::PersonaList, E> {
+            Ok(super::PersonaList::Unreadable)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<super::PersonaList, A::Error> {
+            drain_map(map)?;
+            Ok(super::PersonaList::Unreadable)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<super::PersonaList, A::Error> {
+            let mut kept: Vec<super::BackupPersona> = Vec::new();
+            let mut readable = true;
+            while let Some(LoosePersona(entry)) = seq.next_element()? {
+                match entry {
+                    Some(entry) if readable && entry.well_formed() && kept.len() < super::MAX_BACKUP_PERSONAS => {
+                        kept.push(entry)
+                    }
+                    _ => {
+                        readable = false;
+                        kept = Vec::new();
+                    }
+                }
+            }
+            Ok(if readable { super::PersonaList::Entries(kept) } else { super::PersonaList::Unreadable })
+        }
+    }
+
     /// The visitor behind [`super::lenient_count`].
     pub(super) struct CountVisitor;
 
@@ -556,6 +700,97 @@ pub fn inspect_inventory(inventory: Option<&NoteInventory>, unreadable_notes: u3
     }
 }
 
+/// Most personas a backup stream carries, summed over all its identities:
+/// the largest board's registry (`persona_pack::MAX_CHUNKS` chunks of
+/// `CHUNK_CAPACITY`). A board whose registry is smaller refuses what it
+/// cannot hold as [`ImportRefusal::PersonaRoom`], not as malformed. A file
+/// is read to the same bound per identity ([`PersonaList`]).
+pub const MAX_BACKUP_PERSONAS: usize =
+    crate::persona_pack::MAX_CHUNKS as usize * crate::persona_pack::CHUNK_CAPACITY;
+
+/// One persona registry entry as a backup carries it (design 3.1): the
+/// derivation input, the owner's label, and the pubkey as a check value.
+/// No private key, no board-local master slot (an entry belongs to the
+/// identity it is listed under), no position.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BackupPersona {
+    /// The derivation purpose: `nostr:persona:<name>` for
+    /// `heartwood_derive_persona`, any purpose for `heartwood_derive`.
+    pub purpose: String,
+    pub index: u32,
+    /// The label, when the entry has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// 64 lowercase hex: the x-only key `(purpose, index)` derives to.
+    pub pubkey: String,
+}
+
+impl BackupPersona {
+    /// What a board's registry can hold and a restore can check: a purpose
+    /// `derive` accepts, at most `persona_pack::MAX_PURPOSE_LEN` bytes; a
+    /// label of 1 to `MAX_NAME_LEN` bytes, or none; a pubkey of 64
+    /// lowercase hex digits. The stream's reader applies the same bounds.
+    pub fn well_formed(&self) -> bool {
+        self.purpose.len() <= crate::persona_pack::MAX_PURPOSE_LEN
+            && crate::validate::validate_purpose(&self.purpose).is_ok()
+            && self.name.as_ref().is_none_or(|n| !n.is_empty() && n.len() <= crate::persona_pack::MAX_NAME_LEN)
+            && lower_hex_key(&self.pubkey).is_some()
+    }
+}
+
+/// 64 lowercase hex digits as their 32 bytes, else `None`.
+pub(crate) fn lower_hex_key(s: &str) -> Option<[u8; 32]> {
+    let b = s.as_bytes();
+    if b.len() != 64 || !b.iter().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c)) {
+        return None;
+    }
+    let nibble = |c: u8| if c.is_ascii_digit() { c - b'0' } else { c - b'a' + 10 };
+    let mut out = [0u8; 32];
+    for (i, pair) in b.chunks_exact(2).enumerate() {
+        out[i] = (nibble(pair[0]) << 4) | nibble(pair[1]);
+    }
+    Some(out)
+}
+
+/// An identity's carried personas as a host reads them from a file:
+/// leniently, as the note inventory is read, because personas must never
+/// cost an owner their pairings. A list in a shape this reader cannot take,
+/// longer than [`MAX_BACKUP_PERSONAS`], or holding an entry that is not
+/// [`BackupPersona::well_formed`], is [`PersonaList::Unreadable`]: the host
+/// restores the pairings and says the personas were not restored. The board
+/// never reads this: it reads the stream's `P` records, strictly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PersonaList {
+    Entries(Vec<BackupPersona>),
+    Unreadable,
+}
+
+impl PersonaList {
+    pub fn entries(&self) -> &[BackupPersona] {
+        match self {
+            PersonaList::Entries(entries) => entries,
+            PersonaList::Unreadable => &[],
+        }
+    }
+}
+
+impl Serialize for PersonaList {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            PersonaList::Entries(entries) => entries.serialize(s),
+            // As the inventory: a payload re-serialised after a read drops
+            // what it could not read rather than passing on something else.
+            PersonaList::Unreadable => s.serialize_none(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PersonaList {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(lenient::PersonaListVisitor)
+    }
+}
+
 /// A master's metadata and connection slots for backup purposes.
 /// Does NOT contain the master secret -- only enough to match
 /// against a re-provisioned master by pubkey.
@@ -575,6 +810,12 @@ pub struct BackupMaster {
     /// file holds.
     #[serde(deserialize_with = "capped_slots")]
     pub connection_slots: Vec<ConnectSlot>,
+    /// The identity's persona registry entries (a backup taken over stream
+    /// version 2 always carries the list, empty or not); `None` when the
+    /// backup was made without it (every file before it, a one-frame or v1
+    /// export, Soft mode). Read leniently ([`PersonaList`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personas: Option<PersonaList>,
 }
 
 /// The error [`capped_slots`] raises for an identity with more pairings
@@ -672,6 +913,34 @@ pub struct BackupPayload {
         deserialize_with = "lenient_count"
     )]
     pub note_inventory_unreadable: u32,
+    /// Persona registry entries the exporting board holds but could not put
+    /// in this file (a chunk it could not read, an entry whose identity is
+    /// not loaded): the stored count less the entries exported. As
+    /// `note_inventory_unreadable`, so a file from a board with a damaged
+    /// registry does not read as complete. Zero is omitted.
+    #[serde(
+        default,
+        skip_serializing_if = "is_zero",
+        deserialize_with = "lenient_count"
+    )]
+    pub persona_registry_unreadable: u32,
+}
+
+impl BackupPayload {
+    /// The payload as a host sends it to a board that cannot restore the
+    /// registry (no `backup_personas_v1`): every `personas` list and the
+    /// unreadable count dropped, so a one-frame import (0x52) or a version 1
+    /// stream carries exactly what it did before personas existed. Returns
+    /// how many readable personas were left out, for the host to say so.
+    pub fn without_personas(&self) -> (BackupPayload, usize) {
+        let mut out = self.clone();
+        let mut dropped = 0;
+        for master in &mut out.masters {
+            dropped += master.personas.take().map_or(0, |list| list.entries().len());
+        }
+        out.persona_registry_unreadable = 0;
+        (out, dropped)
+    }
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -711,6 +980,18 @@ pub struct ExportMaster<'a> {
     /// slot is written (`owner_pairing::strip_owner_names`, spec 5.2), as
     /// `PolicyEngine::exported_slots` strips them.
     pub table: &'a [ConnectSlot],
+    /// The identity's persona registry entries, written as `P` records by a
+    /// stream version 2 export only. The one-frame JSON never writes them.
+    pub personas: &'a [ExportPersona<'a>],
+}
+
+/// One persona registry entry of an export, borrowing the in-RAM registry.
+#[derive(Clone, Copy, Debug)]
+pub struct ExportPersona<'a> {
+    pub purpose: &'a str,
+    pub index: u32,
+    pub name: Option<&'a str>,
+    pub pubkey: [u8; 32],
 }
 
 /// A backup export as the firmware writes it: the JSON of the
@@ -730,6 +1011,13 @@ pub struct ExportView<'a> {
     pub note_inventory: &'a [NoteInventoryEntry],
     pub note_inventory_unreadable: u32,
     pub redacted: bool,
+    /// The record stream version this view is written as
+    /// (`backup_stream::STREAM_VERSION` or `STREAM_VERSION_PERSONAS`): only
+    /// version 2 writes the masters' personas and `personas_unreadable`.
+    /// The one-frame JSON ignores it, and is the same bytes either way.
+    pub stream_version: u8,
+    /// Registry entries the board could not export (version 2's header).
+    pub personas_unreadable: u32,
 }
 
 struct ExportTable<'a> {
@@ -852,6 +1140,7 @@ pub fn export_len(view: &ExportView<'_>) -> Result<usize, ExportEncodeError> {
             derivation_version: m.derivation_version,
             pubkey: m.pubkey,
             table: &[],
+            personas: &[],
         })
         .collect();
     let mut scratch: Vec<u8> = Vec::new();
@@ -943,8 +1232,8 @@ pub enum ImportRefusal {
     /// Writing the pairings failed (in practice: storage full) and the board
     /// is back exactly as it was.
     StorageFailed = 8,
-    /// Writing failed and putting the old pairings back could not be
-    /// verified either.
+    /// Writing failed and putting the old pairings (or the persona
+    /// registry's count) back could not be verified either.
     StorageFault = 9,
     /// A streamed restore (frames 0x6B to 0x6E) did not arrive whole: the
     /// records, bytes or SHA-256 differ from what BEGIN declared, or COMMIT
@@ -952,6 +1241,14 @@ pub enum ImportRefusal {
     TransferIncomplete = 10,
     /// The board could not hold the staged restore. Nothing was changed.
     LowMemory = 11,
+    /// A carried persona does not re-derive to its pubkey under the board's
+    /// identity (re-provisioned in another mode, or the file is wrong).
+    /// Refused whole before the card; a host may retry without personas.
+    PersonaMismatch = 12,
+    /// The registry (its cap or the flash) cannot take the personas the
+    /// restore adds. Refused before the card; a host may retry without
+    /// personas.
+    PersonaRoom = 13,
 }
 
 impl ImportRefusal {
@@ -978,16 +1275,42 @@ pub struct StagedImport {
     pub signing_stripped: usize,
     /// What the carried note inventory looked like. Never acted on.
     pub inventory: InventoryReport,
+    /// The exporting board's unreadable registry entries (stream version 2's
+    /// header), for the log. Always 0 from a one-frame import.
+    pub personas_unreadable: u32,
 }
 
 /// One identity of a staged restore: the backup's master slot (for the log),
-/// its public key as the file wrote it, and its sanitised pairings.
+/// its public key as the file wrote it, its sanitised pairings, and its
+/// persona registry entries (only a version 2 stream carries any).
 #[derive(Debug)]
 pub struct StagedMaster {
     pub slot: u8,
     pub pubkey: String,
     pub connection_slots: StagedSlots,
+    pub personas: Vec<StagedPersona>,
 }
+
+/// One persona registry entry as a restore stages it, from a `P` record:
+/// read to the registry's bounds, the pubkey decoded. Nothing secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedPersona {
+    pub purpose: String,
+    pub index: u32,
+    pub name: Option<String>,
+    pub pubkey: [u8; 32],
+}
+
+/// Heap one staged persona holds besides its two strings: its place in the
+/// identity's list (reserved at the declared count) and an allowance for
+/// the allocator's header on each string's block. The strings are at most
+/// their bytes in the record; BEGIN's admission prices the whole
+/// ([`crate::backup_stream::STAGED_PERSONA_EXTRA`]).
+pub const STAGED_PERSONA_BASE: usize = core::mem::size_of::<StagedPersona>() + 2 * STAGED_BLOCK_HEADER;
+
+/// Bytes allowed per heap block for the allocator's own header (ESP-IDF's
+/// multi-heap adds one to every block; a host allocator rounds up).
+pub const STAGED_BLOCK_HEADER: usize = 16;
 
 /// One identity's pairings while a restore holds them, from staging to the
 /// moment the engine takes them ([`StagedSlots::into_vec`]): dropped any
@@ -1068,21 +1391,26 @@ pub fn admit_imported_slot(slot: &mut ConnectSlot) -> Result<bool, ImportRefusal
 /// sanitise every identity's pairings in file order. The checks and their
 /// order are the ones `handle_import` ran before the record stream.
 pub fn stage_one_frame_import(bytes: &[u8]) -> Result<StagedImport, ImportRefusal> {
-    let backup: BackupPayload = serde_json::from_slice(bytes).map_err(|e| {
+    let backup: OneFramePayload = serde_json::from_slice(bytes).map_err(|e| {
         if alloc::string::ToString::to_string(&e).starts_with(TOO_MANY_SLOTS) {
             ImportRefusal::TooManySlots
         } else {
             ImportRefusal::Malformed
         }
     })?;
-    let inventory = inspect_imported_inventory(&backup);
+    let inventory = inspect_inventory(backup.note_inventory.as_ref(), backup.note_inventory_unreadable);
     // Every secret goes under a wiping owner before the first check, so a
     // refusal below drops nothing in the clear.
-    let BackupPayload { masters: file_masters, bridge_secret, .. } = backup;
+    let OneFramePayload { masters: file_masters, bridge_secret, .. } = backup;
     let bridge_secret = zeroize::Zeroizing::new(bridge_secret);
     let mut masters: Vec<StagedMaster> = file_masters
         .into_iter()
-        .map(|bm| StagedMaster { slot: bm.slot, pubkey: bm.pubkey, connection_slots: StagedSlots::new(bm.connection_slots) })
+        .map(|bm| StagedMaster {
+            slot: bm.slot,
+            pubkey: bm.pubkey,
+            connection_slots: StagedSlots::new(bm.connection_slots),
+            personas: Vec::new(),
+        })
         .collect();
     let total_slots: usize = masters.iter().map(|m| m.connection_slots.len()).sum();
     if total_slots == 0 && bridge_secret_bytes(&bridge_secret).is_none() {
@@ -1095,11 +1423,53 @@ pub fn stage_one_frame_import(bytes: &[u8]) -> Result<StagedImport, ImportRefusa
             signing_stripped += usize::from(admit_imported_slot(slot)?);
         }
     }
-    Ok(StagedImport { masters, bridge_secret, signing_stripped, inventory })
+    Ok(StagedImport { masters, bridge_secret, signing_stripped, inventory, personas_unreadable: 0 })
+}
+
+/// The one-frame import's file shape, field for field the [`BackupPayload`]
+/// of beta.45: no `personas` and no `persona_registry_unreadable`, so a
+/// file that carries them (an old host passing a new file's masters
+/// through) has them skipped by serde without a byte allocated for them,
+/// and the board reads 0x52 exactly as it did (owner decision 5: the
+/// registry travels only on the stream).
+#[derive(Deserialize)]
+struct OneFramePayload {
+    #[allow(dead_code)]
+    created_at: u64,
+    #[allow(dead_code)]
+    device_id: String,
+    #[serde(deserialize_with = "capped_one_frame_masters")]
+    masters: Vec<OneFrameMaster>,
+    bridge_secret: String,
+    #[serde(default)]
+    note_inventory: Option<NoteInventory>,
+    #[serde(default, deserialize_with = "lenient_count")]
+    note_inventory_unreadable: u32,
+}
+
+/// [`BackupMaster`] as beta.45 read it.
+#[derive(Deserialize)]
+struct OneFrameMaster {
+    slot: u8,
+    #[allow(dead_code)]
+    label: String,
+    #[allow(dead_code)]
+    mode: u8,
+    #[serde(default)]
+    #[allow(dead_code)]
+    derivation_version: u8,
+    pubkey: String,
+    #[serde(deserialize_with = "capped_slots")]
+    connection_slots: Vec<ConnectSlot>,
+}
+
+fn capped_one_frame_masters<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<OneFrameMaster>, D::Error> {
+    crate::slot_codec::bounded(d, MAX_BACKUP_IDENTITIES, "too many identities")
 }
 
 /// A checked restore, ready for its card: the tables to install, each for
-/// the device's own master slot it matched, in the backup's order.
+/// the device's own master slot it matched, in the backup's order, and the
+/// persona registry entries it adds ([`RestorePlan::check_personas`]).
 #[derive(Debug)]
 pub struct RestorePlan {
     pub restores: Vec<(u8, StagedSlots)>,
@@ -1111,6 +1481,15 @@ pub struct RestorePlan {
     pub bridge_secret: zeroize::Zeroizing<String>,
     pub signing_stripped: usize,
     pub inventory: InventoryReport,
+    /// Each matched identity's carried personas, by device slot, until
+    /// [`RestorePlan::check_personas`] turns them into `additions`.
+    pub personas: Vec<(u8, Vec<StagedPersona>)>,
+    /// The personas the hold registers, each for its device slot: carried,
+    /// checked, and not already on the board (by pubkey). Merge, add only
+    /// (owner decision 1).
+    pub additions: Vec<(u8, StagedPersona)>,
+    /// The exporting board's unreadable registry entries, for the log.
+    pub personas_unreadable: u32,
 }
 
 /// The rest of a restore's checks, after staging and before the card, for
@@ -1120,12 +1499,15 @@ pub struct RestorePlan {
 /// identities are validated like the rest, then dropped. `device_masters` is
 /// each provisioned master's slot and x-only key.
 pub fn plan_restore(staged: StagedImport, device_masters: &[(u8, [u8; 32])]) -> Result<RestorePlan, ImportRefusal> {
-    let StagedImport { mut masters, mut bridge_secret, signing_stripped, inventory } = staged;
+    let StagedImport { mut masters, mut bridge_secret, signing_stripped, inventory, personas_unreadable } = staged;
     if bridge_secret_bytes(&bridge_secret).is_none() {
         zeroize::Zeroize::zeroize(&mut *bridge_secret);
     }
     let total_slots: usize = masters.iter().map(|m| m.connection_slots.len()).sum();
-    if total_slots == 0 && bridge_secret.is_empty() {
+    // A restore of personas alone is a restore (design 3.4): they count as
+    // something to restore and, unmatched, as nothing on this board.
+    let total_personas: usize = masters.iter().map(|m| m.personas.len()).sum();
+    if total_slots == 0 && total_personas == 0 && bridge_secret.is_empty() {
         return Err(ImportRefusal::NothingToRestore);
     }
     for master in &mut masters {
@@ -1141,20 +1523,89 @@ pub fn plan_restore(staged: StagedImport, device_masters: &[(u8, [u8; 32])]) -> 
     let device: Vec<(u8, String)> =
         device_masters.iter().map(|(slot, key)| (*slot, crate::hex::hex_encode(key))).collect();
     let mut restores = Vec::new();
+    let mut personas = Vec::new();
     let mut restore_slots = 0usize;
     for master in masters {
         if let Some((device_slot, _)) = device.iter().find(|(_, key)| *key == master.pubkey) {
             restore_slots += master.connection_slots.len();
             restores.push((*device_slot, master.connection_slots));
+            if !master.personas.is_empty() {
+                personas.push((*device_slot, master.personas));
+            }
         }
     }
-    if restores.is_empty() && total_slots > 0 {
+    if restores.is_empty() && (total_slots > 0 || total_personas > 0) {
         return Err(ImportRefusal::NoMatchingIdentity);
     }
-    Ok(RestorePlan { restores, restore_slots, bridge_secret, signing_stripped, inventory })
+    Ok(RestorePlan {
+        restores,
+        restore_slots,
+        bridge_secret,
+        signing_stripped,
+        inventory,
+        personas,
+        additions: Vec::new(),
+        personas_unreadable,
+    })
 }
 
 impl RestorePlan {
+    /// The check before the card (owner decisions 1, 3, 4, 8): every carried
+    /// persona of a matched identity must re-derive to its pubkey under the
+    /// board's master (`derives(device_slot, persona)`: the master's secret
+    /// in its own mode, `derive::persona_root` and `derive::derives_to`; a
+    /// master that cannot derive, locked or failing, answers false), or the
+    /// whole restore is refused [`ImportRefusal::PersonaMismatch`]. Then the
+    /// additions are those the board does not already serve
+    /// (`registered(pubkey)`; where it does, its own entry and label stay),
+    /// and more than `room` of them (the registry's free places) is refused
+    /// [`ImportRefusal::PersonaRoom`]. Nothing is written either way.
+    pub fn check_personas(
+        &mut self,
+        mut derives: impl FnMut(u8, &StagedPersona) -> bool,
+        registered: impl Fn(&[u8; 32]) -> bool,
+        room: usize,
+    ) -> Result<(), ImportRefusal> {
+        for (device_slot, list) in &self.personas {
+            if !list.iter().all(|p| derives(*device_slot, p)) {
+                return Err(ImportRefusal::PersonaMismatch);
+            }
+        }
+        let mut additions = Vec::new();
+        for (device_slot, list) in core::mem::take(&mut self.personas) {
+            additions.extend(list.into_iter().filter(|p| !registered(&p.pubkey)).map(|p| (device_slot, p)));
+        }
+        if additions.len() > room {
+            return Err(ImportRefusal::PersonaRoom);
+        }
+        self.additions = additions;
+        Ok(())
+    }
+
+    /// Whether the hold writes the pairing tables: when it writes a pairing
+    /// or empties an identity, as before personas. A restore that only adds
+    /// personas writes no table (an empty table over an empty, readable one
+    /// is still a write).
+    pub fn writes_tables(&self, replaces: impl Fn(u8) -> bool) -> bool {
+        restore_card(self.restore_slots, self.emptied(replaces), 0).is_some()
+    }
+
+    /// The largest compact record any restored table will be written as:
+    /// the floor the registry's pre-card room check keeps free after its
+    /// chunks (design 3.6), so the personas cannot take the room the tables
+    /// need next. A table the record cannot hold is written as JSON; its
+    /// slots' escaped floors stand in for it (`policy::slot_json_floor`).
+    pub fn largest_table_record(&self) -> usize {
+        self.restores
+            .iter()
+            .map(|(_, table)| match crate::pairing_record::encoded_len(table) {
+                Ok(len) => len,
+                Err(_) => table.iter().map(|s| crate::policy::slot_json_floor(s, &[])).sum(),
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     /// How many of the matched identities this restore empties: the backup
     /// holds none of their pairings, and the board holds some, or cannot
     /// say (`replaces`, the engine's `restore_replaces`: a quarantined table
@@ -1164,26 +1615,70 @@ impl RestorePlan {
     }
 
     /// The RESTORE card's two lines ([`restore_card`]), or `None` when the
-    /// restore writes no pairing and empties no identity. With no card, every
-    /// table in it is an empty one over an empty, readable one, and the
-    /// caller writes nothing.
+    /// restore writes no pairing, empties no identity and adds no persona.
+    /// With no card, every table in it is an empty one over an empty,
+    /// readable one, no persona is added, and the caller writes nothing.
+    /// Run after [`RestorePlan::check_personas`], whose additions it counts.
     pub fn prompt(&self, replaces: impl Fn(u8) -> bool) -> Option<String> {
-        restore_card(self.restore_slots, self.emptied(replaces))
+        restore_card(self.restore_slots, self.emptied(replaces), self.additions.len())
     }
 }
 
-/// The RESTORE card for a restore that writes `restore_slots` pairings and
-/// empties `emptied` identities, or `None` when it does neither. Every line
-/// fits the narrowest panel in the card's small font (ui-preview checks the
-/// widest: 256 pairings, 8 identities).
-pub fn restore_card(restore_slots: usize, emptied: usize) -> Option<String> {
+/// The RESTORE card for a restore that writes `restore_slots` pairings,
+/// empties `emptied` identities and adds `added` personas, or `None` when it
+/// does none of them (design 3.5). Every line fits the narrowest panel in
+/// the card's small font (ui-preview checks the widest: 256 pairings, 8
+/// identities, 64 personas).
+pub fn restore_card(restore_slots: usize, emptied: usize, added: usize) -> Option<String> {
     let identities = if emptied == 1 { "identity" } else { "identities" };
-    match (restore_slots, emptied) {
-        (0, 0) => None,
-        (n, 0) => Some(format!("Restore {n} slots?\nRenew app consent")),
-        (0, m) => Some(format!("Empty {m} {identities}?\nbackup holds no slots")),
-        (n, m) => Some(format!("Restore {n} slots?\nand empty {m} {identities}")),
+    let personas = if added == 1 { "persona" } else { "personas" };
+    match (restore_slots, emptied, added) {
+        (0, 0, 0) => None,
+        (n, 0, 0) => Some(format!("Restore {n} slots?\nRenew app consent")),
+        (0, m, 0) => Some(format!("Empty {m} {identities}?\nbackup holds no slots")),
+        (n, m, 0) => Some(format!("Restore {n} slots?\nand empty {m} {identities}")),
+        (0, 0, k) => Some(format!("Add {k} {personas}?\nbackup holds no slots")),
+        (n, 0, k) => Some(format!("Restore {n} slots?\nand add {k} {personas}")),
+        (0, m, k) => Some(format!("Empty {m} {identities}?\nand add {k} {personas}")),
+        (n, m, k) => Some(format!("Restore {n} slots?\n+{k} {personas}, empty {m}")),
     }
+}
+
+/// The export card's second line (`Export backup?\n<summary>`): the counts
+/// of what is about to leave, built in priority order and the softest clause
+/// dropped rather than cut (firmware `backup::handle_export` drew it before
+/// 2026-12-04). `personas` is `Some` only for a stream version 2 export,
+/// the one that carries them; without it the line is what it was.
+/// `unreadable` is what the exporting board could not read, notes and
+/// persona entries together: a silently incomplete file is the failure the
+/// counts exist to prevent, so it outranks the note count. Every line fits
+/// the narrowest panel (ui-preview checks the widest).
+pub fn export_summary(masters: usize, slots: usize, personas: Option<usize>, notes: usize, unreadable: u32) -> String {
+    const CARD_LINE: usize = 25;
+    if personas.is_none() && notes == 0 && unreadable == 0 {
+        return format!("{masters} masters/{slots} slots");
+    }
+    let persona_count = personas.map(|p| format!(" {p}p")).unwrap_or_default();
+    let counts = format!("{masters}m {slots}sl{persona_count} {notes}nt");
+    let locked = match unreadable {
+        0 => String::new(),
+        n if personas.is_some() && n > 99 => String::from(" 99+ UNREAD"),
+        n => format!(" {n} UNREAD"),
+    };
+    // "+amt/mint": the inventory carries amounts and mint hosts as well as
+    // commitments. A version 2 line names it only when there are notes.
+    let amounts = personas.is_none() || notes > 0;
+    let detail = format!("{counts}{locked}+amt/mint");
+    if amounts && detail.len() <= CARD_LINE {
+        return detail;
+    }
+    let without_amounts = format!("{counts}{locked}");
+    if personas.is_none() || without_amounts.len() <= CARD_LINE {
+        return without_amounts;
+    }
+    // A version 2 export at its widest: the note count goes before the
+    // unreadable warning does.
+    format!("{masters}m {slots}sl{persona_count}{locked}")
 }
 
 /// NACK payload when a backup is asked for without an authenticated bridge
@@ -1231,12 +1726,14 @@ mod tests {
     #[test]
     fn serde_roundtrip() {
         let payload = BackupPayload {
+            persona_registry_unreadable: 0,
             created_at: 1_700_000_000,
             device_id: "dd".repeat(32),
             bridge_secret: "ee".repeat(32),
             note_inventory: None,
             note_inventory_unreadable: 0,
             masters: vec![BackupMaster {
+                personas: None,
                 slot: 0,
                 label: "Personal".to_string(),
                 mode: 1,
@@ -1288,6 +1785,7 @@ mod tests {
     #[test]
     fn empty_masters_roundtrip() {
         let payload = BackupPayload {
+            persona_registry_unreadable: 0,
             created_at: 1_600_000_000,
             device_id: "aa".repeat(32),
             bridge_secret: "bb".repeat(32),
@@ -1306,6 +1804,7 @@ mod tests {
     #[test]
     fn multiple_masters_multiple_slots() {
         let payload = BackupPayload {
+            persona_registry_unreadable: 0,
             created_at: 1_750_000_000,
             device_id: "11".repeat(32),
             bridge_secret: "22".repeat(32),
@@ -1313,6 +1812,7 @@ mod tests {
             note_inventory_unreadable: 0,
             masters: vec![
                 BackupMaster {
+                    personas: None,
                     slot: 0,
                     label: "Work".to_string(),
                     mode: 2,
@@ -1324,6 +1824,7 @@ mod tests {
                     ],
                 },
                 BackupMaster {
+                    personas: None,
                     slot: 1,
                     label: "Personal".to_string(),
                     mode: 0,
@@ -1380,6 +1881,7 @@ mod tests {
         unreadable: u32,
     ) -> BackupPayload {
         BackupPayload {
+            persona_registry_unreadable: 0,
             created_at: 1,
             device_id: "dd".repeat(32),
             bridge_secret: "ee".repeat(32),
@@ -1391,6 +1893,7 @@ mod tests {
 
     fn sample_master() -> BackupMaster {
         BackupMaster {
+            personas: None,
             slot: 0,
             label: "Personal".to_string(),
             mode: 1,

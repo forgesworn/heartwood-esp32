@@ -87,6 +87,7 @@ impl Board {
             .iter()
             .enumerate()
             .map(|(m, t)| ExportMaster {
+                personas: &[],
                 slot: m as u8,
                 label: &labels[m],
                 mode: 1,
@@ -96,6 +97,8 @@ impl Board {
             })
             .collect();
         f(&ExportView {
+            stream_version: heartwood_common::backup_stream::STREAM_VERSION,
+            personas_unreadable: 0,
             device_id: DEVICE_ID,
             masters: &masters,
             bridge_secret: BRIDGE,
@@ -135,7 +138,7 @@ impl Board {
                 let (manifest, _) = self.with_view(|v| stream::export_manifest(v)).unwrap();
                 let session = [7u8; 8];
                 self.sessions.start_export(session, manifest, (), 0);
-                let begin = ExportBegin { session, manifest, budget: stream::EXPORT_BUDGET };
+                let begin = ExportBegin { version: heartwood_common::backup_stream::STREAM_VERSION, session, manifest, budget: stream::EXPORT_BUDGET };
                 Ok((FRAME_TYPE_BACKUP_STREAM_BEGIN, begin.encode().to_vec()))
             }
             // Every firmware before the stream answers any request this way.

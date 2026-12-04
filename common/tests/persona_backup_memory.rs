@@ -1,47 +1,49 @@
-//! Heap and size cost of carrying the persona registry in a backup, modelled
-//! for the design in `docs/2026-12-04-persona-registry-backup-design.md`.
+//! Heap and size cost of carrying the persona registry in a backup (stream
+//! version 2, `docs/2026-12-04-persona-registry-backup-design.md`), measured
+//! on the built codec: `backup_stream`'s `P` record writer and reader, the
+//! version 2 stager and its admission, `backup::plan_restore` and
+//! `RestorePlan::check_personas` with the real derivation, and
+//! `stage_one_frame_import` (which must not see personas at all).
 //!
-//! No persona record codec exists yet, so this measures the design's model
-//! with the real pieces it would use: `persona_pack`'s chunk codec (the
-//! registry's on-flash format), `derive` (the check-value re-derivation),
-//! `backup_stream::push_record` (the record framing) and `serde_json` (the
-//! record body). The figures are ADDITIVE to `backup_memory.rs`'s, which
-//! measure the built record stream without personas (#325); they are not a
-//! measurement of a built persona stream.
+//! The admission check is the point. BEGIN asks the heap for
+//! `import_admission_bytes_for(bytes, personas)`, and the staged import is
+//! held from BEGIN to the card, so for every case here the stager's peak,
+//! counted by this allocator from BEGIN to the end of `finish`, must be
+//! under it. Version 1's `bytes / 2 + 4096` is printed beside it: a staged
+//! persona takes more than half its record, which is the risk the persona
+//! count in BEGIN exists to price.
 //!
-//! Measured, for the family target (three identities, 15 personas) and for
-//! the largest registry a board holds (64 personas, every string at its cap
-//! and every byte one JSON escapes six-fold):
-//!
-//! * the bytes a `P` record and the `M` record's new count add to the stream;
-//! * the export: one `P` record written through a reusable scratch buffer, as
-//!   `export_manifest` writes every record;
-//! * the import: every `P` record parsed and staged, held beside the staged
-//!   pairing tables until the apply;
-//! * the check before the card: every staged persona re-derived from its
-//!   identity's secret and compared with the record's pubkey;
-//! * the apply: the registry's tail chunk read, the new entries appended and
-//!   each touched chunk encoded, one chunk at a time;
-//! * the in-RAM registry (`loaded_personas`) the apply grows.
+//! The apply is modelled with `persona_pack`'s chunk codec, as before it was
+//! built, because the built apply (`firmware/src/personas.rs`) runs over the
+//! mock NVS in `firmware_policy_host_tests.rs`, not in this binary.
 //!
 //! Its own test binary, with one test, so the counting allocator sees only
 //! the code under measurement. Host figures are 64-bit; on the ESP32 a
 //! `String` or `Vec` header is 12 bytes, not 24, and the ESP-IDF heap adds a
-//! header to every block, which this does not count.
+//! header to every block, which the admission allows for
+//! (`backup::STAGED_BLOCK_HEADER`) and this allocator does not count.
 #![cfg(all(feature = "nip46", feature = "std"))]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
-use heartwood_common::backup_stream::{push_record, IMPORT_BUDGET, MAX_RECORD, RECORD_HEADER, TAG_PERSONAS_RESERVED};
+use heartwood_common::backup::{
+    plan_restore, stage_one_frame_import, BackupMaster, BackupPayload, BackupPersona, PersonaList, StagedPersona,
+};
+use heartwood_common::backup_stream::{
+    chunk_ranges, decode_import_begin, encode_import_begin_v2, import_admission_bytes, import_admission_bytes_for,
+    import_stream_for, records, HeapRoom, ImportStager, IMPORT_BUDGET, MAX_PERSONA_RECORD, RECORD_HEADER,
+    STREAM_VERSION_PERSONAS, TAG_PERSONA,
+};
 use heartwood_common::derive;
-use heartwood_common::hex::{hex_decode, hex_encode};
+use heartwood_common::hex::hex_encode;
 use heartwood_common::persona_pack::{
-    chunk_index, chunk_offset, decode_chunk, encode_chunk, PackedPersona, CHUNK_CAPACITY, MAX_CHUNKS, MAX_NAME_LEN,
+    chunk_index, chunk_offset, decode_chunk, encode_chunk, PackedPersona, CHUNK_CAPACITY, MAX_NAME_LEN,
     MAX_PURPOSE_LEN,
 };
-use heartwood_common::policy::json_string_len;
-use serde::{Deserialize, Serialize};
+use heartwood_common::policy::{
+    authorize_pubkey_on_unique_slot, grant_slot_signing, migrate_client_grants, ConnectSlot, CONNECT_SAFE_METHODS,
+};
 
 struct Counting;
 
@@ -107,55 +109,50 @@ fn held<T>(f: impl FnOnce() -> T) -> (T, usize) {
     (out, CURRENT.load(SeqCst) - before)
 }
 
-// ---- the modelled record ----
-
-/// A `P` record's body as the design writes it: the derivation input
-/// (`purpose`, `index`), the owner's label when there is one, and the
-/// pubkey as a check value. No `master_slot` (the record follows its
-/// identity's `M`) and nothing secret.
-#[derive(Serialize)]
-struct PersonaOut<'a> {
-    purpose: &'a str,
-    index: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    name: Option<&'a str>,
-    pubkey: String,
+struct Plenty;
+impl HeapRoom for Plenty {
+    fn room_for(&self, _: usize) -> bool {
+        true
+    }
 }
 
-#[derive(Deserialize)]
-struct PersonaIn {
-    purpose: String,
-    index: u32,
-    #[serde(default)]
-    name: Option<String>,
-    pubkey: String,
+// ---- fixtures (every key a byte pattern, never a real credential) ----
+
+fn key(seed: u8, salt: u8) -> [u8; 32] {
+    let mut k = [seed; 32];
+    k[0] = salt;
+    k[31] = seed.wrapping_mul(31).wrapping_add(salt);
+    k
 }
 
-fn write_record(p: &PackedPersona, out: &mut Vec<u8>) {
-    let body = serde_json::to_vec(&PersonaOut {
-        purpose: &p.purpose,
-        index: p.index,
-        name: p.name.as_deref(),
-        pubkey: hex_encode(&p.pubkey),
-    })
-    .unwrap();
-    push_record(out, TAG_PERSONAS_RESERVED, &body);
+fn master_secret(m: u8) -> [u8; 32] {
+    let mut s = [0x40 + m; 32]; // pragma: allow-secret
+    s[0] = 0x11;
+    s
 }
 
-/// The export's way: one scratch buffer, the record written into it, its
-/// length taken, the buffer cleared for the next.
-fn write_record_into_scratch(p: &PackedPersona, scratch: &mut Vec<u8>) -> usize {
-    scratch.clear();
-    scratch.extend_from_slice(&[TAG_PERSONAS_RESERVED, 0, 0]);
-    serde_json::to_writer(
-        &mut *scratch,
-        &PersonaOut { purpose: &p.purpose, index: p.index, name: p.name.as_deref(), pubkey: hex_encode(&p.pubkey) },
-    )
-    .unwrap();
-    scratch.len()
+fn master_pubkey(m: u8) -> [u8; 32] {
+    derive::public_key_xonly(&master_secret(m)).unwrap()
 }
 
-// ---- fixtures ----
+/// A pairing as the board makes one (safe methods, a key bound, signing
+/// granted), labelled to the family's typical length.
+fn slot(master: u8, index: u8) -> ConnectSlot {
+    let b = master.wrapping_mul(32).wrapping_add(index);
+    let json = serde_json::json!([{
+        "slot_index": index,
+        "label": format!("Family app {index}"),
+        "secret": hex_encode(&key(b, 0x5e)),
+        "allowed_methods": CONNECT_SAFE_METHODS,
+        "auto_approve": true,
+    }]);
+    let mut table: Vec<ConnectSlot> = serde_json::from_value(json).unwrap();
+    migrate_client_grants(&mut table).unwrap();
+    assert!(authorize_pubkey_on_unique_slot(&mut table, index, &hex_encode(&key(b, 0xc1))));
+    let mut slot = table.pop().unwrap();
+    grant_slot_signing(&mut slot);
+    slot
+}
 
 const FAMILY_NAMES: [(&str, Option<&str>); 5] = [
     ("natural-person", None),
@@ -165,93 +162,109 @@ const FAMILY_NAMES: [(&str, Option<&str>); 5] = [
     ("work", Some("Work account")),
 ];
 
-fn master_secret(m: u8) -> [u8; 32] {
-    let mut s = [0x40 + m; 32];
-    s[0] = 0x11;
-    s
-}
-
-/// Five personas on each of three identities, derived for real, as
+/// Five personas on identity `m`, derived for real, as
 /// `heartwood_derive_persona` registers them (`nostr:persona:<name>`, index 0).
-fn family() -> Vec<(u8, Vec<PackedPersona>)> {
-    (0..3u8)
-        .map(|m| {
-            let root = derive::create_tree_root(&master_secret(m)).unwrap();
-            let personas = FAMILY_NAMES
-                .iter()
-                .map(|(name, label)| {
-                    let purpose = format!("nostr:persona:{name}");
-                    let id = derive::derive(&root, &purpose, 0).unwrap();
-                    PackedPersona {
-                        master_slot: m,
-                        index: id.index,
-                        pubkey: id.public_key,
-                        purpose,
-                        name: label.map(str::to_string),
-                    }
-                })
-                .collect();
-            (m, personas)
-        })
-        .collect()
-}
-
-/// The largest registry a board holds: 64 entries (T-Display), every purpose
-/// and name at its stored cap and made of a byte JSON escapes as `\u00XX`.
-/// The purpose of `heartwood_derive` and the label of
-/// `heartwood_rename_persona` are not character-checked, so this is a
-/// registry the firmware can hold, not only a hostile file.
-fn worst() -> Vec<PackedPersona> {
-    (0..64u8)
-        .map(|n| PackedPersona {
-            master_slot: n % 8,
-            index: u32::MAX,
-            pubkey: [n; 32],
-            purpose: "\u{1}".repeat(MAX_PURPOSE_LEN),
-            name: Some("\u{1}".repeat(MAX_NAME_LEN)),
-        })
-        .collect()
-}
-
-/// Stage every record of `stream` as the importer would: parse, bound,
-/// decode the key, push onto a list reserved at the declared count.
-fn stage(stream: &[u8], declared: usize) -> Vec<PackedPersona> {
-    let mut staged: Vec<PackedPersona> = Vec::new();
-    staged.try_reserve_exact(declared).unwrap();
-    let mut rest = stream;
-    while !rest.is_empty() {
-        let len = usize::from(u16::from_be_bytes([rest[1], rest[2]]));
-        let body = &rest[RECORD_HEADER..RECORD_HEADER + len];
-        rest = &rest[RECORD_HEADER + len..];
-        let p: PersonaIn = serde_json::from_slice(body).unwrap();
-        assert!(p.purpose.len() <= MAX_PURPOSE_LEN && p.name.as_deref().map_or(0, str::len) <= MAX_NAME_LEN);
-        let key: [u8; 32] = hex_decode(&p.pubkey).unwrap().try_into().unwrap();
-        staged.push(PackedPersona { master_slot: 0, index: p.index, pubkey: key, purpose: p.purpose, name: p.name });
-    }
-    staged
-}
-
-/// The check before the card: each staged persona re-derived under its
-/// identity and compared with the record's pubkey. Returns how many match.
-fn verify(staged: &[(u8, &PackedPersona)]) -> usize {
-    staged
+fn family_personas(m: u8) -> Vec<BackupPersona> {
+    let root = derive::persona_root(&master_secret(m), true).unwrap();
+    FAMILY_NAMES
         .iter()
-        .filter(|(m, p)| {
-            let root = derive::create_tree_root(&master_secret(*m)).unwrap();
-            derive::derive(&root, &p.purpose, p.index).map(|id| id.public_key == p.pubkey).unwrap_or(false)
+        .map(|(name, label)| {
+            let purpose = format!("nostr:persona:{name}");
+            let id = derive::derive(&root, &purpose, 0).unwrap();
+            BackupPersona { purpose, index: id.index, name: label.map(str::to_string), pubkey: hex_encode(&id.public_key) }
         })
-        .count()
+        .collect()
 }
 
-/// The registry as stored: chunks of 16, `count` entries in all.
-fn stored_chunks(entries: &[PackedPersona]) -> Vec<Vec<u8>> {
-    entries.chunks(CHUNK_CAPACITY).map(|c| encode_chunk(c).unwrap()).collect()
+/// `n` personas whose every string is `fill` repeated to its cap (`fill` one
+/// JSON escapes six-fold makes the longest record a writer makes; a plain
+/// one makes the one that stages to the largest share of its record).
+fn capped_personas(n: usize, fill: &str, salt: u8) -> Vec<BackupPersona> {
+    (0..n)
+        .map(|i| BackupPersona {
+            purpose: fill.repeat(MAX_PURPOSE_LEN),
+            index: u32::MAX,
+            name: Some(fill.repeat(MAX_NAME_LEN)),
+            pubkey: hex_encode(&key(i as u8, salt)),
+        })
+        .collect()
 }
 
-/// The apply's append: from the tail chunk on, each touched chunk read (an
-/// absent one is empty), cut at the old count, filled with the additions and
-/// encoded, one chunk at a time. The design's commit point (`pcnt`) is one
-/// byte and not modelled. Returns the encoded chunks it would write.
+/// `n` personas at the shortest record: purpose `x`, no label.
+fn minimal_personas(n: usize) -> Vec<BackupPersona> {
+    (0..n)
+        .map(|i| BackupPersona { purpose: "x".into(), index: 0, name: None, pubkey: hex_encode(&key(i as u8, 0x77)) })
+        .collect()
+}
+
+fn payload(identities: Vec<(Vec<BackupPersona>, u8)>) -> BackupPayload {
+    BackupPayload {
+        created_at: 0,
+        device_id: "cd".repeat(32),
+        masters: identities
+            .into_iter()
+            .enumerate()
+            .map(|(m, (personas, slots))| BackupMaster {
+                slot: m as u8,
+                label: format!("Identity {m}"),
+                mode: 1,
+                derivation_version: 1,
+                pubkey: hex_encode(&master_pubkey(m as u8)),
+                connection_slots: (0..slots).map(|i| slot(m as u8, i)).collect(),
+                personas: Some(PersonaList::Entries(personas)),
+            })
+            .collect(),
+        bridge_secret: String::new(),
+        note_inventory: None,
+        note_inventory_unreadable: 0,
+        persona_registry_unreadable: 0,
+    }
+}
+
+struct Staged {
+    name: &'static str,
+    bytes: u32,
+    personas: u16,
+    persona_bytes: usize,
+    peak: Cost,
+    held: usize,
+    admission: usize,
+    admission_v1: usize,
+}
+
+/// Stage `p` as a version 2 import, from BEGIN to `finish`, and measure it.
+fn stage(name: &'static str, p: &BackupPayload) -> (heartwood_common::backup::StagedImport, Staged) {
+    let (stream, manifest, personas) = import_stream_for(p, STREAM_VERSION_PERSONAS).unwrap();
+    let begin_frame = encode_import_begin_v2(&manifest, personas);
+    let chunks = chunk_ranges(&stream, usize::from(IMPORT_BUDGET));
+    let persona_bytes: usize =
+        records(&stream).map(Result::unwrap).filter(|r| r.0 == TAG_PERSONA).map(|r| RECORD_HEADER + r.1.len()).sum();
+    let ((staged, peak), held_bytes) = held(|| {
+        measure(|| {
+            let begin = decode_import_begin(&begin_frame).unwrap();
+            let mut stager = ImportStager::begin(begin, &Plenty).unwrap();
+            for (from, range) in &chunks {
+                stager.push_chunk(*from, &stream[range.clone()], &Plenty).unwrap();
+            }
+            stager.finish().unwrap()
+        })
+    });
+    let figures = Staged {
+        name,
+        bytes: manifest.bytes,
+        personas,
+        persona_bytes,
+        peak,
+        held: held_bytes,
+        admission: import_admission_bytes_for(manifest.bytes, personas),
+        admission_v1: import_admission_bytes(manifest.bytes),
+    };
+    (staged, figures)
+}
+
+/// The apply's append, modelled: from the tail chunk on, each touched chunk
+/// read (an absent one is empty), cut at the old count, filled and encoded,
+/// one chunk at a time. Returns the encoded chunk lengths it would write.
 fn append(stored: &[Vec<u8>], count: usize, additions: &[PackedPersona]) -> Vec<usize> {
     let mut written = Vec::new();
     let mut next = 0usize;
@@ -268,98 +281,139 @@ fn append(stored: &[Vec<u8>], count: usize, additions: &[PackedPersona]) -> Vec<
             next += 1;
             at += 1;
         }
-        let encoded = encode_chunk(&entries).unwrap();
-        written.push(encoded.len());
+        written.push(encode_chunk(&entries).unwrap().len());
     }
     written
 }
 
 #[test]
 fn persona_registry_backup_costs() {
-    let family = family();
-    let all: Vec<PackedPersona> = family.iter().flat_map(|(_, p)| p.iter().cloned()).collect();
-    assert_eq!(all.len(), 15);
-    let worst = worst();
-    assert_eq!(worst.len(), usize::from(MAX_CHUNKS) * CHUNK_CAPACITY);
-
-    // ---- sizes ----
-    let mut stream = Vec::new();
-    let mut record_lens = Vec::new();
-    for p in &all {
-        let before = stream.len();
-        write_record(p, &mut stream);
-        record_lens.push(stream.len() - before);
-    }
-    let family_p_bytes = stream.len();
-    // `"personas":5,` in each identity's `M`.
-    let m_delta = r#","personas":5"#.len();
-    let family_delta = family_p_bytes + 3 * m_delta;
-    let mut worst_one = Vec::new();
-    write_record(&worst[0], &mut worst_one);
-    let worst_floor = RECORD_HEADER
-        + json_string_len(&worst[0].purpose)
-        + json_string_len(worst[0].name.as_deref().unwrap())
-        + 64;
-    assert!(worst_one.len() >= worst_floor, "the escaped floor is a floor");
-    assert!(worst_one.len() <= usize::from(IMPORT_BUDGET), "a worst-case P record fits one import chunk");
-    assert!(worst_one.len() <= MAX_RECORD);
-    // A whole identity's registry as one record instead, at its worst.
-    let per_identity_worst = 2 + 64 * (worst_one.len() - RECORD_HEADER + 1) + RECORD_HEADER;
-    let mut worst_stream = Vec::new();
-    for p in &worst {
-        write_record(p, &mut worst_stream);
-    }
-
-    // ---- export: one record at a time through one scratch buffer ----
-    let (_, export_typical) = measure(|| {
-        let mut scratch: Vec<u8> = Vec::new();
-        let mut total = 0;
-        for p in &all {
-            total += write_record_into_scratch(p, &mut scratch);
+    // ---- the import: staged peak against admission ----
+    let family = payload((0..3).map(|m| (family_personas(m), [17, 17, 16][m as usize])).collect());
+    let cases = [
+        ("family: 3 ids, 17/17/16 slots, 15 personas", family.clone()),
+        ("family personas, no slots", payload((0..3).map(|m| (family_personas(m), 0)).collect())),
+        ("64 minimal personas", payload(vec![(minimal_personas(64), 0)])),
+        ("64 at the caps, plain", payload(vec![(capped_personas(64, "p", 0x31), 0)])),
+        ("64 at the caps, escaped", payload(vec![(capped_personas(64, "\u{1}", 0x32), 0)])),
+        ("64 plain caps + 32 slots", payload(vec![(capped_personas(64, "p", 0x33), 32)])),
+        ("32 slots, no personas", payload(vec![(Vec::new(), 32)])),
+    ];
+    println!("\nStream version 2 import, staged from BEGIN to finish (host 64-bit)");
+    println!("| Case | Stream bytes | P records (bytes) | Staging peak / largest | Held to the card | Admission v2 | v1 formula |");
+    println!("| --- | ---: | ---: | ---: | ---: | ---: | ---: |");
+    let mut family_staged = None;
+    for (name, p) in &cases {
+        let (staged, f) = stage(name, p);
+        println!(
+            "| {} | {} | {} ({}) | {} / {} | {} | {} | {} |",
+            f.name, f.bytes, f.personas, f.persona_bytes, f.peak.peak, f.peak.largest, f.held, f.admission, f.admission_v1
+        );
+        assert!(f.peak.peak <= f.admission, "{}: staging peak {} over admission {}", f.name, f.peak.peak, f.admission);
+        // The largest block is a list reserved at its declared count (a
+        // table of 32 pairings, or 64 personas), never a record's parse.
+        let lists = (32 * core::mem::size_of::<ConnectSlot>()).max(64 * core::mem::size_of::<StagedPersona>());
+        assert!(f.peak.largest <= lists.max(2 * MAX_PERSONA_RECORD), "{}: largest block {}", f.name, f.peak.largest);
+        if f.personas == 0 {
+            assert_eq!(f.admission, f.admission_v1, "no personas: version 1's admission");
         }
-        total
-    });
-    let (_, export_worst) = measure(|| {
-        let mut scratch: Vec<u8> = Vec::new();
-        let mut total = 0;
-        for p in &worst {
-            total += write_record_into_scratch(p, &mut scratch);
+        if *name == "family: 3 ids, 17/17/16 slots, 15 personas" {
+            family_staged = Some(staged);
         }
-        total
-    });
-
-    // ---- import: staged personas, held until the apply ----
-    let mut per_master_streams = Vec::new();
-    for (_, personas) in &family {
-        let mut s = Vec::new();
-        for p in personas {
-            write_record(p, &mut s);
-        }
-        per_master_streams.push(s);
     }
-    let ((staged_family, stage_cost), staged_family_held) = held(|| {
-        measure(|| per_master_streams.iter().map(|s| stage(s, 5)).collect::<Vec<_>>())
-    });
-    let ((staged_worst, stage_worst_cost), staged_worst_held) =
-        held(|| measure(|| stage(&worst_stream, worst.len())));
-    assert_eq!(staged_worst.len(), 64);
+    // The flagged risk, measured: personas staged to their full share of a
+    // record would not have fitted version 1's formula on its own.
+    let (_, plain) = stage("plain", &payload(vec![(capped_personas(64, "p", 0x34), 0)]));
+    let persona_share = (plain.held as f64) / (plain.persona_bytes as f64);
+    println!("Staged persona heap per P record byte (plain caps): {persona_share:.2}");
+    assert!(persona_share > 0.5, "personas stage to more than half their records");
 
-    // ---- the check before the card ----
-    let pairs: Vec<(u8, &PackedPersona)> = staged_family
-        .iter()
-        .enumerate()
-        .flat_map(|(m, list)| list.iter().map(move |p| (m as u8, p)))
+    // ---- the check before the card, with the real derivation ----
+    let staged = family_staged.unwrap();
+    let device: Vec<(u8, [u8; 32])> = (0..3).map(|m| (m, master_pubkey(m))).collect();
+    let ((), check) = measure(|| {
+        let mut plan = plan_restore(staged, &device).unwrap();
+        let derives = |slot: u8, p: &StagedPersona| {
+            let root = derive::persona_root(&master_secret(slot), true).unwrap();
+            derive::derives_to(&root, &p.purpose, p.index, &p.pubkey)
+        };
+        plan.check_personas(derives, |_| false, 64).unwrap();
+        assert_eq!(plan.additions.len(), 15);
+    });
+
+    // ---- refusals ----
+    // An over-long P record is refused before it is parsed or asked for.
+    let mut long = family.clone();
+    if let Some(PersonaList::Entries(list)) = long.masters[0].personas.as_mut() {
+        list[0].purpose = "q".repeat(MAX_PURPOSE_LEN + 1);
+    }
+    let (stream, manifest, personas) = {
+        // Written by hand: the host's writer only writes what a board reads.
+        let mut ok = family.clone();
+        ok.masters.truncate(1);
+        import_stream_for(&ok, STREAM_VERSION_PERSONAS).unwrap()
+    };
+    let begin_frame = encode_import_begin_v2(&manifest, personas);
+    // Records H and M, then a P made too long by padding, built beforehand.
+    let mut chunk = Vec::new();
+    let mut recs = records(&stream);
+    for _ in 0..2 {
+        let (tag, body) = recs.next().unwrap().unwrap();
+        heartwood_common::backup_stream::push_record(&mut chunk, tag, body);
+    }
+    let pad = format!(r#"{{"purpose":"x","index":0,"pubkey":"{}","pad":"{}"}}"#, "ab".repeat(32), " ".repeat(MAX_PERSONA_RECORD));
+    heartwood_common::backup_stream::push_record(&mut chunk, TAG_PERSONA, pad.as_bytes());
+    let (refused, refusal) = measure(|| {
+        let mut stager = ImportStager::begin(decode_import_begin(&begin_frame).unwrap(), &Plenty).unwrap();
+        stager.push_chunk(0, &chunk, &Plenty).map(|_| ())
+    });
+    assert!(refused.is_err());
+
+    // A one-frame import of a file carrying personas: they are skipped
+    // unread, so the staging costs what the file without them costs.
+    let one_frame_with = serde_json::to_vec(&family).unwrap();
+    let (one_frame_plain, _) = family.without_personas();
+    let one_frame_without = serde_json::to_vec(&one_frame_plain).unwrap();
+    let (with, with_cost) = measure(|| stage_one_frame_import(&one_frame_with).map(|s| s.masters.len()));
+    let (without, without_cost) = measure(|| stage_one_frame_import(&one_frame_without).map(|s| s.masters.len()));
+    assert_eq!(with.unwrap(), without.unwrap());
+    // serde_json skips a nested value with a small stack of its own (its
+    // `scratch`, 8 bytes at first, reused): that is all the lists cost.
+    assert!(
+        with_cost.peak <= without_cost.peak + 64,
+        "a one-frame import allocates nothing for personas: {} vs {}",
+        with_cost.peak,
+        without_cost.peak
+    );
+    let mut many = family.clone();
+    for m in &mut many.masters {
+        m.personas = Some(PersonaList::Entries(capped_personas(64, "\u{1}", 0x35)));
+    }
+    let one_frame_many = serde_json::to_vec(&many).unwrap();
+    let (_, many_cost) = measure(|| stage_one_frame_import(&one_frame_many).map(|s| s.masters.len()));
+    assert_eq!(many_cost.peak, with_cost.peak, "the lists' size changes nothing");
+
+    // ---- the apply, modelled: append onto the registry as stored ----
+    let all: Vec<PackedPersona> = (0..3u8)
+        .flat_map(|m| {
+            family_personas(m).into_iter().map(move |p| PackedPersona {
+                master_slot: m,
+                index: p.index,
+                pubkey: heartwood_common::hex::hex_decode(&p.pubkey).unwrap().try_into().unwrap(),
+                purpose: p.purpose,
+                name: p.name,
+            })
+        })
         .collect();
-    let (matched, verify_cost) = measure(|| verify(&pairs));
-    assert_eq!(matched, 15, "every family persona re-derives to its check value");
-    // A wrong identity (as after a re-provision in another mode) fails it.
-    let wrong: Vec<(u8, &PackedPersona)> = pairs.iter().map(|(m, p)| ((m + 1) % 3, *p)).collect();
-    assert_eq!(verify(&wrong), 0);
-
-    // ---- apply: append onto the registry as stored ----
-    let empty: Vec<Vec<u8>> = Vec::new();
-    let (written_empty, apply_empty) = measure(|| append(&empty, 0, &all));
-    // 49 already registered (other personas), so the 15 cross into chunk 3.
+    let worst: Vec<PackedPersona> = (0..64u8)
+        .map(|n| PackedPersona {
+            master_slot: n % 8,
+            index: u32::MAX,
+            pubkey: [n; 32],
+            purpose: "\u{1}".repeat(MAX_PURPOSE_LEN),
+            name: Some("\u{1}".repeat(MAX_NAME_LEN)),
+        })
+        .collect();
     let existing: Vec<PackedPersona> = (0..49u8)
         .map(|n| PackedPersona {
             master_slot: 0,
@@ -369,43 +423,26 @@ fn persona_registry_backup_costs() {
             name: None,
         })
         .collect();
-    let stored_49 = stored_chunks(&existing);
+    let stored_49: Vec<Vec<u8>> = existing.chunks(CHUNK_CAPACITY).map(|c| encode_chunk(c).unwrap()).collect();
     let (written_49, apply_49) = measure(|| append(&stored_49, 49, &all));
-    let (written_worst, apply_worst) = measure(|| append(&empty, 0, &worst));
+    let (written_worst, apply_worst) = measure(|| append(&[], 0, &worst));
 
-    // ---- the in-RAM registry the apply grows ----
-    let (ram_family, ram_family_held) = held(|| all.clone());
-    let (ram_worst, ram_worst_held) = held(|| worst.clone());
-
-    println!("\nPersona registry in a backup (modelled; host 64-bit; additive to backup_memory.rs)");
-    println!("| Figure | Family (3 identities, 15 personas) | Worst (64, every string at its cap) |");
-    println!("| --- | ---: | ---: |");
+    println!("Check before the card (plan + re-derive 15), peak / largest: {} / {}", check.peak, check.largest);
+    println!("Over-long P record refused after H and M, peak: {}", refusal.peak);
     println!(
-        "| P record bytes (min / max) | {} / {} | {} |",
-        record_lens.iter().min().unwrap(),
-        record_lens.iter().max().unwrap(),
-        worst_one.len()
+        "One-frame import of the family file, without / with 15 / with 192 escaped personas, peak: {} / {} / {}",
+        without_cost.peak, with_cost.peak, many_cost.peak
     );
-    println!("| Stream bytes added (P records + M counts) | {} | {} |", family_delta, worst_stream.len() + 8 * m_delta);
-    println!("| Export: record through scratch, peak / largest | {} / {} | {} / {} |", export_typical.peak, export_typical.largest, export_worst.peak, export_worst.largest);
-    println!("| Import: staging peak / largest | {} / {} | {} / {} |", stage_cost.peak, stage_cost.largest, stage_worst_cost.peak, stage_worst_cost.largest);
-    println!("| Import: staged personas held to the apply | {} | {} |", staged_family_held, staged_worst_held);
-    println!("| Check before the card (re-derive all), peak / largest | {} / {} | - |", verify_cost.peak, verify_cost.largest);
-    println!(
-        "| Apply onto an empty registry, peak / largest (chunks written: bytes) | {} / {} ({:?}) | {} / {} ({:?}) |",
-        apply_empty.peak, apply_empty.largest, written_empty, apply_worst.peak, apply_worst.largest, written_worst
-    );
-    println!("| Apply onto 49 registered, peak / largest (chunks written: bytes) | {} / {} ({:?}) | - |", apply_49.peak, apply_49.largest, written_49);
-    println!("| In-RAM registry growth | {} | {} |", ram_family_held, ram_worst_held);
-    println!("| One identity's registry as ONE record, worst bytes | - | {} (MAX_RECORD {}) |", per_identity_worst, MAX_RECORD);
-    println!("| Worst P record escaped floor | - | {} (import budget {}) |", worst_floor, IMPORT_BUDGET);
+    println!("Apply (model) onto 49 registered, peak / largest: {} / {} ({written_49:?})", apply_49.peak, apply_49.largest);
+    println!("Apply (model) of 64 worst, peak / largest: {} / {} ({written_worst:?})", apply_worst.peak, apply_worst.largest);
 
-    // Loose ceilings, so a change to the codec that moves these is noticed.
-    assert!(family_delta < 3_000, "family stream delta {family_delta}");
-    assert!(export_worst.peak < 4_096, "export record scratch {}", export_worst.peak);
-    assert!(staged_family_held < 4_096, "family staging {staged_family_held}");
-    assert!(staged_worst_held < 24_576, "worst staging {staged_worst_held}");
+    // Loose ceilings, so a change that moves these is noticed.
+    assert!(check.peak < 8_192, "check {}", check.peak);
+    // Identity 0's table (17 pairings) and personas (5) reserved at their
+    // declared counts, then the long record refused unparsed.
+    let reserved = 17 * core::mem::size_of::<ConnectSlot>() + 5 * core::mem::size_of::<StagedPersona>();
+    assert!(refusal.peak < reserved + 1_024, "refusal {} against {reserved} reserved", refusal.peak);
     assert!(apply_worst.peak < 16_384, "worst apply {}", apply_worst.peak);
     assert!(apply_49.largest <= 4_096, "one chunk at a time {}", apply_49.largest);
-    drop((ram_family, ram_worst, staged_family, staged_worst));
+    drop(long);
 }

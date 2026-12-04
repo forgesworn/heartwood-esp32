@@ -4270,54 +4270,128 @@ fn the_boot_trim_leaves_intact_chunks_past_a_damaged_one() {
     }
 }
 
-/// A rollback clears only the chunks the restore wrote (review, second
-/// round): over a board whose `pcnt` is gone (an erase-first rewrite cut)
-/// with personas registered the ordinary way, a restore that fails at its
-/// first count write, its first chunk or its second leaves every chunk it
-/// did not write byte for byte. Like `add`, a restore over a missing count
-/// starts chunk 0 afresh, so a chunk 0 it wrote is its own to clear.
+fn chunks(nvs: &EspNvs<NvsDefault>) -> Vec<Option<Vec<u8>>> {
+    (0..heartwood_common::persona_pack::MAX_CHUNKS).map(|c| nvs.backend.get(&format!("pc{c}"))).collect()
+}
+
+/// A restore onto a registry holding data past its count is refused before
+/// the card and, should one reach the hold, writes nothing (review, third
+/// round): the cursor would start such a chunk afresh, and a rollback would
+/// remove it. Two ways a board gets there with personas made the ordinary
+/// way: `pcnt` lost to an erase-first rewrite cut or failed, and
+/// `reconcile_count` lowering the count over a damaged chunk. Every chunk
+/// stays byte for byte, for a raw-dump recovery, across boots.
 #[test]
-fn a_rollback_clears_only_the_chunks_it_wrote() {
-    // pc0 full, pc1 partly: 14 additions from entry 0 write pc0 alone, 20
-    // write pc0 and pc1.
-    for (key, kind, adding, untouched) in [
-        ("pcnt", FaultKind::WriteFailBeforeCommit, 20, &[0u8, 1][..]),
-        ("pcnt", FaultKind::WriteCommitsWithError, 20, &[0, 1][..]),
-        ("pc0", FaultKind::WriteFailBeforeCommit, 20, &[0, 1][..]),
-        ("pc1", FaultKind::WriteFailBeforeCommit, 20, &[1][..]),
-        ("pc1", FaultKind::WriteFailBeforeCommit, 14, &[1][..]),
-    ] {
-        let (mut nvs, _engine, _) = three_saved_tables(1);
-        seed_registry(&mut nvs, Base::Entries(personas::MAX_PERSONAS - 2));
-        let before: Vec<Option<Vec<u8>>> = (0..4).map(|c| nvs.backend.get(&format!("pc{c}"))).collect();
-        assert!(before[1].is_some());
+fn a_restore_over_data_past_the_count_is_refused_and_writes_nothing() {
+    // `pcnt` gone over 30 entries (pc0 full, pc1 partly): the reviewer's case.
+    let lose_count = |nvs: &mut EspNvs<NvsDefault>| {
         nvs.remove("pcnt").unwrap();
-        let additions = persona_additions(&vec![0; adding]);
-        nvs.backend.fail_once(NvsOp::SetBlob, key, kind);
-        let outcome = personas::restore_with(&mut nvs, &additions, |_| Ok::<_, ()>(()));
-        let why = format!("{key} {kind:?} adding {adding}");
-        if adding == 14 {
-            // pc1 is never reached, so its fault never fires: applied.
-            assert_eq!(outcome, RegistryRestore::Applied(()), "{why}");
-        } else {
-            assert!(matches!(outcome, RegistryRestore::RegistryFailed { .. }), "{why}: {outcome:?}");
-        }
-        for &c in untouched {
-            assert_eq!(nvs.backend.get(&format!("pc{c}")), before[usize::from(c)], "{why}: pc{c} changed");
-        }
-        for boot in 0..2 {
-            let _ = boot_tolerant(&mut nvs);
-            for &c in untouched {
-                assert_eq!(nvs.backend.get(&format!("pc{c}")), before[usize::from(c)], "{why} boot {boot}: pc{c} changed");
+    };
+    // pc1 damaged under a full registry: reconcile lowers the count to 16,
+    // with pc1's bytes still there.
+    let damage_pc1 = |nvs: &mut EspNvs<NvsDefault>| {
+        nvs.backend.seed("pc1", &[0xff, 0x00, 0x13]);
+        let _ = boot_tolerant(nvs);
+        assert_eq!(personas::load_all(nvs).len(), 16);
+    };
+    // pc0 damaged: reconcile lowers the count to 0, pc1 intact past it.
+    let damage_pc0 = |nvs: &mut EspNvs<NvsDefault>| {
+        nvs.backend.seed("pc0", &[0xff, 0x00, 0x13]);
+        let _ = boot_tolerant(nvs);
+        assert!(personas::load_all(nvs).is_empty());
+    };
+    let cases: [(&str, u8, &dyn Fn(&mut EspNvs<NvsDefault>)); 3] = [
+        ("no pcnt", personas::MAX_PERSONAS - 2, &lose_count),
+        ("pc1 damaged", personas::MAX_PERSONAS, &damage_pc1),
+        ("pc0 damaged", personas::MAX_PERSONAS, &damage_pc0),
+    ];
+    for (why, held, damage) in cases {
+        for adding in [2usize, 18] {
+            let (mut nvs, mut engine, old_tables) = three_saved_tables(2);
+            seed_registry(&mut nvs, Base::Entries(held));
+            damage(&mut nvs);
+            let before = chunks(&nvs);
+            let additions = persona_additions(&vec![0; adding]);
+            let why = format!("{why}, adding {adding}");
+            assert_eq!(
+                personas::restore_room(&nvs, &additions, 0),
+                Err(personas::RESTORE_NEEDS_REPAIR),
+                "{why}: refused before the card"
+            );
+            // Should a restore reach the hold anyway, with a table apply
+            // that fails: nothing written, and the answer is clean.
+            nvs.backend.take_log();
+            let plan = restore_plan(&[3, 3, 3], &[0, 1, 2]);
+            nvs.backend.fail_once(NvsOp::SetBlob, "connslots_1", FaultKind::WriteFailBeforeCommit);
+            let mut ran = false;
+            let outcome = personas::restore_with(&mut nvs, &additions, |nvs| {
+                ran = true;
+                apply_tables(&mut engine, plan)(nvs)
+            });
+            assert!(!ran, "{why}: the tables ran");
+            assert_eq!(outcome, RegistryRestore::RegistryFailed { clean: true }, "{why}");
+            assert!(nvs.backend.take_log().iter().all(|(_, op)| *op != NvsOp::SetBlob && *op != NvsOp::Remove), "{why}: wrote");
+            assert_eq!(chunks(&nvs), before, "{why}: a chunk changed");
+            for boot in 0..2 {
+                let _ = boot_tolerant(&mut nvs);
+                assert_eq!(chunks(&nvs), before, "{why} boot {boot}: a chunk changed");
+            }
+            let reloaded = reload_three(&mut nvs);
+            for m in 0..3u8 {
+                assert!(tables_identical(reloaded.list_slots(m), &old_tables[usize::from(m)]), "{why} master {m}");
             }
         }
+    }
+    // A normal board, partly full, with nothing past its count, is not
+    // refused, and neither is one with no registry at all.
+    for base in [Base::NoCount, Base::Empty, Base::Entries(14), Base::Entries(16)] {
+        let (mut nvs, _engine, _) = three_saved_tables(1);
+        let held = seed_registry(&mut nvs, base);
+        let additions = persona_additions(&[0, 1, 2]);
+        assert!(personas::restore_room(&nvs, &additions, 0).is_ok(), "{base:?}");
+        assert_eq!(personas::restore_with(&mut nvs, &additions, |_| Ok::<_, ()>(())), RegistryRestore::Applied(()), "{base:?}");
+        let mut want = held;
+        want.extend(added_entries(&additions));
+        assert_eq!(full(&boot_registry(&mut nvs)), want, "{base:?}");
+    }
+}
+
+/// A rollback clears only the chunks the restore wrote: a fault at each
+/// write of a restore that spans pc0's tail and pc1 leaves, after a boot,
+/// pc0 byte for byte as it was (cut back to the same entries) and no chunk
+/// past the count behind, whatever it reached, including a write that
+/// reported failure but landed.
+#[test]
+fn a_rollback_clears_only_the_chunks_it_wrote() {
+    for (key, kind) in [
+        ("pc0", FaultKind::WriteFailBeforeCommit),
+        ("pc0", FaultKind::WriteCommitsWithError),
+        ("pc1", FaultKind::WriteFailBeforeCommit),
+        ("pc1", FaultKind::WriteCommitsWithError),
+        ("pcnt", FaultKind::WriteFailBeforeCommit),
+    ] {
+        let (mut nvs, _engine, _) = three_saved_tables(1);
+        let held = seed_registry(&mut nvs, Base::Entries(10));
+        let before = chunks(&nvs);
+        assert!(before[1].is_none());
+        let additions = persona_additions(&vec![0; 20]);
+        nvs.backend.fail_once(NvsOp::SetBlob, key, kind);
+        let outcome = personas::restore_with(&mut nvs, &additions, |_| Ok::<_, ()>(()));
+        let why = format!("{key} {kind:?}");
+        assert_eq!(outcome, RegistryRestore::RegistryFailed { clean: true }, "{why}");
+        // A write that failed blocks its key until the next boot, so the
+        // clear of that one chunk may wait for the boot trim.
+        assert_eq!(full(&boot_registry(&mut nvs)), held, "{why}");
+        let now = chunks(&nvs);
+        assert_eq!(now, before, "{why}: not as it was");
     }
 }
 
 /// The boot trim leaves a cut restore's chunk wholly past the count on
-/// flash. Ordinary adds across it, up to the cap, and a later restore across
-/// it, both load exactly what they should: the stale chunk never shrinks
-/// the room or shows through.
+/// flash. Ordinary adds grow over it, up to the cap, and load exactly what
+/// they should; a restore is refused while it is there (it cannot be told
+/// from an owner's chunk under a lost count) and allowed once adds have
+/// grown the count over it.
 #[test]
 fn a_stale_chunk_past_the_count_is_never_in_the_way() {
     let additions = persona_additions(&[0, 1, 2, 0, 1, 2, 0]);
@@ -4331,29 +4405,68 @@ fn a_stale_chunk_past_the_count_is_never_in_the_way() {
         assert!(nvs.backend.contains("pc1"), "the cut left pc1 past the count");
         held
     };
+    let after = |i: u8| -> Entry {
+        (1u8, format!("nostr:persona:after-{i}"), u32::from(i), Some(format!("after {i}")), persona_key(0xa0 + i))
+    };
+    let add = |nvs: &mut EspNvs<NvsDefault>, e: &Entry| {
+        personas::add(nvs, e.0, &e.1, e.2, e.3.as_deref(), &e.4, Drop).unwrap();
+    };
     // Adds across the boundary, to the cap.
     let (mut nvs, _engine, _) = three_saved_tables(1);
     let mut want = leftovers(&mut nvs);
     for i in 14..personas::MAX_PERSONAS {
-        let entry = (1u8, format!("nostr:persona:after-{i}"), u32::from(i), Some(format!("after {i}")), persona_key(0xa0 + i));
-        personas::add(&mut nvs, entry.0, &entry.1, entry.2, entry.3.as_deref(), &entry.4, Drop).unwrap();
-        want.push(entry);
+        let e = after(i);
+        add(&mut nvs, &e);
+        want.push(e);
     }
     assert_eq!(full(&boot_registry(&mut nvs)), want, "adds over a stale chunk");
-    // A restore across the boundary.
+    // A restore: refused while the stale chunk is past the count, allowed
+    // once two adds have taken the count into it.
     let (mut nvs, _engine, _) = three_saved_tables(1);
-    let held = leftovers(&mut nvs);
-    let later = persona_additions(&[2, 2, 2, 2]);
-    let later: Vec<(u8, StagedPersona)> =
-        later.into_iter().map(|(m, mut p)| {
+    let mut want = leftovers(&mut nvs);
+    let later: Vec<(u8, StagedPersona)> = persona_additions(&[2, 2, 2, 2])
+        .into_iter()
+        .map(|(m, mut p)| {
             p.pubkey[0] ^= 0x55;
             (m, p)
-        }).collect();
+        })
+        .collect();
+    assert_eq!(personas::restore_room(&nvs, &later, 0), Err(personas::RESTORE_NEEDS_REPAIR));
+    for i in 14..17 {
+        let e = after(i);
+        add(&mut nvs, &e);
+        want.push(e);
+    }
     assert!(personas::restore_room(&nvs, &later, 0).is_ok());
     assert_eq!(personas::restore_with(&mut nvs, &later, |_| Ok::<_, ()>(())), RegistryRestore::Applied(()));
-    let mut want = held;
     want.extend(added_entries(&later));
-    assert_eq!(full(&boot_registry(&mut nvs)), want, "a restore over a stale chunk");
+    assert_eq!(full(&boot_registry(&mut nvs)), want, "a restore once the count is past the stale chunk");
+}
+
+/// The room check plans the `pcnt` = 0 write a board with no count gets
+/// first: with headroom for the chunks and one count write only, it refuses
+/// rather than let the hold run out of room part-way.
+#[test]
+fn the_room_check_counts_the_first_count_write_on_a_board_with_none() {
+    let additions = persona_additions(&[0, 1, 2]);
+    let fits = |seed: fn(&mut EspNvs<NvsDefault>)| {
+        (0..200)
+            .find(|h| {
+                let (mut nvs, _, _) = three_saved_tables(1);
+                seed(&mut nvs);
+                nvs.backend.limit_headroom(*h);
+                personas::restore_room(&nvs, &additions, 0).is_ok()
+            })
+            .expect("some headroom fits")
+    };
+    let none = fits(|_| {});
+    let empty = fits(|nvs| nvs.backend.seed("pcnt", &[0]));
+    assert!(none >= empty, "no count needs no less room than pcnt = 0 ({none} against {empty})");
+    // At the headroom the check passes, the hold writes it all.
+    let (mut nvs, _, _) = three_saved_tables(1);
+    nvs.backend.limit_headroom(none);
+    assert_eq!(personas::restore_with(&mut nvs, &additions, |_| Ok::<_, ()>(())), RegistryRestore::Applied(()));
+    assert_eq!(full(&boot_registry(&mut nvs)), added_entries(&additions));
 }
 
 /// Personas alone: the registry commits and `then` writes nothing.

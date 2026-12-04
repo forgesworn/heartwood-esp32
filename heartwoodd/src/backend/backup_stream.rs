@@ -336,7 +336,9 @@ pub(crate) fn import_refusal_words(code: u8) -> String {
         c if c == ImportRefusal::PersonaMismatch as u8 => {
             "backup holds a persona this board's identity does not derive; restore without personas"
         }
-        c if c == ImportRefusal::PersonaRoom as u8 => "board has no room for the backup's personas; restore without personas",
+        c if c == ImportRefusal::PersonaRoom as u8 => {
+            "board has no room for the backup's personas, or its persona storage needs repair; restore without personas"
+        }
         other => return format!("restore refused (code {other})"),
     };
     words.to_string()

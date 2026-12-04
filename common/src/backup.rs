@@ -1257,8 +1257,10 @@ pub enum ImportRefusal {
     /// nothing was changed. A host offers the restore without personas.
     PersonaMismatch = 12,
     /// The registry (its cap or the flash) cannot take the personas the
-    /// restore adds. Refused before the card (it reveals only counts);
-    /// nothing was changed. A host offers the restore without personas, so a
+    /// restore adds, or holds data past its count that a restore would
+    /// start afresh (it needs repair; the bytes are kept for a raw-dump
+    /// recovery). Refused before the card (it reveals only counts and which
+    /// keys exist); nothing was changed. A host offers the restore without personas, so a
     /// backup from a larger board still restores its pairings.
     PersonaRoom = 13,
 }

@@ -497,6 +497,27 @@ fn restore_base(nvs: &EspNvs<NvsDefault>) -> Result<(u8, bool), &'static str> {
     Ok((0, false))
 }
 
+/// Refusal when the registry holds data a restore would start afresh.
+pub const RESTORE_NEEDS_REPAIR: &str = "the persona registry holds entries past its count and needs repair first";
+
+/// Whether any chunk wholly past `base` (the count, or 0 with no `pcnt`)
+/// holds data. A restore starts such a chunk afresh without reading it, so
+/// one that holds data is refused: it may be personas made the ordinary
+/// way under a count that an erase-first rewrite lost or `reconcile_count`
+/// lowered over a damaged chunk, and the bytes are kept for a raw-dump
+/// recovery. Looks only at which keys exist. (A cut restore's leftovers
+/// look the same and are refused too, until an ordinary `add` grows the
+/// count over them.)
+fn data_past_count(nvs: &EspNvs<NvsDefault>, base: u8) -> Result<bool, &'static str> {
+    let first_fresh = chunk_index(base) + u8::from(chunk_offset(base) > 0);
+    for chunk in first_fresh..heartwood_common::persona_pack::MAX_CHUNKS {
+        if blob_present(nvs, &chunk_key(chunk))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn packed(master_slot: u8, p: &heartwood_common::backup::StagedPersona) -> PackedPersona {
     PackedPersona {
         master_slot,
@@ -554,8 +575,9 @@ impl BatchCursor {
 /// `pcnt`) passes the growth gate in turn with the hot-blob floor raised to
 /// `table_floor`, the largest pairing record the restore writes next, so the
 /// personas cannot take the room its tables need (`nvs::growth_run_over`).
-/// Avatars are not counted as room. Read-only. `Err` is a refusal before the
-/// card (code 13).
+/// Avatars are not counted as room. A registry holding data past its count
+/// ([`data_past_count`]) is refused too ([`RESTORE_NEEDS_REPAIR`]). Read-only.
+/// `Err` is a refusal before the card (code 13).
 pub fn restore_room(
     nvs: &EspNvs<NvsDefault>,
     additions: &[(u8, heartwood_common::backup::StagedPersona)],
@@ -564,19 +586,27 @@ pub fn restore_room(
     if additions.is_empty() {
         return Ok(());
     }
-    let (base, _) = restore_base(nvs)?;
+    let (base, had_count) = restore_base(nvs)?;
+    if data_past_count(nvs, base)? {
+        return Err(RESTORE_NEEDS_REPAIR);
+    }
     if usize::from(base) + additions.len() > usize::from(MAX_PERSONAS) {
         return Err(RESTORE_TOO_MANY);
     }
     let mut steps = Vec::new();
+    let count_len = nvs.blob_len(COUNT_KEY).map_err(|_| "failed to inspect persona state")?;
+    // With no count, `restore_with` writes `pcnt` = 0 first, then the
+    // chunks, then the count over it in place.
+    if !had_count {
+        steps.push((count_len, 1));
+    }
     let mut cursor = BatchCursor::new(base);
     while let Some((chunk, entries)) = cursor.next_chunk(nvs, additions)? {
         let new_len = encode_chunk(&entries)?.len();
         let old_len = nvs.blob_len(&chunk_key(chunk)).map_err(|_| "failed to inspect persona state")?;
         steps.push((old_len, new_len));
     }
-    let count_len = nvs.blob_len(COUNT_KEY).map_err(|_| "failed to inspect persona state")?;
-    steps.push((count_len, 1));
+    steps.push((if had_count { count_len } else { Some(1) }, 1));
     if crate::nvs::growth_run_over(nvs, table_floor, &steps) < steps.len() {
         return Err(STORAGE_FULL);
     }
@@ -650,6 +680,16 @@ pub fn restore_with<T, E: TableRollback>(
     let Some(total) = u8::try_from(usize::from(base) + additions.len()).ok().filter(|t| *t <= MAX_PERSONAS) else {
         return RegistryRestore::RegistryFailed { clean: true };
     };
+    // Every chunk the cursor starts afresh is empty before the restore
+    // (refused before the card otherwise, `restore_room`), so a rollback's
+    // `clear_restored` only ever removes chunks this restore created.
+    match data_past_count(nvs, base) {
+        Ok(false) => {}
+        Ok(true) | Err(_) => {
+            log::error!("persona restore: {RESTORE_NEEDS_REPAIR}; nothing written");
+            return RegistryRestore::RegistryFailed { clean: true };
+        }
+    }
     if !had_count {
         // A count of 0 reads as no count everywhere, so this changes nothing
         // the board serves, and a cut on either side of it is clean.
@@ -722,7 +762,9 @@ fn put_count_back(nvs: &mut EspNvs<NvsDefault>, base: u8, wrote: Option<u8>, had
 /// Clear what a rolled-back restore wrote, chunks `chunk_index(base)` to
 /// `wrote`: the first cut back to `base` (in place), each later one
 /// removed. Only ever after the count is verified at `base`, so none of it
-/// is loaded.
+/// is loaded. A chunk removed here held nothing before the restore began
+/// (`restore_with` refuses a registry with data past its count), so no
+/// data that was on the board is ever removed.
 fn clear_restored(nvs: &mut EspNvs<NvsDefault>, base: u8, wrote: Option<u8>) -> Result<(), &'static str> {
     let Some(last) = wrote else {
         return Ok(());

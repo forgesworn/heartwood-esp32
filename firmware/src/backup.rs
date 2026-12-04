@@ -680,24 +680,29 @@ fn verify_staged_personas(
     plan: &heartwood_common::backup::RestorePlan,
     loaded_masters: &[LoadedMaster],
 ) -> Result<(), ImportRefusal> {
-    // At most one root per loaded identity (eight on any board).
-    let mut roots: Vec<(u8, Option<heartwood_common::types::TreeRoot>)> = Vec::new();
+    let root_of = |device_slot: u8| {
+        loaded_masters
+            .iter()
+            .find(|m| m.slot == device_slot && !m.locked)
+            .and_then(|m| heartwood_common::derive::persona_root(&m.secret, m.mode.is_tree()).ok())
+    };
+    let derives = |root: Option<&heartwood_common::types::TreeRoot>, persona: &heartwood_common::backup::StagedPersona| {
+        root.is_some_and(|root| heartwood_common::derive::derives_to(root, &persona.purpose, persona.index, &persona.pubkey))
+    };
+    // One root per identity, in a list sized once and never grown, so no
+    // reallocation leaves a copy of a root behind; each is zeroised when the
+    // list drops. A slot past its room (none: every carried identity is a
+    // loaded one) is derived for that persona alone.
+    let mut roots: Vec<(u8, Option<heartwood_common::types::TreeRoot>)> = Vec::with_capacity(loaded_masters.len());
     plan.verify_personas(|device_slot, persona| {
-        let at = match roots.iter().position(|(slot, _)| *slot == device_slot) {
-            Some(at) => at,
-            None => {
-                let root = loaded_masters
-                    .iter()
-                    .find(|m| m.slot == device_slot && !m.locked)
-                    .and_then(|m| heartwood_common::derive::persona_root(&m.secret, m.mode.is_tree()).ok());
-                roots.push((device_slot, root));
-                roots.len() - 1
-            }
-        };
-        roots[at]
-            .1
-            .as_ref()
-            .is_some_and(|root| heartwood_common::derive::derives_to(root, &persona.purpose, persona.index, &persona.pubkey))
+        if let Some((_, root)) = roots.iter().find(|(slot, _)| *slot == device_slot) {
+            return derives(root.as_ref(), persona);
+        }
+        if roots.len() < roots.capacity() {
+            roots.push((device_slot, root_of(device_slot)));
+            return derives(roots[roots.len() - 1].1.as_ref(), persona);
+        }
+        derives(root_of(device_slot).as_ref(), persona)
     })
 }
 

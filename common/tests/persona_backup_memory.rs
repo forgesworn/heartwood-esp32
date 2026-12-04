@@ -340,6 +340,28 @@ fn persona_registry_backup_costs() {
         plan.check_personas(derives, |_| false, 64).unwrap();
         assert_eq!(plan.additions.len(), 15);
     });
+    // The same at the registry's largest: 64 derived personas at the cap
+    // lengths (one identity), all to add.
+    let root = derive::persona_root(&master_secret(0), true).unwrap();
+    let wide: Vec<BackupPersona> = (0..64u8)
+        .map(|n| {
+            let mut purpose = format!("nostr:persona:{n:02}-");
+            purpose.push_str(&"p".repeat(MAX_PURPOSE_LEN - purpose.len()));
+            let id = derive::derive(&root, &purpose, 0).unwrap();
+            BackupPersona { purpose, index: id.index, name: Some("n".repeat(MAX_NAME_LEN)), pubkey: hex_encode(&id.public_key) }
+        })
+        .collect();
+    drop(root);
+    let (staged_64, _) = stage("64 derived", &payload(vec![(wide, 0)]));
+    let ((), check_64) = measure(|| {
+        let mut plan = plan_restore(staged_64, &device).unwrap();
+        let derives = |slot: u8, p: &StagedPersona| {
+            let root = derive::persona_root(&master_secret(slot), true).unwrap();
+            derive::derives_to(&root, &p.purpose, p.index, &p.pubkey)
+        };
+        plan.check_personas(derives, |_| false, 64).unwrap();
+        assert_eq!(plan.additions.len(), 64);
+    });
 
     // ---- refusals ----
     // An over-long P record is refused before it is parsed or asked for.
@@ -428,6 +450,7 @@ fn persona_registry_backup_costs() {
     let (written_worst, apply_worst) = measure(|| append(&[], 0, &worst));
 
     println!("Check before the card (plan + re-derive 15), peak / largest: {} / {}", check.peak, check.largest);
+    println!("Check before the card (plan + re-derive 64 at the caps), peak / largest: {} / {}", check_64.peak, check_64.largest);
     println!("Over-long P record refused after H and M, peak: {}", refusal.peak);
     println!(
         "One-frame import of the family file, without / with 15 / with 192 escaped personas, peak: {} / {} / {}",
@@ -438,6 +461,7 @@ fn persona_registry_backup_costs() {
 
     // Loose ceilings, so a change that moves these is noticed.
     assert!(check.peak < 8_192, "check {}", check.peak);
+    assert!(check_64.peak < 24_576, "check of 64 {}", check_64.peak);
     // Identity 0's table (17 pairings) and personas (5) reserved at their
     // declared counts, then the long record refused unparsed.
     let reserved = 17 * core::mem::size_of::<ConnectSlot>() + 5 * core::mem::size_of::<StagedPersona>();

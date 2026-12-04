@@ -1559,7 +1559,9 @@ impl RestorePlan {
     /// additions are those the board does not already serve
     /// (`registered(pubkey)`; where it does, its own entry and label stay),
     /// and more than `room` of them (the registry's free places) is refused
-    /// [`ImportRefusal::PersonaRoom`]. Nothing is written either way.
+    /// [`ImportRefusal::PersonaRoom`]; a heap that cannot hold the list of
+    /// additions is [`ImportRefusal::LowMemory`]. Nothing is written either
+    /// way.
     pub fn check_personas(
         &mut self,
         mut derives: impl FnMut(u8, &StagedPersona) -> bool,
@@ -1571,12 +1573,16 @@ impl RestorePlan {
                 return Err(ImportRefusal::PersonaMismatch);
             }
         }
+        // Counted first, then reserved fallibly (code 11, as staging is):
+        // nothing proportional to the backup is allocated infallibly.
+        let adding = self.personas.iter().flat_map(|(_, list)| list).filter(|p| !registered(&p.pubkey)).count();
+        if adding > room {
+            return Err(ImportRefusal::PersonaRoom);
+        }
         let mut additions = Vec::new();
+        additions.try_reserve_exact(adding).map_err(|_| ImportRefusal::LowMemory)?;
         for (device_slot, list) in core::mem::take(&mut self.personas) {
             additions.extend(list.into_iter().filter(|p| !registered(&p.pubkey)).map(|p| (device_slot, p)));
-        }
-        if additions.len() > room {
-            return Err(ImportRefusal::PersonaRoom);
         }
         self.additions = additions;
         Ok(())

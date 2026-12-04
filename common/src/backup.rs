@@ -295,14 +295,181 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
+/// Bytes an export leaves free in its frame for what a host changes before
+/// it sends the file back as an import (one frame, 0x52, the same limit).
+/// heartwoodd stamps `created_at`, which the board writes as `0`: ten digits
+/// today, at most twenty for any `u64`, so 19 bytes at worst. The rest is
+/// slack, pinned by `an_export_that_fits_still_fits_once_heartwoodd_stamps_it`.
+pub const EXPORT_IMPORT_MARGIN: usize = 64;
+
 /// Whether a backup export's JSON fits the one USB frame (0x51) it travels
-/// in. Every master's pairings share that frame, so a board can hold more
-/// than it can export: a full table of 32 typical pairings on one master
-/// fits, but only about 36 spread over three masters
+/// in, with [`EXPORT_IMPORT_MARGIN`] to spare, so an export that is sent can
+/// always be imported again. Every master's pairings share that frame, so a
+/// board can hold more than it can export: a full table of 32 typical
+/// pairings on one master fits, but only about 36 spread over three masters
 /// (`firmware_policy_host_tests` measures both), and the firmware refuses a
-/// larger export with [`EXPORT_TOO_LARGE`] rather than sending nothing.
+/// larger export with [`EXPORT_TOO_LARGE`], before its card, rather than
+/// sending nothing.
 pub fn export_fits_one_frame(json_len: usize) -> bool {
-    json_len <= crate::types::MAX_PAYLOAD_SIZE
+    json_len.saturating_add(EXPORT_IMPORT_MARGIN) <= crate::types::MAX_PAYLOAD_SIZE
+}
+
+/// `value`'s JSON length as `serde_json` writes it, counted without a
+/// buffer.
+#[cfg(feature = "std")]
+pub fn json_len<T: Serialize + ?Sized>(value: &T) -> Result<usize, serde_json::Error> {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value)?;
+    Ok(count.0)
+}
+
+/// One master of an export, borrowing its pairing table rather than cloning
+/// it, as `BackupMaster` would.
+pub struct ExportMaster<'a> {
+    pub slot: u8,
+    pub label: &'a str,
+    pub mode: u8,
+    pub derivation_version: u8,
+    /// Hex x-only public key.
+    pub pubkey: &'a str,
+    /// The table as the engine holds it; owner names are stripped as each
+    /// slot is written (`owner_pairing::strip_owner_names`, spec 5.2), as
+    /// `PolicyEngine::exported_slots` strips them.
+    pub table: &'a [ConnectSlot],
+}
+
+/// A backup export as the firmware writes it: the JSON of the
+/// [`BackupPayload`] `handle_export` used to build (`created_at` 0, the
+/// inventory always present), byte for byte, without a copy of any table
+/// (`the_export_view_writes_the_payload_byte_for_byte`).
+///
+/// `redacted` writes every slot secret as 64 zeros, the hex length of every
+/// secret, so a count taken before the card holds no copy of one; pass a
+/// placeholder of the right length for the bridge secret and its
+/// fingerprint too, and the count is the export's length to the byte.
+pub struct ExportView<'a> {
+    pub device_id: &'a str,
+    pub masters: &'a [ExportMaster<'a>],
+    pub bridge_secret: &'a str,
+    pub note_inventory: &'a [NoteInventoryEntry],
+    pub note_inventory_unreadable: u32,
+    pub redacted: bool,
+}
+
+struct ExportTable<'a> {
+    table: &'a [ConnectSlot],
+    redacted: bool,
+}
+
+impl Serialize for ExportTable<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = s.serialize_seq(Some(self.table.len()))?;
+        for slot in self.table {
+            let owner_names = slot
+                .allowed_methods
+                .iter()
+                .any(|m| m == crate::owner_pairing::OWNER_MARK || m == crate::owner_pairing::BUNDLE_METHOD);
+            if !owner_names && !self.redacted {
+                seq.serialize_element(slot)?;
+                continue;
+            }
+            // One slot's copy at a time, its secret zeroed when redacted and
+            // in any case before it is dropped.
+            let mut copy = slot.clone();
+            if self.redacted {
+                copy.secret = [0; 32];
+            }
+            crate::owner_pairing::strip_owner_names(&mut copy.allowed_methods);
+            let written = seq.serialize_element(&copy);
+            zeroize::Zeroize::zeroize(&mut copy.secret);
+            written?;
+        }
+        seq.end()
+    }
+}
+
+struct ExportMasterView<'a>(&'a ExportMaster<'a>, bool);
+
+impl Serialize for ExportMasterView<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let m = self.0;
+        let mut st = s.serialize_struct("BackupMaster", 6)?;
+        st.serialize_field("slot", &m.slot)?;
+        st.serialize_field("label", m.label)?;
+        st.serialize_field("mode", &m.mode)?;
+        st.serialize_field("derivation_version", &m.derivation_version)?;
+        st.serialize_field("pubkey", m.pubkey)?;
+        st.serialize_field("connection_slots", &ExportTable { table: m.table, redacted: self.1 })?;
+        st.end()
+    }
+}
+
+struct ExportMasters<'a>(&'a [ExportMaster<'a>], bool);
+
+impl Serialize for ExportMasters<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.0.iter().map(|m| ExportMasterView(m, self.1)))
+    }
+}
+
+impl Serialize for ExportView<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut st = s.serialize_struct("BackupPayload", 6)?;
+        st.serialize_field("created_at", &0u64)?;
+        st.serialize_field("device_id", self.device_id)?;
+        st.serialize_field("masters", &ExportMasters(self.masters, self.redacted))?;
+        st.serialize_field("bridge_secret", self.bridge_secret)?;
+        st.serialize_field("note_inventory", self.note_inventory)?;
+        if self.note_inventory_unreadable != 0 {
+            st.serialize_field("note_inventory_unreadable", &self.note_inventory_unreadable)?;
+        }
+        st.end()
+    }
+}
+
+/// Why [`encode_export`] wrote nothing.
+#[cfg(feature = "std")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportEncodeError {
+    /// Over one frame with the margin ([`export_fits_one_frame`]).
+    TooLarge,
+    /// No block for the export and its frame.
+    LowMemory,
+    /// `serde_json` refused (it does not, for these types).
+    Encode,
+}
+
+/// The export's JSON in one buffer reserved fallibly at its counted length
+/// plus the frame's overhead, so `write_owned_frame` frames it in place: the
+/// only allocation of any size an export makes after the hold. `counted` is
+/// what [`json_len`] said of the redacted view before the card.
+#[cfg(feature = "std")]
+pub fn encode_export(view: &ExportView<'_>, counted: usize) -> Result<alloc::string::String, ExportEncodeError> {
+    if !export_fits_one_frame(counted) {
+        return Err(ExportEncodeError::TooLarge);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.try_reserve_exact(counted + crate::types::FRAME_OVERHEAD)
+        .map_err(|_| ExportEncodeError::LowMemory)?;
+    serde_json::to_writer(&mut out, view).map_err(|_| ExportEncodeError::Encode)?;
+    if !export_fits_one_frame(out.len()) {
+        zeroize::Zeroize::zeroize(&mut out);
+        return Err(ExportEncodeError::TooLarge);
+    }
+    alloc::string::String::from_utf8(out).map_err(|_| ExportEncodeError::Encode)
 }
 
 /// The NACK reason for an export over one frame.

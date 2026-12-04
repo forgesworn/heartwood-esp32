@@ -641,6 +641,7 @@ fn long_label(name: &str) -> String {
     format!("{name} {}", "x".repeat(300))
 }
 
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -2535,6 +2536,10 @@ fn backup_export_len(per_master: &[usize]) -> usize {
 }
 
 fn backup_export_json(per_master: &[usize]) -> Vec<u8> {
+    serde_json::to_vec(&backup_export_payload(per_master).0).unwrap()
+}
+
+fn backup_export_payload(per_master: &[usize]) -> (heartwood_common::backup::BackupPayload, PolicyEngine) {
     use heartwood_common::backup::{BackupMaster, BackupPayload, NoteInventory};
     let mut engine = PolicyEngine::new();
     for (m, &n) in per_master.iter().enumerate() {
@@ -2560,7 +2565,123 @@ fn backup_export_json(per_master: &[usize]) -> Vec<u8> {
         note_inventory: Some(NoteInventory::Entries(Vec::new())),
         note_inventory_unreadable: 0,
     };
-    serde_json::to_vec(&payload).unwrap()
+    (payload, engine)
+}
+
+/// The export view the firmware writes (`firmware/src/backup.rs`), over
+/// the same engine and payload.
+#[cfg(feature = "std")]
+fn export_view_bytes(payload: &heartwood_common::backup::BackupPayload, engine: &PolicyEngine, redacted: bool) -> Vec<u8> {
+    use heartwood_common::backup::{ExportMaster, ExportView};
+    let masters: Vec<ExportMaster<'_>> = payload
+        .masters
+        .iter()
+        .map(|m| ExportMaster {
+            slot: m.slot,
+            label: &m.label,
+            mode: m.mode,
+            derivation_version: m.derivation_version,
+            pubkey: &m.pubkey,
+            table: engine.list_slots(m.slot),
+        })
+        .collect();
+    let view = ExportView {
+        device_id: &payload.device_id,
+        masters: &masters,
+        bridge_secret: &payload.bridge_secret,
+        note_inventory: payload.note_inventory.as_ref().map_or(&[][..], |i| i.entries()),
+        note_inventory_unreadable: payload.note_inventory_unreadable,
+        redacted,
+    };
+    serde_json::to_vec(&view).unwrap()
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn the_export_view_writes_the_payload_byte_for_byte() {
+    use heartwood_common::backup::{encode_export, json_len, NoteInventory, NoteInventoryEntry};
+    for per_master in [&[][..], &[0], &[1], &[32], &[5, 0, 7], &[11, 11, 11]] {
+        let (mut payload, mut engine) = backup_export_payload(per_master);
+        // An owner pairing's names are stripped on the way out, an
+        // inventory and an unreadable count ride along.
+        if let Some(slot) = per_master.first().filter(|&&n| n > 0).and_then(|_| engine.slots_mut(0).first_mut()) {
+            slot.allowed_methods.push(heartwood_common::owner_pairing::OWNER_MARK.to_string());
+            payload.masters[0].connection_slots = engine.exported_slots(0);
+        }
+        payload.note_inventory = Some(NoteInventory::Entries(vec![NoteInventoryEntry {
+            id: "a1b2c3".into(),
+            commitment: "11".repeat(32),
+            state: "confirmed".into(),
+            amount_msat: 21_000,
+            host: "mint.example".into(),
+            key_index: None,
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+        }]));
+        payload.note_inventory_unreadable = 2;
+        let whole = serde_json::to_vec(&payload).unwrap();
+        assert_eq!(export_view_bytes(&payload, &engine, false), whole, "{per_master:?}");
+        // Redacted: every slot secret zeroed, the length unchanged.
+        let redacted = export_view_bytes(&payload, &engine, true);
+        assert_eq!(redacted.len(), whole.len());
+        if per_master.iter().sum::<usize>() > 1 {
+            assert_ne!(redacted, whole);
+            // The last pairing's: the fixture's first secret is all zeros.
+            let last = per_master.iter().rposition(|&n| n > 0).unwrap() as u8;
+            let secret = heartwood_common::hex::hex_encode(&engine.list_slots(last).last().unwrap().secret);
+            assert!(core::str::from_utf8(&whole).unwrap().contains(&secret));
+            assert!(!core::str::from_utf8(&redacted).unwrap().contains(&secret));
+        }
+        assert_eq!(json_len(&serde_json::from_slice::<serde_json::Value>(&whole).unwrap()).unwrap(), whole.len());
+        // The encoder writes the same bytes into a buffer with room for the frame.
+        if heartwood_common::backup::export_fits_one_frame(whole.len()) {
+            let masters: Vec<_> = payload
+                .masters
+                .iter()
+                .map(|m| heartwood_common::backup::ExportMaster {
+                    slot: m.slot,
+                    label: &m.label,
+                    mode: m.mode,
+                    derivation_version: m.derivation_version,
+                    pubkey: &m.pubkey,
+                    table: engine.list_slots(m.slot),
+                })
+                .collect();
+            let view = heartwood_common::backup::ExportView {
+                device_id: &payload.device_id,
+                masters: &masters,
+                bridge_secret: &payload.bridge_secret,
+                note_inventory: payload.note_inventory.as_ref().unwrap().entries(),
+                note_inventory_unreadable: 2,
+                redacted: false,
+            };
+            let encoded = encode_export(&view, whole.len()).unwrap();
+            assert_eq!(encoded.as_bytes(), &whole[..]);
+            assert!(encoded.capacity() >= whole.len() + heartwood_common::types::FRAME_OVERHEAD);
+        }
+    }
+}
+
+#[test]
+fn an_export_that_fits_still_fits_once_heartwoodd_stamps_it() {
+    // The largest export the board sends, padded to the last byte the
+    // margin allows, then read and written again as heartwoodd's import does
+    // with a real `created_at` (the largest a u64 can be).
+    use heartwood_common::backup::{export_fits_one_frame, BackupPayload, EXPORT_IMPORT_MARGIN};
+    use heartwood_common::types::MAX_PAYLOAD_SIZE;
+    let (mut payload, _) = backup_export_payload(&[11, 11, 11]);
+    let len = serde_json::to_vec(&payload).unwrap().len();
+    assert!(len < MAX_PAYLOAD_SIZE - EXPORT_IMPORT_MARGIN, "{len}");
+    payload.masters[0].label.push_str(&"x".repeat(MAX_PAYLOAD_SIZE - EXPORT_IMPORT_MARGIN - len));
+    let sent = serde_json::to_vec(&payload).unwrap();
+    assert_eq!(sent.len(), MAX_PAYLOAD_SIZE - EXPORT_IMPORT_MARGIN);
+    assert!(export_fits_one_frame(sent.len()));
+    assert!(!export_fits_one_frame(sent.len() + 1));
+    let mut imported: BackupPayload = serde_json::from_slice(&sent).unwrap();
+    imported.created_at = u64::MAX;
+    let back = serde_json::to_vec(&imported).unwrap();
+    assert_eq!(back.len(), sent.len() + 19, "only the timestamp grew");
+    assert!(back.len() <= MAX_PAYLOAD_SIZE);
 }
 
 #[test]
@@ -2592,8 +2713,9 @@ fn a_backup_export_is_one_frame_which_holds_fewer_pairings_than_the_board() {
     use heartwood_common::types::MAX_PAYLOAD_SIZE;
     let one_32 = backup_export_len(&[32]);
     let three_50 = backup_export_len(&[17, 17, 16]);
+    use heartwood_common::backup::export_fits_one_frame;
     let most = |masters: usize| {
-        (0..=32).take_while(|&n| backup_export_len(&vec![n; masters]) <= MAX_PAYLOAD_SIZE).last().unwrap() * masters
+        (0..=32).take_while(|&n| export_fits_one_frame(backup_export_len(&vec![n; masters]))).last().unwrap() * masters
     };
     let (one, three) = (most(1), most(3));
     println!(
@@ -2603,8 +2725,8 @@ fn a_backup_export_is_one_frame_which_holds_fewer_pairings_than_the_board() {
     assert!(one_32 <= MAX_PAYLOAD_SIZE, "a full table on one master exports: {one_32}");
     assert!(three_50 > MAX_PAYLOAD_SIZE, "the family target does not: {three_50}");
     assert!((30..50).contains(&three), "{three}");
-    assert_eq!(heartwood_common::backup::export_fits_one_frame(one_32), true);
-    assert_eq!(heartwood_common::backup::export_fits_one_frame(three_50), false);
+    assert!(export_fits_one_frame(one_32));
+    assert!(!export_fits_one_frame(three_50));
 }
 
 #[test]

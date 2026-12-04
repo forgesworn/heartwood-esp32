@@ -132,7 +132,8 @@ use heartwood_common::types::{
     FRAME_TYPE_VAULT_SET, FRAME_TYPE_VAULT_UNLOCK, FRAME_TYPE_NOTE_CMD, FRAME_TYPE_PHONE_UNLOCK_CMD,
     FRAME_TYPE_CONNSLOT_CREATE, FRAME_TYPE_CONNSLOT_LIST, FRAME_TYPE_CONNSLOT_UPDATE,
     FRAME_TYPE_CONNSLOT_REVOKE, FRAME_TYPE_CONNSLOT_URI,
-    FRAME_TYPE_BACKUP_EXPORT_REQUEST, FRAME_TYPE_BACKUP_IMPORT_REQUEST,
+    FRAME_TYPE_BACKUP_CHUNK_REQUEST, FRAME_TYPE_BACKUP_EXPORT_REQUEST, FRAME_TYPE_BACKUP_IMPORT_BEGIN,
+    FRAME_TYPE_BACKUP_IMPORT_CHUNK, FRAME_TYPE_BACKUP_IMPORT_COMMIT, FRAME_TYPE_BACKUP_IMPORT_REQUEST,
     FRAME_TYPE_SET_NET_CONFIG, FRAME_TYPE_SET_IDENTITY_META,
     FRAME_TYPE_GET_NET_CONFIG, FRAME_TYPE_PATCH_NET_CONFIG, FRAME_TYPE_SET_OPERATOR,
     FRAME_TYPE_WIFI_SCAN_REQUEST,
@@ -252,7 +253,7 @@ pub fn firmware_info_json(
          \"max_sign_bytes\":{},\"max_sign_bytes_object\":{},\
          \"free_heap\":{},\"largest_block\":{},\"display_flip\":{},\
          \"at_rest\":\"{}\",\"unlock_phone_count\":{},\"phone_relays\":\"{}\",\
-         \"{}\":{}{}{}{}{}}}",
+         \"{}\":{},\"{}\":[\"{}\"]{}{}{}{}}}",
         env!("CARGO_PKG_VERSION"),
         board::BOARD,
         uptime_s(),
@@ -267,9 +268,13 @@ pub fn firmware_info_json(
         at_rest.wire(),
         json_usize_or_null(unlock_phones),
         phone_relays.wire(),
-        // The per-identity pairing cap: the cable has no `capabilities`.
+        // The per-identity pairing cap.
         heartwood_common::mgmt::MAX_CLIENT_SLOTS_KEY,
         heartwood_common::policy::MAX_CONNECT_SLOTS,
+        // What the cable speaks beyond the frames every firmware answers: a
+        // host streams a backup only when this lists it (`backup_stream`).
+        heartwood_common::backup_stream::FIRMWARE_INFO_CAPABILITIES_KEY,
+        heartwood_common::backup_stream::BACKUP_STREAM_CAPABILITY,
         crash,
         crash_detail,
         nvs_stats,
@@ -1093,6 +1098,8 @@ fn main() {
 
     // --- OTA session state ---
     let mut ota_session: Option<ota::OtaSession> = None;
+    // --- Backup stream session (0x68 to 0x6E), RAM only ---
+    let mut backup_sessions = backup::BackupSessions::new();
 
     // --- WiFi-scan event loop (radio-off tier) ---
     // Taken lazily on the first scan request and cached: `EspSystemEventLoop`
@@ -1140,6 +1147,12 @@ fn main() {
                 Some(f) => {
                     // A frame arrived — mark activity and ensure the display is on.
                     last_activity = Instant::now();
+                    // A backup session idle past its 30 s ends before this
+                    // frame is served, however long the last handler held
+                    // the loop (the idle tick below never ran meanwhile).
+                    if backup_sessions.expire(backup::now_ms()) {
+                        log::info!("Backup transfer idle; session ended");
+                    }
                     if !display_on {
                         oled::wake_display(&mut display);
                         display_on = true;
@@ -1149,6 +1162,11 @@ fn main() {
                 }
                 None => {
                     // No frame this tick — check for display timeout and button.
+                    // A backup transfer idle for 30 s ends, and its staging
+                    // with it.
+                    if backup_sessions.expire(backup::now_ms()) {
+                        log::info!("Backup transfer idle; session ended");
+                    }
 
                     // Signing requests always wake the display (handled above when
                     // the frame arrives).  Between frames, check elapsed idle time.
@@ -1684,11 +1702,68 @@ fn main() {
                 }
                 backup::handle_export(
                     &mut usb,
+                    &frame.payload,
                     &loaded_masters,
                     &policy_engine,
                     &nvs,
                     &mut display,
                     &buttons,
+                    &mut backup_sessions,
+                );
+            }
+
+            // 0x69 -- the next chunk of a streamed export
+            FRAME_TYPE_BACKUP_CHUNK_REQUEST => {
+                if !policy_engine.bridge_authenticated {
+                    protocol::write_frame(&mut usb, FRAME_TYPE_NACK, heartwood_common::backup::BACKUP_NACK_AUTH);
+                    continue;
+                }
+                backup::handle_chunk_request(
+                    &mut usb,
+                    &frame.payload,
+                    &loaded_masters,
+                    &policy_engine,
+                    &nvs,
+                    &mut display,
+                    &mut backup_sessions,
+                    true,
+                );
+            }
+
+            // 0x6B / 0x6D -- declare and send a streamed import: staged in
+            // RAM, nothing written, no card
+            FRAME_TYPE_BACKUP_IMPORT_BEGIN => {
+                if !policy_engine.bridge_authenticated {
+                    protocol::write_frame(&mut usb, FRAME_TYPE_NACK, heartwood_common::backup::BACKUP_NACK_AUTH);
+                    continue;
+                }
+                backup::handle_import_begin(&mut usb, &frame.payload, &mut backup_sessions);
+            }
+            FRAME_TYPE_BACKUP_IMPORT_CHUNK => {
+                if !policy_engine.bridge_authenticated {
+                    protocol::write_frame(&mut usb, FRAME_TYPE_NACK, heartwood_common::backup::BACKUP_NACK_AUTH);
+                } else {
+                    backup::handle_import_chunk(&mut usb, &frame.payload, &mut backup_sessions);
+                }
+                // Slot secrets and the bridge secret (FW-L3).
+                frame.scrub_payload();
+            }
+
+            // 0x6E -- commit a streamed import: the RESTORE card and apply
+            FRAME_TYPE_BACKUP_IMPORT_COMMIT => {
+                if !policy_engine.bridge_authenticated {
+                    protocol::write_frame(&mut usb, FRAME_TYPE_NACK, heartwood_common::backup::BACKUP_NACK_AUTH);
+                    continue;
+                }
+                backup::handle_import_commit(
+                    &mut usb,
+                    &frame.payload,
+                    &loaded_masters,
+                    &mut policy_engine,
+                    &mut nvs,
+                    &mut display,
+                    &buttons,
+                    &mut backup_sessions,
                 );
             }
 

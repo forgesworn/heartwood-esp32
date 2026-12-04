@@ -7,6 +7,7 @@
 //
 // All methods take &self; interior mutability is handled by each implementation.
 
+pub(crate) mod backup_stream;
 pub mod serial;
 pub mod soft;
 pub mod soft_store;

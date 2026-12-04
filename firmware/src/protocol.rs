@@ -306,15 +306,23 @@ pub fn write_json_frame<T: Serialize>(
 /// for large NIP-46 responses, where copying the complete JSON into a second
 /// `build_frame` Vec can exhaust contiguous heap after signing succeeds.
 pub fn write_owned_frame(usb: &mut SerialPort<'_>, frame_type: u8, payload: String) -> bool {
-    let payload_len = payload.len();
+    write_owned_frame_bytes(usb, frame_type, payload.into_bytes())
+}
+
+/// [`write_owned_frame`] for a payload already in bytes (a backup chunk,
+/// which starts with a binary session id), framed in place in the same
+/// buffer. The buffer is zeroised once written: a backup chunk carries slot
+/// secrets and the bridge secret.
+pub fn write_owned_frame_bytes(usb: &mut SerialPort<'_>, frame_type: u8, mut bytes: Vec<u8>) -> bool {
+    let payload_len = bytes.len();
     if payload_len > MAX_PAYLOAD_SIZE {
         log::warn!(
             "Failed to build frame (type=0x{frame_type:02X}): payload too large ({payload_len})"
         );
+        zeroize::Zeroize::zeroize(&mut bytes);
         return false;
     }
 
-    let mut bytes = payload.into_bytes();
     bytes.reserve(FRAME_OVERHEAD);
     bytes.resize(payload_len + FRAME_OVERHEAD, 0);
     bytes.copy_within(0..payload_len, FRAME_HEADER_SIZE);
@@ -327,6 +335,7 @@ pub fn write_owned_frame(usb: &mut SerialPort<'_>, frame_type: u8, payload: Stri
     hasher.update(&bytes[2..crc_offset]);
     bytes[crc_offset..].copy_from_slice(&hasher.finalize().to_be_bytes());
     write_encoded_frame(usb, &bytes);
+    zeroize::Zeroize::zeroize(&mut bytes);
     true
 }
 

@@ -6,7 +6,7 @@ description = "Heartwood daemon -- Nostr signing service for Pi (Soft mode) and 
 license = "MIT"
 
 [dependencies]
-heartwood-common = { path = "../common", features = ["nip46", "nip44"] }
+heartwood-common = { path = "../common", features = ["nip46", "nip44", "std"] }
 nostr-connect = "0.45"
 nostr = { version = "0.45", features = ["std", "nip44", "nip46"] }
 nostr-sdk = "0.45"

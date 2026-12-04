@@ -1333,6 +1333,56 @@ is always a press on the board, whichever way the request arrives:
   operator policy), and a carried bridge secret installs only under its own
   distinct hold. The export file remains a plaintext secrets dump by design —
   protect it accordingly.
+- **The board's backup is plaintext over USB; the file's encryption is the
+  host's.** The board sends and receives the backup as plain JSON records,
+  slot secrets and the bridge secret included, over the cable to a
+  bridge-authenticated host after a hold, and never over a relay. Sapwood and
+  heartwoodd seal it (Argon2id and XChaCha20-Poly1305, the v1 file) and open
+  it; the board never holds the passphrase or the key, so it cannot
+  authenticate the file itself. This is the "USB is physical" model, as for
+  SESSION_AUTH, which sends the bridge secret itself. Sealing on the board is
+  a separate design (`docs/2026-12-04-chunked-backup-design.md`, option S3).
+- **The streamed backup (frames 0x68 to 0x6E) keeps every gate of the one
+  frame.** Every frame needs the authenticated bridge session; the export
+  card's hold, and the RESTORE card's at COMMIT, approve what the board
+  measured before showing them. An export session serves a chunk only while
+  the whole stream still counts and hashes to the manifest the card covered,
+  under a random 8-byte session id that ends on completion, a new backup
+  request, a restart, 30 s without progress (a further chunk served or
+  staged; a chunk asked for or sent again, from the wrong place or empty, is
+  answered but is not progress) or 3 minutes after it opened, however it is
+  going: an open session holds off the WiFi loop's second relay and its
+  return home, and anyone who can publish can keep a relay card up, so no
+  one session outlives 3 minutes. A bridge-authenticated USB host can still
+  open a fresh session, with no card, as often as it likes, and so keep the
+  hold-off going: that is within "USB is physical" and not capped. A COMMIT
+  the WiFi loop refuses because
+  a relay card holds the screen keeps the staging for the host's next one,
+  within those 3 minutes. An import is staged in RAM only: nothing is
+  written before COMMIT and its hold, and a short, long, reordered, spliced,
+  replayed or abandoned stream (the declared records, bytes and SHA-256 are
+  checked at COMMIT, the record cursor is sequential and bound to the
+  session) is refused with the board unchanged, as is a stream the heap
+  cannot stage (code 11). Each record's parse is bounded as well as its heap
+  check: a pairing's lists are read to at most four times their caps and the
+  lenient inventory fields without building a JSON tree, so no record can
+  cost the parse more than about twice its own size, and the board asks for
+  one contiguous block of that before parsing it. A one-frame file keeps at
+  most 32 pairings per identity and 32 identities while it is read. Staged pairings' secrets are
+  wiped when the staging is dropped unused. The import then runs the one
+  frame's own code (`backup::plan_restore` and the apply with rollback across
+  identities): every slot through `sanitise_imported_slot` as it arrives, the
+  32-slot cap per identity, grant migration, duplicate identities refused,
+  signing stripped, the bridge secret under its own hold, the note inventory
+  looked at and dropped. Note secrets are never in a backup, streamed or not.
+- **No restore changes a pairing without the RESTORE card, on either path.**
+  The card is shown whenever the restore writes a pairing or empties an
+  identity, and says which: a matched identity the backup holds no pairings
+  for is emptied when the board holds pairings for it or cannot read its
+  table (quarantined; the restore's recovery erases it). A restore with no
+  card writes no table at all. A `bridge_secret` that is not 64 hex digits is
+  treated as none, so a file carrying only such a secret has nothing to
+  restore; a good one still installs only under its own hold.
 - **Legacy NIP-04 is a decryption oracle for weak crypto.** Permitting the
   legacy `nip04_decrypt` method in a slot policy makes the device a decryption
   oracle for AES-256-CBC — unauthenticated legacy encryption — so prefer the

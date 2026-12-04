@@ -76,7 +76,9 @@ use heartwood_common::phone_unlock::{self, LockContext};
 use heartwood_common::nip46::{self, SignedEvent, UnsignedEvent};
 use heartwood_common::policy::{validate_exact_slot_policy, ExactSlotPolicy};
 use heartwood_common::types::{
-    FRAME_TYPE_ACK, FRAME_TYPE_BACKUP_EXPORT_REQUEST, FRAME_TYPE_BACKUP_IMPORT_REQUEST,
+    FRAME_TYPE_ACK, FRAME_TYPE_BACKUP_CHUNK_REQUEST, FRAME_TYPE_BACKUP_EXPORT_REQUEST,
+    FRAME_TYPE_BACKUP_IMPORT_BEGIN, FRAME_TYPE_BACKUP_IMPORT_CHUNK, FRAME_TYPE_BACKUP_IMPORT_COMMIT,
+    FRAME_TYPE_BACKUP_IMPORT_REQUEST,
     FRAME_TYPE_CONNSLOT_CREATE, FRAME_TYPE_CONNSLOT_LIST, FRAME_TYPE_CONNSLOT_REVOKE,
     FRAME_TYPE_CONNSLOT_UPDATE, FRAME_TYPE_CONNSLOT_URI, FRAME_TYPE_ENCRYPTED_REQUEST,
     FRAME_TYPE_FACTORY_RESET, FRAME_TYPE_FIRMWARE_INFO, FRAME_TYPE_FIRMWARE_INFO_RESPONSE,
@@ -328,6 +330,10 @@ struct SignCtx<'a, 'd, 'b> {
     /// In-flight OTA transfer, when a firmware update is being streamed over USB
     /// while in wifi mode. `None` when idle.
     ota_session: Option<crate::ota::OtaSession>,
+    /// The cable's backup stream (frames 0x68 to 0x6E), RAM only. While one
+    /// is open the loop dials no secondary relay and no home return, so a
+    /// chunk or the staged tables never compete with a further TLS session.
+    backup_sessions: crate::backup::BackupSessions,
     /// Operator pubkey authorised for kind-24134 management (`None` disables it).
     op_mgmt: Option<[u8; 32]>,
     /// The relay currently being served (one of `relays`).
@@ -1507,6 +1513,7 @@ pub fn run_wifi_standalone<'d, 'b>(
         nvs,
         personas,
         ota_session: None,
+        backup_sessions: crate::backup::BackupSessions::new(),
         op_mgmt,
         relay_url: relays.first().cloned().unwrap_or_default(),
         relays: relays.clone(),
@@ -1865,6 +1872,7 @@ pub fn run_wifi_standalone<'d, 'b>(
                 suppress: !primary_live
                     || approval_card_open(&ctx)
                     || ctx.ota_session.is_some()
+                    || !ctx.backup_sessions.is_idle()
                     || ctx.network_trial_id.is_some()
                     || relay_update.as_ref().is_some_and(|u| u.plan.in_round())
                     || sessions.iter().any(|se| !se.recv_timeout_on),
@@ -2142,6 +2150,7 @@ pub fn run_wifi_standalone<'d, 'b>(
             && !sessions.iter().any(|se| !se.recv_timeout_on)
             && ctx.network_trial_id.is_none()
             && ctx.ota_session.is_none()
+            && ctx.backup_sessions.is_idle()
             // A relay update round closes the secondary and keeps it closed
             // until the round ends, so its dials never make a third session.
             && !relay_update.as_ref().is_some_and(|u| u.plan.in_round())
@@ -4408,6 +4417,11 @@ fn poll_usb(
     wifi: Option<&mut BlockingWifi<EspWifi<'_>>>,
     sessions: &mut [RelaySession],
 ) -> bool {
+    // A backup transfer idle for 30 s ends, and its staging with it. Here,
+    // since every pass and every WiFi-down wait polls the cable.
+    if ctx.backup_sessions.expire(crate::backup::now_ms()) {
+        log::info!("[relay] Backup transfer idle; session ended");
+    }
     let started = Instant::now();
     if !poll_usb_frame(usb, ctx, wifi, sessions) {
         return false;
@@ -4487,6 +4501,14 @@ fn poll_usb_frame(
     // through, and a bundle there is refused before any card of its own.
     let bundle_may_race = frame.frame_type == FRAME_TYPE_ENCRYPTED_REQUEST && full_access_waiting(ctx);
     if claim == heartwood_common::phone_unlock::CableClaim::Card && cable_card_refused(ctx) && !bundle_may_race {
+        // A streamed import's COMMIT refused here keeps its staging for the
+        // host's next one (it offers COMMIT every 2 s), never past the
+        // session's three-minute cap (`StreamSessions::commit_deferred`).
+        // Only from an authenticated bridge session: this gate runs before
+        // the arm's own auth check, and nothing else may keep a session up.
+        if frame.frame_type == FRAME_TYPE_BACKUP_IMPORT_COMMIT && ctx.policy_engine.bridge_authenticated {
+            ctx.backup_sessions.commit_deferred(&frame.payload, crate::backup::now_ms());
+        }
         crate::protocol::write_frame(usb, FRAME_TYPE_NACK, b"approval on screen");
         // Some of these carry secrets (a PIN, a vault key, a seed).
         frame.scrub_payload();
@@ -4863,11 +4885,67 @@ fn poll_usb_frame(
             } else {
                 crate::backup::handle_export(
                     usb,
+                    &frame.payload,
                     ctx.masters,
                     ctx.policy_engine,
                     ctx.nvs,
                     ctx.display,
                     ctx.buttons,
+                    &mut ctx.backup_sessions,
+                );
+            }
+        }
+        // The record stream's frames that raise no card: served under a relay
+        // card too, since they wait on nothing and change nothing on flash.
+        FRAME_TYPE_BACKUP_CHUNK_REQUEST => {
+            if !ctx.policy_engine.bridge_authenticated {
+                crate::protocol::write_frame(usb, FRAME_TYPE_NACK, heartwood_common::backup::BACKUP_NACK_AUTH);
+            } else {
+                let screen_free = !screen_busy(ctx);
+                crate::backup::handle_chunk_request(
+                    usb,
+                    &frame.payload,
+                    ctx.masters,
+                    ctx.policy_engine,
+                    ctx.nvs,
+                    ctx.display,
+                    &mut ctx.backup_sessions,
+                    screen_free,
+                );
+            }
+        }
+        FRAME_TYPE_BACKUP_IMPORT_BEGIN => {
+            if !ctx.policy_engine.bridge_authenticated {
+                crate::protocol::write_frame(usb, FRAME_TYPE_NACK, heartwood_common::backup::BACKUP_NACK_AUTH);
+            } else {
+                crate::backup::handle_import_begin(usb, &frame.payload, &mut ctx.backup_sessions);
+            }
+        }
+        FRAME_TYPE_BACKUP_IMPORT_CHUNK => {
+            if !ctx.policy_engine.bridge_authenticated {
+                crate::protocol::write_frame(usb, FRAME_TYPE_NACK, heartwood_common::backup::BACKUP_NACK_AUTH);
+            } else {
+                crate::backup::handle_import_chunk(usb, &frame.payload, &mut ctx.backup_sessions);
+            }
+            // Slot secrets and the bridge secret (FW-L3).
+            frame.scrub_payload();
+        }
+        FRAME_TYPE_BACKUP_IMPORT_COMMIT => {
+            // Same gates as the one-frame import. A COMMIT under a relay
+            // card never gets here: the card gate above refuses it, before
+            // the session is consumed, and keeps the staging.
+            if !ctx.policy_engine.bridge_authenticated {
+                crate::protocol::write_frame(usb, FRAME_TYPE_NACK, heartwood_common::backup::BACKUP_NACK_AUTH);
+            } else {
+                crate::backup::handle_import_commit(
+                    usb,
+                    &frame.payload,
+                    ctx.masters,
+                    ctx.policy_engine,
+                    ctx.nvs,
+                    ctx.display,
+                    ctx.buttons,
+                    &mut ctx.backup_sessions,
                 );
             }
         }
@@ -11661,7 +11739,10 @@ fn dispatch_mgmt(
                     // Up to 32 pairings per identity, and list_clients (and
                     // the USB slot list) answer one page at a time when
                     // asked (`params.from`), with `next` naming the next.
-                    mgmt::LIST_CLIENTS_PAGED_CAPABILITY
+                    mgmt::LIST_CLIENTS_PAGED_CAPABILITY,
+                    // The cable's backup as a record stream (frames 0x68 to
+                    // 0x6E), as FIRMWARE_INFO lists it.
+                    heartwood_common::backup_stream::BACKUP_STREAM_CAPABILITY
             ]);
             // A delegate (per-identity operator) sees only what it needs to
             // feature-detect and manage its own identity — never the

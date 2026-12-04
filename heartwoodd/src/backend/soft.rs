@@ -1085,6 +1085,16 @@ impl SigningBackend for SoftBackend {
         let guard = self.state_read();
         let state = guard.as_ref().ok_or(BackendError::Locked)?;
 
+        // A backup's reader keeps at most MAX_BACKUP_IDENTITIES identities (the
+        // board's parse bound), so a larger keystore would export a file that
+        // no restore can read. Refuse it here rather than hand that file out.
+        if state.keystore.masters.len() > heartwood_common::backup::MAX_BACKUP_IDENTITIES {
+            return Err(BackendError::Refused(format!(
+                "too many identities for one backup (at most {})",
+                heartwood_common::backup::MAX_BACKUP_IDENTITIES
+            )));
+        }
+
         let mut masters = Vec::new();
         for m in &state.keystore.masters {
             let secret = hex_to_32(&m.secret_key)
@@ -2540,6 +2550,24 @@ mod tests {
         backend.remove_master(0).unwrap();
         let m2 = backend.create_master("m2", 12).unwrap();
         assert_eq!(m2["index"].as_u64().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_keystore_past_the_backup_identity_cap_refuses_to_export() {
+        let dir = TempDir::new().unwrap();
+        let backend = make_cheap_backend(&dir);
+        let cap = heartwood_common::backup::MAX_BACKUP_IDENTITIES;
+        for i in 0..cap {
+            backend.create_master(&format!("m{i}"), 12).unwrap();
+        }
+        // At the cap the export is whole and readable.
+        assert_eq!(backend.backup_export().unwrap().masters.len(), cap);
+        // One more, and the export is refused rather than handed out unreadable.
+        backend.create_master("one-too-many", 12).unwrap();
+        match backend.backup_export() {
+            Err(BackendError::Refused(reason)) => assert!(reason.contains("too many identities")),
+            other => panic!("expected a refusal, got {:?}", other.map(|p| p.masters.len())),
+        }
     }
 
     #[test]

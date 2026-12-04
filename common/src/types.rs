@@ -74,10 +74,20 @@ pub const FRAME_TYPE_CONNSLOT_URI: u8 = 0x48;              // host -> device: ma
 pub const FRAME_TYPE_CONNSLOT_URI_RESP: u8 = 0x49;         // device -> host: complete bunker:// URI with secret
 
 // --- Phase 7: backup/restore ---
-pub const FRAME_TYPE_BACKUP_EXPORT_REQUEST: u8 = 0x50;   // host -> device: empty payload
+pub const FRAME_TYPE_BACKUP_EXPORT_REQUEST: u8 = 0x50;   // host -> device: empty payload (one frame, answered 0x51), or [0x01] for a record stream (answered 0x68 by firmware advertising backup_stream_v1; older firmware ignores the byte and answers 0x51)
 pub const FRAME_TYPE_BACKUP_EXPORT_RESPONSE: u8 = 0x51;  // device -> host: JSON BackupPayload
 pub const FRAME_TYPE_BACKUP_IMPORT_REQUEST: u8 = 0x52;   // host -> device: JSON BackupPayload (matched masters only)
-pub const FRAME_TYPE_BACKUP_IMPORT_RESPONSE: u8 = 0x53;  // device -> host: 0x01 success / 0x00 failure
+pub const FRAME_TYPE_BACKUP_IMPORT_RESPONSE: u8 = 0x53;  // device -> host: 0x01 success / [0x00, code] failure (backup::ImportRefusal); also ends a streamed import
+
+// Backup as a record stream (backup_stream.rs, docs/2026-12-04-chunked-backup-design.md).
+// Bridge authentication on every frame, as 0x50/0x52.
+pub const FRAME_TYPE_BACKUP_STREAM_BEGIN: u8 = 0x68;     // device -> host: [ver=1][session 8][records u16][bytes u32][sha256 32][budget u16], after the export card's hold
+pub const FRAME_TYPE_BACKUP_CHUNK_REQUEST: u8 = 0x69;    // host -> device: [session 8][from u16]; from = 0xFFFF ends the session (answered ACK)
+pub const FRAME_TYPE_BACKUP_CHUNK: u8 = 0x6A;            // device -> host: [session 8][from u16][next u16][records...]; next = 0xFFFF after the last record
+pub const FRAME_TYPE_BACKUP_IMPORT_BEGIN: u8 = 0x6B;     // host -> device: [ver=1][records u16][bytes u32][sha256 32]; answered 0x6C, or 0x53 refusing
+pub const FRAME_TYPE_BACKUP_IMPORT_ACK: u8 = 0x6C;       // device -> host: [session 8][next u16][budget u16]
+pub const FRAME_TYPE_BACKUP_IMPORT_CHUNK: u8 = 0x6D;     // host -> device: [session 8][from u16][records...]; answered 0x6C, or 0x53 refusing
+pub const FRAME_TYPE_BACKUP_IMPORT_COMMIT: u8 = 0x6E;    // host -> device: [session 8]; checks the stream, puts up the RESTORE card, answers 0x53
 
 // Network / connectivity (WiFi-standalone mode)
 pub const FRAME_TYPE_SET_NET_CONFIG: u8 = 0x54;  // host -> device: JSON NetConfig {ssid,password,relays,mode}; reply ACK/NACK. Accepted before the first identity exists too (provision-wait, #66) — a staged wifi config takes effect when the first identity lands.
@@ -377,6 +387,7 @@ pub fn cable_frame_card(frame_type: u8) -> CableCard {
         | FRAME_TYPE_CONNSLOT_UPDATE
         | FRAME_TYPE_BACKUP_EXPORT_REQUEST
         | FRAME_TYPE_BACKUP_IMPORT_REQUEST
+        | FRAME_TYPE_BACKUP_IMPORT_COMMIT
         | FRAME_TYPE_PROVISION
         | FRAME_TYPE_GENERATE_IDENTITY
         | FRAME_TYPE_RESTORE_IDENTITY
@@ -407,6 +418,7 @@ mod cable_card_tests {
             FRAME_TYPE_CONNSLOT_UPDATE,
             FRAME_TYPE_BACKUP_EXPORT_REQUEST,
             FRAME_TYPE_BACKUP_IMPORT_REQUEST,
+            FRAME_TYPE_BACKUP_IMPORT_COMMIT,
             FRAME_TYPE_PROVISION,
             FRAME_TYPE_GENERATE_IDENTITY,
             FRAME_TYPE_RESTORE_IDENTITY,
@@ -443,6 +455,11 @@ mod cable_card_tests {
             FRAME_TYPE_NOTE_CMD,
             FRAME_TYPE_CONNSLOT_LIST,
             FRAME_TYPE_WIFI_SCAN_REQUEST,
+            // The backup stream: only COMMIT puts up a card (the export's
+            // card is 0x50's). A chunk request, BEGIN and a chunk never do.
+            FRAME_TYPE_BACKUP_CHUNK_REQUEST,
+            FRAME_TYPE_BACKUP_IMPORT_BEGIN,
+            FRAME_TYPE_BACKUP_IMPORT_CHUNK,
         ] {
             assert_eq!(cable_frame_card(t), CableCard::Never, "frame 0x{t:02x}");
         }

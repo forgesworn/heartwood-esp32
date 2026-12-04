@@ -625,8 +625,10 @@ impl TableRollback for () {
 /// count is put back and the chunks this restore wrote cleared; if they
 /// were not ([`TableRollback`]), the registry stays new. A cut anywhere
 /// leaves the registry wholly old or wholly new, with no journal: what lies
-/// past the count is never loaded. No addition is in `loaded_personas`
-/// until the caller sees [`RegistryRestore::Applied`].
+/// past the count is never loaded. The caller adds the additions to
+/// `loaded_personas` only when the registry is new on flash:
+/// [`RegistryRestore::Applied`], or `ThenFailed` with a rollback that did
+/// not happen ([`TableRollback`]).
 pub fn restore_with<T, E: TableRollback>(
     nvs: &mut EspNvs<NvsDefault>,
     additions: &[(u8, heartwood_common::backup::StagedPersona)],

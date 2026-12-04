@@ -696,10 +696,12 @@ fn main() {
             }
         }
     }
-    // What a restore cut short left past the count (chunks it wrote before
-    // its one count write, or entries a failed table apply rolled back):
-    // never loaded, so clearing it is tidying, best-effort and outside the
-    // fail-closed loop above.
+    // What a restore or an add cut short left past the count inside the
+    // count's own chunk: never loaded, so cutting it back is tidying,
+    // best-effort and outside the fail-closed loop above. Chunks wholly
+    // past the count, and everything when there is no `pcnt`, are left
+    // alone (`trim_past_count`): they may hold personas made the ordinary
+    // way under a count an erase-first rewrite or a damaged chunk lowered.
     if let Err(e) = personas::trim_past_count(&mut nvs) {
         log::warn!("Persona registry: leftovers past the count stay for now: {e}");
     }

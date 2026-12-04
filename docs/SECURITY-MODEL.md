@@ -1307,11 +1307,13 @@ is always a press on the board, whichever way the request arrives:
   only, and only inside the authenticated operator channel. This is accepted
   deliberately: a `created_at` window would break legitimate clients with
   skewed clocks, while the durable challenge already anchors every mutation.
-- **No wired rate limiting:** the April design's 60 req/60 s per-client
-  counter exists (`policy.rs`) but is not consulted in dispatch. Abuse is
-  bounded instead by policy gating (unknown clients are button-only), the
-  unbound-peer denial set, and the bounded approval machinery. Wiring the
-  counter in is future hardening, documented here so the gap is honest.
+- **No rate limiting:** the April design's 60 req/60 s per-client counter
+  was never consulted in dispatch, and was removed on 2026-12-04 with its
+  session fields (`policy.rs`), so a session holds only a switched persona
+  and a recency stamp. Abuse is bounded instead by policy gating (unknown
+  clients are button-only), the unbound-peer denial set, and the bounded
+  approval machinery. A rate limit would be new work, documented here so
+  the gap is honest.
 - **PIN KDF cost scales per identity:** unlocking pays the PBKDF2-HMAC-SHA256
   cost (100k rounds) once per sealed master — about 26 s for three identities
   on current hardware (HARDWARE-TEST-CHECKLIST), so boot unlock allows 60 s.

@@ -73,13 +73,13 @@ made on this firmware stays within the budget. A label stored before the
 cap is kept as it is, at any length. If such a label is tens of KB long,
 that slot makes a page of its own, larger than the budget. If its page is
 more than NIP-44 can carry (65,535 bytes), it is refused as `client list too
-large for one reply (<n> bytes; the limit is 65535)`, as the whole list
+large for one reply (at least <n> bytes; the limit is 65535)`, as the whole list
 always was, and the walk cannot get past that slot until it is renamed.
 Nothing Sapwood creates comes close.
 
 Errors are the same strings as the whole list:
 
-- `client list too large for one reply (<n> bytes; the limit is 65535)`
+- `client list too large for one reply (at least <n> bytes; the limit is 65535)`
 - `device low on memory; state unchanged, retry shortly` (no block for the
   page, or the transport guard). Retrying the same `from` is safe.
 - the `invalid params.from` error above.
@@ -300,7 +300,11 @@ Where the slot list is read:
   `{"error": "<reason>"}`. Before, it sent 500 `ESP32 sent NACK`. So
   `slot list too large`, `backup too large for one frame`, `bad slot list
   cursor`, `slots full` and `label too long: at most 64 bytes` reach Sapwood
-  verbatim. A bare NACK keeps its old answer.
+  verbatim. A bare NACK keeps its old answer. The owner saying no is not a
+  refusal: `denied` (provision, derive, network config) is HTTP 403
+  `request denied`, and a backup export declined on the board is HTTP 409
+  `user did not confirm the operation`, the answers a declined slot update
+  and a declined import already gave (before, both were 500).
 
 ## Cross-version matrix
 

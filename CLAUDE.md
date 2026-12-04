@@ -749,15 +749,20 @@ one of tens of KB still pages alone, and one over NIP-44's limit still stops
 the walk there. FIRMWARE_INFO and the device operator's full `get_status`
 carry `max_client_slots` (32; `mgmt::MAX_CLIENT_SLOTS_KEY`), in neither
 delegate shape; a host reads it, else the capability, else 16. The
-device-wide session table holds 64 (`MAX_SESSIONS`, was 32): 72 B a session
-on the ESP32 (measured from a T-Display build), 4,608 B full, one vector
-that grows from 32 to 64 places once (both held while it moves). A full
-table evicts the least recently used session with no persona switched in
-(`session_to_evict`), and one with a persona only when every session has
-one: an evicted switched session's app is served as the master on its next
-request until it switches again, as after a reboot. heartwoodd passes a
-NACK's reason through (`BackendError::Refused`, HTTP 422) instead of 500
-`ESP32 sent NACK`. Downgrade: every release up to beta.43 holds 16. Those
+device-wide session table holds 64 (`MAX_SESSIONS`, was 32). A session holds
+only the persona its client switched in and a recency stamp (the unwired
+60-a-minute rate counter and its fields are gone): 56 B on the ESP32
+(measured from a T-Display build), 3,584 B full, one vector that grows by
+`try_reserve` (`room_for_session`; a stranger decides when, with a
+throwaway key per connect), and evicts into the capacity it holds when the
+grow fails. A full table evicts the least recently used session with no
+persona switched in (`session_to_evict`), and one with a persona only when
+every session has one: an evicted switched session's app is served as the
+master on its next request until it switches again, as after a reboot.
+heartwoodd passes a NACK's reason through (`BackendError::Refused`, HTTP
+422) instead of 500 `ESP32 sent NACK`, except the owner saying no: `denied`
+(provision, derive, network config) is 403 and a declined backup export 409,
+as a declined slot update and import always were. Downgrade: every release up to beta.43 holds 16. Those
 that read the record quarantine an identity whose table holds more than 16
 slots or any index of 16 or more (record or JSON alike; pinned against a
 hand copy of the old rule,
@@ -784,9 +789,12 @@ by building it, and refuses `backup too large for one frame` before any
 hold: 5.6 KB peak at the family target (17/17/16, 53,002 B) against 130 KB
 with a 64 KB block for building it whole (`common/tests/backup_export_memory.rs`,
 the family fixture of the backup-chunks design). The count adds each slot's
-label before writing the slot and stops, with a lower bound, once the frame
-is passed, so an uncapped stored label is never copied for it (40,000 bytes:
-4.9 KB peak). A fitting export is written once into one
+label and method names at their escaped length (`policy::slot_json_floor`;
+a control byte is six bytes as `\u00XX`) before writing the slot, and stops
+with a lower bound once the frame is passed, so an uncapped stored label is
+never copied for it (40,000 bytes, or 20,000 control bytes: under 5 KB
+peak). The `list_clients` and USB slot list counters stop on the same floor,
+answering `too large` with "at least <n> bytes". A fitting export is written once into one
 buffer reserved fallibly at its counted length plus the frame
 (`backup::encode_export`) and framed in place, NACK `low memory` if there is
 no block; a chunked backup is not built. A pairing request that may change
@@ -796,7 +804,7 @@ slot authority clones its identity's whole table first
 14,365 B in 129 blocks at 32 typical pairings on the host, the largest the
 table vector (10,752 B, 336 B a slot), a known peak; a bounded alternative
 would need an error path at a dozen call sites. Image: T-Display
-+4,592 B against `origin/main` `4805b5b` (2,321,744 to 2,326,336 of
++5,232 B against `origin/main` `4805b5b` (2,321,744 to 2,326,976 of
 3,145,728, M4 release builds of the merged tree); Heltec not built (paused).
 
 Next: bench the note locker (checklist section 13) and the remaining hardware verification of the encrypted-at-rest flows (USB auto-unlock and Hard-mode signing passed on real hardware 2026-08-13; see docs/HARDWARE-TEST-CHECKLIST.md section 7), the 2026-08-14 fixes and features (checklist section 8, not yet bench-run), and the Soft-mode approval path (fixed 2026-08-08: approvals were re-queued and the signed envelope dropped). Task watchdog landed 2026-08-08 (60 s, panic → crash crumb, fed by every blocking loop). JTAG disable is deliberately excluded — it requires eFuse burning, which permanently locks the chip (see docs/memory/feedback_no_efuse.md); physical security is the model. Sapwood tier badge/unlock/approvals/backup UI is in the sapwood repo.

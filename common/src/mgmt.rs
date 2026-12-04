@@ -454,6 +454,14 @@ pub fn encode_usb_slot_list(slots: &[ConnectSlot]) -> Result<String, ListClients
 /// and the USB slot list, and holds up to 32 pairings per identity.
 pub const LIST_CLIENTS_PAGED_CAPABILITY: &str = "list_clients_paged_v1";
 
+/// FIRMWARE_INFO and the device operator's full `get_status` name the
+/// per-identity pairing cap under this key, so a manager on the cable alone
+/// (which has no `capabilities`) can tell 32 from 16. Device-wide like the
+/// other operator fields, so neither delegate status shape carries it; a
+/// delegate reads the capability above instead. A host that finds neither
+/// assumes 16.
+pub const MAX_CLIENT_SLOTS_KEY: &str = "max_client_slots";
+
 /// The most bytes a page of `list_clients` or of the USB slot list is
 /// filled to, the whole reply included (id, envelope and `next`), unless its
 /// one slot alone is larger. 8 KB: 32 typical pairings take five pages (the
@@ -1470,6 +1478,23 @@ mod tests {
         let mut sorted = slots.to_vec();
         sorted.sort_by_key(|s| s.slot_index);
         sorted
+    }
+
+    #[cfg(feature = "seed-encrypt")]
+    #[test]
+    fn max_client_slots_is_in_neither_delegate_status_shape() {
+        use crate::at_rest_status::{DELEGATE_STATUS_FALLBACK_KEYS, DELEGATE_STATUS_KEYS};
+        assert!(!DELEGATE_STATUS_KEYS.contains(&MAX_CLIENT_SLOTS_KEY));
+        assert!(!DELEGATE_STATUS_FALLBACK_KEYS.contains(&MAX_CLIENT_SLOTS_KEY));
+        // Both surfaces write it from the one constant, and get_status only
+        // after the delegate branch has returned.
+        let main = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../firmware/src/main.rs")).unwrap();
+        let info = &main[main.find("pub fn firmware_info_json(").unwrap()..];
+        assert!(info[..info.find("\n}\n").unwrap()].contains("MAX_CLIENT_SLOTS_KEY"));
+        let relay = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../firmware/src/relay.rs")).unwrap();
+        let delegate_return = relay.find("return Ok(serde_json::Value::Object(fields));").unwrap();
+        let written = relay.find("status[mgmt::MAX_CLIENT_SLOTS_KEY]").unwrap();
+        assert!(delegate_return < written);
     }
 
     #[cfg(feature = "nip46")]

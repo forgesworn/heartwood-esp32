@@ -11764,6 +11764,8 @@ fn dispatch_mgmt(
             // `json!` they cost about 1.1 KB more app image than here.
             status["min_free_heap"] = unsafe { esp_idf_svc::sys::esp_get_minimum_free_heap_size() }.into();
             status["relay_connects"] = RELAY_CONNECTS.load(Ordering::Relaxed).into();
+            // The pairing cap, for a manager to read rather than infer.
+            status[mgmt::MAX_CLIENT_SLOTS_KEY] = heartwood_common::policy::MAX_CONNECT_SLOTS.into();
             status[heartwood_common::task_stacks::STACK_FREE_KEY] = stack_free();
             // Stored lengths of the largest hot blob and each cached picture
             // (`nvs_budget::BlobSizes`): lengths only, full reply only.

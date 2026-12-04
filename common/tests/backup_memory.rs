@@ -276,6 +276,16 @@ fn exported(table: &[ConnectSlot]) -> Vec<ConnectSlot> {
 /// frame (`frame::build_frame` reserves payload plus overhead and copies),
 /// modelled past the frame limit as if it were not there.
 fn current_export(tables: &[Vec<ConnectSlot>]) -> Vec<u8> {
+    let json = current_export_json(tables);
+    let mut frame = Vec::with_capacity(json.len() + FRAME_OVERHEAD);
+    frame.extend_from_slice(&json);
+    drop(frame);
+    json
+}
+
+/// The same up to `serde_json::to_vec`, where phase C's refusal of an export
+/// over one frame branches off: no frame copy is made on that path.
+fn current_export_json(tables: &[Vec<ConnectSlot>]) -> Vec<u8> {
     let masters = tables
         .iter()
         .enumerate()
@@ -296,11 +306,7 @@ fn current_export(tables: &[Vec<ConnectSlot>]) -> Vec<u8> {
         note_inventory: Some(NoteInventory::Entries(inventory())),
         note_inventory_unreadable: 0,
     };
-    let json = serde_json::to_vec(&payload).unwrap();
-    let mut frame = Vec::with_capacity(json.len() + FRAME_OVERHEAD);
-    frame.extend_from_slice(&json);
-    drop(frame);
-    json
+    serde_json::to_vec(&payload).unwrap()
 }
 
 /// `handle_import` on the plaintext a host sends (the matched masters, the
@@ -772,6 +778,9 @@ fn backup_heap_cost() {
 
         // Today's export.
         let (json, export) = measure(|| current_export(&live));
+        let (refused, refusal) = measure(|| current_export_json(&live));
+        assert_eq!(refused, json);
+        drop(refused);
         let v1: serde_json::Value = serde_json::from_slice(&json).unwrap();
 
         // Today's import, onto empty tables and over full ones.
@@ -857,6 +866,10 @@ fn backup_heap_cost() {
             "{:<26} staged import, 8K chunks: largest single allocation {} B (onto empty) / {} B (over full); \
              3K chunks: peak {} / {} B, largest {} B",
             "", stage_empty.largest, stage_full.largest, small_empty.peak, small_full.peak, small_empty.largest,
+        );
+        println!(
+            "{:<26} today's export up to the one-frame refusal (no frame copy): peak {} B, largest {} B",
+            "", refusal.peak, refusal.largest,
         );
 
         // Ceilings. Today's export holds the JSON, its frame copy and a

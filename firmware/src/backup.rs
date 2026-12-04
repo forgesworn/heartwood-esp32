@@ -6,46 +6,186 @@ use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use zeroize::Zeroize;
 
 use heartwood_common::backup::{
-    BackupMaster, BackupPayload, ExportEncodeError, ExportMaster, ExportView, ImportRefusal, BACKUP_NACK_DECLINED,
+    ExportEncodeError, ExportMaster, ExportView, ImportRefusal, NoteInventoryEntry,
+    BACKUP_NACK_DECLINED,
 };
+use heartwood_common::backup_stream::{self as stream, ChunkAsk, ExportBegin, ExportStreamError, ServeError};
 use heartwood_common::hex::hex_encode;
 use heartwood_common::types::{
-    FRAME_TYPE_BACKUP_EXPORT_RESPONSE, FRAME_TYPE_BACKUP_IMPORT_RESPONSE,
-    FRAME_TYPE_NACK,
+    FRAME_TYPE_ACK, FRAME_TYPE_BACKUP_CHUNK, FRAME_TYPE_BACKUP_EXPORT_RESPONSE, FRAME_TYPE_BACKUP_IMPORT_RESPONSE,
+    FRAME_TYPE_BACKUP_IMPORT_ACK, FRAME_TYPE_BACKUP_STREAM_BEGIN, FRAME_TYPE_NACK,
 };
 
 use crate::masters::LoadedMaster;
-use crate::policy::PolicyEngine;
+use crate::policy::{BackupApply, PolicyEngine};
 use crate::protocol;
 use crate::serial::SerialPort;
 use crate::session;
 
+/// What an export session keeps between its card and its last chunk: the
+/// inventory the card counted (the `I` record sends that same inventory,
+/// at most 16 entries) and the card's summary for the closing screen.
+pub struct ExportData {
+    inventory: Vec<NoteInventoryEntry>,
+    unreadable: u32,
+    summary: String,
+}
+
+/// The board's one backup transfer (an export or an import), RAM only.
+pub type BackupSessions = stream::StreamSessions<ExportData>;
+
+/// Milliseconds since boot, the session clock.
+pub fn now_ms() -> u64 {
+    crate::uptime_ms()
+}
+
 /// Handle BACKUP_EXPORT_REQUEST (0x50).
 ///
-/// Collects all master metadata, connection slots (with secrets), and
-/// the bridge secret into a BackupPayload JSON and sends it back.
+/// An empty payload (or any but `[0x01]`) is the one-frame export, exactly
+/// as before: all master metadata, connection slots (with secrets), and the
+/// bridge secret as one BackupPayload JSON in 0x51. `[0x01]` asks for the
+/// record stream instead (`handle_stream_export`). Either way a new request
+/// ends any backup transfer still open.
 ///
 /// Bearer notes ride along as a non-spendable INVENTORY only (#86): the
 /// public commitment each mint already files a note under, plus amount,
 /// mint, state and timestamps. No `k1`, no note key, nothing from which
 /// either can be derived. Restoring this file cannot move a satoshi, it can
 /// only tell you what a dead board took with it.
+#[allow(clippy::too_many_arguments)]
 pub fn handle_export(
     usb: &mut SerialPort<'_>,
+    request: &[u8],
     loaded_masters: &[LoadedMaster],
     policy_engine: &PolicyEngine,
     nvs: &EspNvs<NvsDefault>,
     display: &mut crate::oled::Display<'_>,
     buttons: &crate::button::Buttons<'_>,
+    sessions: &mut BackupSessions,
 ) {
+    sessions.end();
+    let (note_inventory, unreadable_notes, summary) = export_summary(loaded_masters, policy_engine);
+    if request == [stream::EXPORT_STREAM_REQUEST] {
+        handle_stream_export(
+            usb,
+            loaded_masters,
+            policy_engine,
+            nvs,
+            display,
+            buttons,
+            sessions,
+            ExportData { inventory: note_inventory, unreadable: unreadable_notes, summary },
+        );
+        return;
+    }
+    // Sized before the card, so an export one frame cannot carry is refused
+    // before anyone holds the button for it. A count, not a build: nothing
+    // the size of the export is allocated to learn that it is too large.
+    let metadata = export_metadata(loaded_masters);
+    let masters = export_masters(&metadata, policy_engine);
+    let placeholder = redacted_placeholder(nvs);
+    let counted = heartwood_common::backup::export_len(&ExportView {
+        device_id: &placeholder,
+        masters: &masters,
+        bridge_secret: &placeholder,
+        note_inventory: &note_inventory,
+        note_inventory_unreadable: unreadable_notes,
+        redacted: true,
+    });
+    let counted = match counted {
+        Ok(len) if heartwood_common::backup::export_fits_one_frame(len) => len,
+        Ok(len) => {
+            log::warn!("Backup export: {len} bytes, over one frame; refused before the card");
+            refuse(usb, display, heartwood_common::backup::EXPORT_TOO_LARGE, "Backup too large\nfor one frame");
+            return;
+        }
+        Err(e) => {
+            log::error!("Backup export could not be sized: {e:?}");
+            refuse(usb, display, b"export failed on the board", "Backup export\nfailed");
+            return;
+        }
+    };
+
+    let result = crate::approval::run_approval_loop(
+        display,
+        buttons,
+        30,
+        |d, remaining| {
+            let msg = format!("Export backup?\n{summary}");
+            crate::oled::show_change_approval(d, &msg, remaining, 30);
+        },
+    );
+
+    if !matches!(result, crate::approval::ApprovalResult::Approved) {
+        log::info!("Backup export denied by user");
+        protocol::write_frame(usb, FRAME_TYPE_NACK, BACKUP_NACK_DECLINED);
+        return;
+    }
+
+    // The device_id fingerprint and the bridge secret for the payload.
+    let (device_id, mut bridge_hex) = bridge_fields(nvs);
+
+    // created_at = 0; heartwoodd sets the real timestamp on the Pi side.
+    // Written straight from the tables into one buffer reserved fallibly at
+    // the counted length plus the frame (`backup::encode_export`), then
+    // framed in place: no clone of any table, no second copy for the frame.
+    let encoded = heartwood_common::backup::encode_export(
+        &ExportView {
+            device_id: &device_id,
+            masters: &masters,
+            bridge_secret: bridge_hex.as_str(),
+            note_inventory: &note_inventory,
+            // Carried in the FILE, not only in the log above: an export
+            // taken on a locked board would otherwise be byte-identical to
+            // one taken on an empty locker, and "I could not see N of them"
+            // is a different statement from "there were none".
+            note_inventory_unreadable: unreadable_notes,
+            redacted: false,
+        },
+        counted,
+    );
+    bridge_hex.zeroize();
+
+    match encoded {
+        Ok(json) => {
+            if json.len() != counted {
+                log::warn!("Backup export: {} bytes against {counted} counted", json.len());
+            }
+            log::info!("Backup export: {} masters, {} bytes", masters.len(), json.len());
+            protocol::write_owned_frame(usb, FRAME_TYPE_BACKUP_EXPORT_RESPONSE, json);
+            // Repaint, or the OLED is left on the approval card forever: the
+            // operator sees "approved" and nothing else, reads the device as
+            // hung, and reaches for the power. handle_import has always closed
+            // with "Restore complete"; export was the odd one out.
+            crate::oled::show_change_done(display, "Backup exported", &summary);
+            esp_idf_hal::delay::FreeRtos::delay_ms(1200);
+        }
+        // A backstop: the count before the card refuses these already.
+        Err(ExportEncodeError::TooLarge) => {
+            log::warn!("Backup export: over one frame after the hold; refused");
+            refuse(usb, display, heartwood_common::backup::EXPORT_TOO_LARGE, "Backup too large\nfor one frame");
+        }
+        Err(ExportEncodeError::LowMemory) => {
+            log::warn!("Backup export: no {counted}-byte block; refused");
+            refuse(usb, display, b"low memory", "Backup export\nlow memory");
+        }
+        Err(ExportEncodeError::Encode) => {
+            log::error!("Backup export serialisation failed");
+            refuse(usb, display, b"export failed on the board", "Backup export\nfailed");
+        }
+    }
+}
+
+/// The inventory an export carries and the card's summary of it: read
+/// BEFORE the card, so the operator is told what is actually about to
+/// leave, including that some notes could not be read.
+fn export_summary(loaded_masters: &[LoadedMaster], policy_engine: &PolicyEngine) -> (Vec<NoteInventoryEntry>, u32, String) {
     let total_slots: usize = loaded_masters
         .iter()
         .map(|m| policy_engine.list_slots(m.slot).len())
         .sum();
-
-    // Read the inventory BEFORE the card, so the operator is told what is
-    // actually about to leave, including that some notes could not be read.
     let (note_inventory, unreadable_notes) = crate::notes::backup_inventory();
+    let unreadable_notes = u32::try_from(unreadable_notes).unwrap_or(u32::MAX);
     if unreadable_notes > 0 {
         log::warn!(
             "[backup] {unreadable_notes} note record(s) unreadable this boot \
@@ -86,118 +226,206 @@ pub fn handle_export(
         }
     };
 
-    // Sized before the card, so an export one frame cannot carry is refused
-    // before anyone holds the button for it. A count, not a build: nothing
-    // the size of the export is allocated to learn that it is too large.
+    (note_inventory, unreadable_notes, summary)
+}
+
+/// The device id and bridge secret a placeholder stands for in a redacted
+/// view (sized before the card): 64 zeroes when the board has a bridge
+/// secret, else nothing, the lengths the real ones have.
+fn redacted_placeholder(nvs: &EspNvs<NvsDefault>) -> String {
+    let bridge_present = session::read_bridge_secret(nvs).map(|mut secret| secret.zeroize()).is_some();
+    if bridge_present { "0".repeat(64) } else { String::new() }
+}
+
+/// The device id, SHA-256 of the bridge secret (a non-secret fingerprint),
+/// and the bridge secret as hex; both empty when the board has none.
+fn bridge_fields(nvs: &EspNvs<NvsDefault>) -> (String, zeroize::Zeroizing<String>) {
+    match session::read_bridge_secret(nvs) {
+        Some(mut secret) => {
+            use sha2::{Digest, Sha256};
+            let device_id = hex_encode(&Sha256::digest(secret));
+            let hex = zeroize::Zeroizing::new(hex_encode(&secret));
+            secret.zeroize();
+            (device_id, hex)
+        }
+        None => (String::new(), zeroize::Zeroizing::new(String::new())),
+    }
+}
+
+/// The record stream's export after a request for it: the stream measured
+/// over the redacted view before the card (a pairing too large to travel
+/// is refused by name, before anyone holds the button), the card, the
+/// stream measured again over the real view, which must have the same
+/// records and bytes, then a random session and BACKUP_STREAM_BEGIN (0x68).
+/// The host pulls the chunks (`handle_chunk_request`). Nothing here holds
+/// more than one record of the backup at a time.
+#[allow(clippy::too_many_arguments)]
+fn handle_stream_export(
+    usb: &mut SerialPort<'_>,
+    loaded_masters: &[LoadedMaster],
+    policy_engine: &PolicyEngine,
+    nvs: &EspNvs<NvsDefault>,
+    display: &mut crate::oled::Display<'_>,
+    buttons: &crate::button::Buttons<'_>,
+    sessions: &mut BackupSessions,
+    data: ExportData,
+) {
     let metadata = export_metadata(loaded_masters);
     let masters = export_masters(&metadata, policy_engine);
-    let bridge_present = session::read_bridge_secret(nvs).map(|mut secret| secret.zeroize()).is_some();
-    let placeholder = if bridge_present { "0".repeat(64) } else { String::new() };
-    let counted = heartwood_common::backup::export_len(&ExportView {
+    let placeholder = redacted_placeholder(nvs);
+    let before = stream::export_manifest(&ExportView {
         device_id: &placeholder,
         masters: &masters,
         bridge_secret: &placeholder,
-        note_inventory: &note_inventory,
-        note_inventory_unreadable: unreadable_notes as u32,
+        note_inventory: &data.inventory,
+        note_inventory_unreadable: data.unreadable,
         redacted: true,
     });
-    let counted = match counted {
-        Ok(len) if heartwood_common::backup::export_fits_one_frame(len) => len,
-        Ok(len) => {
-            log::warn!("Backup export: {len} bytes, over one frame; refused before the card");
-            refuse(usb, display, heartwood_common::backup::EXPORT_TOO_LARGE, "Backup too large\nfor one frame");
-            return;
-        }
+    let before = match before {
+        Ok((manifest, _)) => manifest,
         Err(e) => {
-            log::error!("Backup export could not be sized: {e:?}");
-            refuse(usb, display, b"export failed on the board", "Backup export\nfailed");
+            refuse_stream(usb, display, e);
             return;
         }
     };
 
-    let result = crate::approval::run_approval_loop(
-        display,
-        buttons,
-        30,
-        |d, remaining| {
-            let msg = format!("Export backup?\n{summary}");
-            crate::oled::show_change_approval(d, &msg, remaining, 30);
-        },
-    );
-
+    let result = crate::approval::run_approval_loop(display, buttons, 30, |d, remaining| {
+        let msg = format!("Export backup?\n{}", data.summary);
+        crate::oled::show_change_approval(d, &msg, remaining, 30);
+    });
     if !matches!(result, crate::approval::ApprovalResult::Approved) {
         log::info!("Backup export denied by user");
         protocol::write_frame(usb, FRAME_TYPE_NACK, BACKUP_NACK_DECLINED);
         return;
     }
 
-    // Read bridge secret for the device_id fingerprint and backup payload.
-    let bridge_secret = session::read_bridge_secret(nvs);
-
-    // device_id = SHA-256(bridge_secret) -- non-secret fingerprint.
-    let device_id = match &bridge_secret {
-        Some(secret) => {
-            use sha2::{Digest, Sha256};
-            hex_encode(&Sha256::digest(secret))
+    let (device_id, bridge_hex) = bridge_fields(nvs);
+    let after = stream::export_manifest(&ExportView {
+        device_id: &device_id,
+        masters: &masters,
+        bridge_secret: bridge_hex.as_str(),
+        note_inventory: &data.inventory,
+        note_inventory_unreadable: data.unreadable,
+        redacted: false,
+    });
+    drop(bridge_hex);
+    let manifest = match after {
+        // The card covered this many records and bytes; a change while it
+        // was up (a pairing saved, a label renamed) is not exported.
+        Ok((manifest, _)) if manifest.records == before.records && manifest.bytes == before.bytes => manifest,
+        Ok(_) => {
+            log::warn!("Backup export: the tables changed while the card was up");
+            refuse(usb, display, stream::NACK_CHANGED, "Backup changed\nexport again");
+            return;
         }
-        None => String::new(),
+        Err(e) => {
+            refuse_stream(usb, display, e);
+            return;
+        }
     };
+    let mut session: stream::SessionId = [0; stream::SESSION_ID_LEN];
+    crate::fill_random(&mut session);
+    log::info!("Backup export: streaming {} records, {} bytes", manifest.records, manifest.bytes);
+    crate::oled::show_change_done(display, "Sending backup", &data.summary);
+    sessions.start_export(session, manifest, data, now_ms());
+    let begin = ExportBegin { session, manifest, budget: stream::EXPORT_BUDGET };
+    protocol::write_frame(usb, FRAME_TYPE_BACKUP_STREAM_BEGIN, &begin.encode());
+}
 
-    let mut bridge_hex = bridge_secret
-        .map(|mut s| {
-            let hex = hex_encode(&s);
-            s.zeroize();
-            hex
-        })
-        .unwrap_or_default();
-
-    // created_at = 0; heartwoodd sets the real timestamp on the Pi side.
-    // Written straight from the tables into one buffer reserved fallibly at
-    // the counted length plus the frame (`backup::encode_export`), then
-    // framed in place: no clone of any table, no second copy for the frame.
-    let encoded = heartwood_common::backup::encode_export(
-        &ExportView {
-            device_id: &device_id,
-            masters: &masters,
-            bridge_secret: &bridge_hex,
-            note_inventory: &note_inventory,
-            // Carried in the FILE, not only in the log above: an export
-            // taken on a locked board would otherwise be byte-identical to
-            // one taken on an empty locker, and "I could not see N of them"
-            // is a different statement from "there were none".
-            note_inventory_unreadable: unreadable_notes as u32,
-            redacted: false,
-        },
-        counted,
-    );
-    bridge_hex.zeroize();
-
-    match encoded {
-        Ok(json) => {
-            if json.len() != counted {
-                log::warn!("Backup export: {} bytes against {counted} counted", json.len());
-            }
-            log::info!("Backup export: {} masters, {} bytes", masters.len(), json.len());
-            protocol::write_owned_frame(usb, FRAME_TYPE_BACKUP_EXPORT_RESPONSE, json);
-            // Repaint, or the OLED is left on the approval card forever: the
-            // operator sees "approved" and nothing else, reads the device as
-            // hung, and reaches for the power. handle_import has always closed
-            // with "Restore complete"; export was the odd one out.
-            crate::oled::show_change_done(display, "Backup exported", &summary);
-            esp_idf_hal::delay::FreeRtos::delay_ms(1200);
+/// Refuse a streamed export that cannot be written, naming a pairing too
+/// large to travel.
+fn refuse_stream(usb: &mut SerialPort<'_>, display: &mut crate::oled::Display<'_>, e: ExportStreamError) {
+    match e {
+        ExportStreamError::RecordTooLarge { master_slot, slot_index } => {
+            log::warn!("Backup export: identity {master_slot} slot {slot_index:?} too large for a frame; refused");
+            let reason = stream::record_too_large_reason(master_slot, slot_index);
+            refuse(usb, display, reason.as_bytes(), "Pairing too large\nto back up");
         }
-        // A backstop: the count before the card refuses these already.
-        Err(ExportEncodeError::TooLarge) => {
-            log::warn!("Backup export: over one frame after the hold; refused");
-            refuse(usb, display, heartwood_common::backup::EXPORT_TOO_LARGE, "Backup too large\nfor one frame");
+        ExportStreamError::TooLarge => {
+            log::warn!("Backup export: too many records for a stream; refused");
+            refuse(usb, display, b"backup too large", "Backup too large");
         }
-        Err(ExportEncodeError::LowMemory) => {
-            log::warn!("Backup export: no {counted}-byte block; refused");
-            refuse(usb, display, b"low memory", "Backup export\nlow memory");
-        }
-        Err(ExportEncodeError::Encode) => {
-            log::error!("Backup export serialisation failed");
+        ExportStreamError::LowMemory => refuse(usb, display, b"low memory", "Backup export\nlow memory"),
+        ExportStreamError::BadCursor | ExportStreamError::Encode => {
+            log::error!("Backup export: the stream could not be written ({e:?})");
             refuse(usb, display, b"export failed on the board", "Backup export\nfailed");
+        }
+    }
+}
+
+/// Handle BACKUP_CHUNK_REQUEST (0x69): serve the export session's chunk
+/// from the asked record, after checking that the stream is still the one
+/// the card approved (`serve_export_chunk`, which re-counts and re-hashes
+/// it); a request from the end of the stream closes the session with ACK.
+/// A request naming no live session is NACKed and touches nothing.
+/// `screen_free`: nothing else is on the panel (the WiFi loop passes false
+/// while a relay card or a fresh result is up), so the closing screen may
+/// be drawn; the frames are answered the same either way.
+#[allow(clippy::too_many_arguments)]
+pub fn handle_chunk_request(
+    usb: &mut SerialPort<'_>,
+    payload: &[u8],
+    loaded_masters: &[LoadedMaster],
+    policy_engine: &PolicyEngine,
+    nvs: &EspNvs<NvsDefault>,
+    display: &mut crate::oled::Display<'_>,
+    sessions: &mut BackupSessions,
+    screen_free: bool,
+) {
+    let served = match sessions.chunk_request(payload, now_ms()) {
+        ChunkAsk::Unknown => {
+            protocol::write_frame(usb, FRAME_TYPE_NACK, stream::NACK_SESSION_UNKNOWN);
+            return;
+        }
+        ChunkAsk::End(data) => {
+            log::info!("Backup export: stream delivered");
+            protocol::write_frame(usb, FRAME_TYPE_ACK, &[]);
+            if screen_free {
+                crate::oled::show_change_done(display, "Backup exported", &data.summary);
+                esp_idf_hal::delay::FreeRtos::delay_ms(1200);
+            }
+            return;
+        }
+        ChunkAsk::Serve { from, session, manifest, data } => {
+            let metadata = export_metadata(loaded_masters);
+            let masters = export_masters(&metadata, policy_engine);
+            let (device_id, bridge_hex) = bridge_fields(nvs);
+            let view = ExportView {
+                device_id: &device_id,
+                masters: &masters,
+                bridge_secret: bridge_hex.as_str(),
+                note_inventory: &data.inventory,
+                note_inventory_unreadable: data.unreadable,
+                redacted: false,
+            };
+            stream::serve_export_chunk(&view, &session, &manifest, from)
+        }
+    };
+    match served {
+        Ok(chunk) => {
+            protocol::write_owned_frame_bytes(usb, FRAME_TYPE_BACKUP_CHUNK, chunk);
+        }
+        Err(ServeError::Changed) => {
+            sessions.end();
+            log::warn!("Backup export: the tables changed mid-stream; session ended");
+            if screen_free {
+                refuse(usb, display, stream::NACK_CHANGED, "Backup changed\nexport again");
+            } else {
+                protocol::write_frame(usb, FRAME_TYPE_NACK, stream::NACK_CHANGED);
+            }
+        }
+        Err(ServeError::Chunk(ExportStreamError::BadCursor)) => {
+            protocol::write_frame(usb, FRAME_TYPE_NACK, stream::NACK_BAD_CURSOR);
+        }
+        // The session stays: the host may ask again once the heap recovers.
+        Err(ServeError::Chunk(ExportStreamError::LowMemory)) => {
+            log::warn!("Backup export: no room for a chunk; the host may retry");
+            protocol::write_frame(usb, FRAME_TYPE_NACK, b"low memory");
+        }
+        Err(ServeError::Chunk(e)) => {
+            sessions.end();
+            log::error!("Backup export: a chunk could not be written ({e:?}); session ended");
+            protocol::write_frame(usb, FRAME_TYPE_NACK, b"export failed on the board");
         }
     }
 }
@@ -236,7 +464,9 @@ fn refuse(usb: &mut SerialPort<'_>, display: &mut crate::oled::Display<'_>, reas
 /// Receives a BackupPayload JSON with pre-matched masters (heartwoodd
 /// already filtered to only include masters whose pubkeys match the
 /// device's current provisioned masters). Shows a summary on the OLED,
-/// waits for physical button confirmation, then writes to NVS.
+/// waits for physical button confirmation, then writes to NVS. The record
+/// stream (0x6B to 0x6E) stages the same content record by record and then
+/// runs the same code from `restore_staged` on.
 ///
 /// Authority is never imported as-is (FW-H2):
 /// - every slot is re-validated through `sanitise_imported_slot`, the
@@ -265,19 +495,108 @@ pub fn handle_import(
     display: &mut crate::oled::Display<'_>,
     buttons: &crate::button::Buttons<'_>,
 ) {
-    // Parse the backup payload.
-    let backup: BackupPayload = match serde_json::from_slice(payload_bytes) {
-        Ok(b) => b,
-        Err(e) => {
-            log::error!("Backup import: invalid JSON: {e}");
-            protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &ImportRefusal::Malformed.response());
-            return;
+    match heartwood_common::backup::stage_one_frame_import(payload_bytes) {
+        Ok(staged) => restore_staged(usb, staged, loaded_masters, policy_engine, nvs, display, buttons),
+        Err(code) => {
+            log::warn!("Backup import refused before the card: {code:?}");
+            protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &code.response());
         }
-    };
+    }
+}
 
+/// Whether the heap can take a staging step of about `bytes` (the record
+/// stream asks before each one it can size): the free heap must keep
+/// [`IMPORT_HEAP_FLOOR`] beside it for the rest of the board (a TLS session
+/// on the WiFi tier), and the largest block must take the step's own
+/// allocation. Figures not bench-run.
+struct BoardHeap;
+
+/// Free heap an import leaves for everything else while it stages.
+const IMPORT_HEAP_FLOOR: usize = 12 * 1024;
+
+impl stream::HeapRoom for BoardHeap {
+    fn room_for(&self, bytes: usize) -> bool {
+        // SAFETY: read-only heap statistics.
+        let free = unsafe { esp_idf_svc::sys::esp_get_free_heap_size() } as usize;
+        let largest = unsafe { esp_idf_svc::sys::heap_caps_get_largest_free_block(esp_idf_svc::sys::MALLOC_CAP_8BIT) };
+        free >= bytes.saturating_add(IMPORT_HEAP_FLOOR) && largest >= bytes.min(16 * 1024)
+    }
+}
+
+/// Handle BACKUP_IMPORT_BEGIN (0x6B): end anything open, then stage a new
+/// stream under a random session if its declaration is sound and the heap
+/// can take it. Answers BACKUP_IMPORT_ACK (0x6C) with the session, or a
+/// 0x53 refusal. Writes nothing and draws nothing.
+pub fn handle_import_begin(usb: &mut SerialPort<'_>, payload: &[u8], sessions: &mut BackupSessions) {
+    let mut session: stream::SessionId = [0; stream::SESSION_ID_LEN];
+    crate::fill_random(&mut session);
+    let reply = sessions.begin_import(payload, session, &BoardHeap, now_ms());
+    write_import_reply(usb, reply);
+}
+
+/// Handle BACKUP_IMPORT_CHUNK (0x6D): stage its records if it is sent from
+/// the record the board expects next (a resend or a chunk ahead is ACKed
+/// with where to resume). A refusal ends the session. Writes nothing and
+/// draws nothing.
+pub fn handle_import_chunk(usb: &mut SerialPort<'_>, payload: &[u8], sessions: &mut BackupSessions) {
+    let reply = sessions.import_chunk(payload, &BoardHeap, now_ms());
+    write_import_reply(usb, reply);
+}
+
+fn write_import_reply(usb: &mut SerialPort<'_>, reply: stream::ImportReply) {
+    match reply {
+        stream::ImportReply::Ack(ack) => protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_ACK, &ack),
+        stream::ImportReply::Refused(code) => {
+            log::warn!("Backup import stream refused: {code:?}");
+            protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &code.response());
+        }
+        stream::ImportReply::Unknown => protocol::write_frame(usb, FRAME_TYPE_NACK, stream::NACK_SESSION_UNKNOWN),
+    }
+}
+
+/// Handle BACKUP_IMPORT_COMMIT (0x6E): the stream must have arrived whole,
+/// as declared (records, bytes, SHA-256), and in the one-frame import's
+/// shape. Then the same checks, RESTORE card and apply as 0x52
+/// (`restore_staged`), answering 0x53. The session ends either way.
+pub fn handle_import_commit(
+    usb: &mut SerialPort<'_>,
+    payload: &[u8],
+    loaded_masters: &[LoadedMaster],
+    policy_engine: &mut PolicyEngine,
+    nvs: &mut EspNvs<NvsDefault>,
+    display: &mut crate::oled::Display<'_>,
+    buttons: &crate::button::Buttons<'_>,
+    sessions: &mut BackupSessions,
+) {
+    match sessions.commit(payload) {
+        stream::CommitReply::Staged(staged) => {
+            restore_staged(usb, staged, loaded_masters, policy_engine, nvs, display, buttons)
+        }
+        stream::CommitReply::Refused(code) => {
+            log::warn!("Backup import stream refused at commit: {code:?}");
+            protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &code.response());
+        }
+        stream::CommitReply::Unknown => protocol::write_frame(usb, FRAME_TYPE_NACK, stream::NACK_SESSION_UNKNOWN),
+    }
+}
+
+/// A staged restore, from either path, from the shared checks on: grants
+/// migrated, duplicates refused, identities matched (`plan_restore`), the
+/// RESTORE card, the apply with rollback across masters
+/// (`PolicyEngine::apply_backup_restore`), then the bridge secret under its
+/// own card. Answers 0x53.
+fn restore_staged(
+    usb: &mut SerialPort<'_>,
+    staged: heartwood_common::backup::StagedImport,
+    loaded_masters: &[LoadedMaster],
+    policy_engine: &mut PolicyEngine,
+    nvs: &mut EspNvs<NvsDefault>,
+    display: &mut crate::oled::Display<'_>,
+    buttons: &crate::button::Buttons<'_>,
+) {
     // Note inventory: shape-checked for the log, then dropped. Nothing below
     // this point touches it, and nothing anywhere touches the note locker.
-    let inventory = heartwood_common::backup::inspect_imported_inventory(&backup);
+    let inventory = staged.inventory;
     if inventory.entries > 0 {
         log::info!(
             "Backup import: ignoring a {}-entry note inventory ({} malformed{}); \
@@ -300,110 +619,29 @@ pub fn handle_import(
             inventory.unreadable_notes
         );
     }
+    log::info!(
+        "Backup restore requires renewed persona consent; {} signing grants stripped",
+        staged.signing_stripped
+    );
 
-    // Count total slots to restore.
-    let total_slots: usize = backup.masters.iter()
-        .map(|m| m.connection_slots.len())
-        .sum();
-
-    if total_slots == 0 && backup.bridge_secret.is_empty() {
-        log::warn!("Backup import: nothing to restore");
-        protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &ImportRefusal::NothingToRestore.response());
-        return;
-    }
-
-    // Re-validate and sanitise every slot BEFORE any approval or write.
-    let mut masters = backup.masters;
-    let mut signing_stripped = 0usize;
-    for bm in &mut masters {
-        let cap = heartwood_common::policy::MAX_CONNECT_SLOTS as usize;
-        if bm.connection_slots.len() > cap {
-            log::warn!(
-                "Backup import refused: {} slots for one master exceeds the {cap}-slot capacity",
-                bm.connection_slots.len()
-            );
-            protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &ImportRefusal::TooManySlots.response());
+    let device: Vec<(u8, [u8; 32])> = loaded_masters.iter().map(|m| (m.slot, m.pubkey)).collect();
+    let plan = match heartwood_common::backup::plan_restore(staged, &device) {
+        Ok(plan) => plan,
+        Err(code) => {
+            log::warn!("Backup import refused: {code:?}");
+            protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &code.response());
             return;
         }
-        for slot in &mut bm.connection_slots {
-            // Signing and kind ceilings are stripped and the method ceiling
-            // re-validated (host-tested in common::policy).
-            match heartwood_common::policy::sanitise_imported_slot(slot) {
-                Ok(had_signing) => signing_stripped += usize::from(had_signing),
-                Err(e) => {
-                    log::warn!(
-                        "Backup import refused: slot {} on master slot {} fails policy validation: {e}",
-                        slot.slot_index,
-                        bm.slot
-                    );
-                    protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &ImportRefusal::InvalidSlot.response());
-                    return;
-                }
-            }
-        }
-    }
+    };
 
-    log::info!("Backup restore requires renewed persona consent; {signing_stripped} signing grants stripped");
-    for master in &mut masters {
-        heartwood_common::policy::remove_ambiguous_pubkeys(&mut master.connection_slots);
-        if heartwood_common::policy::migrate_client_grants(&mut master.connection_slots).is_err() {
-            protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &ImportRefusal::InvalidSlot.response());
-            return;
-        }
-    }
-    if masters.iter().enumerate().any(|(i, m)| masters[..i].iter().any(|previous| previous.pubkey == m.pubkey)) {
-        protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &ImportRefusal::DuplicateIdentity.response());
-        return;
-    }
-
-    // Match backup masters to device masters by pubkey. The device slot, not
-    // the backup's slot number, is where the restore lands.
-    let matched: Vec<(u8, &BackupMaster)> = masters
-        .iter()
-        .filter_map(|bm| {
-            loaded_masters
-                .iter()
-                .find(|m| hex_encode(&m.pubkey) == bm.pubkey)
-                .map(|dm| (dm.slot, bm))
-        })
-        .collect();
-    if matched.is_empty() && total_slots > 0 {
-        log::warn!("Backup import: no backup master matches a provisioned identity");
-        protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &ImportRefusal::NoMatchingIdentity.response());
-        return;
-    }
-
-    // Content summary on the OLED before the hold (FW-H2): labels and the
-    // signing grants being stripped, not a bare count. `restore_slots` counts
-    // only slots that will actually be written (matched masters). The approval
-    // card renders at most two ~25-glyph lines, so the summary is built to
-    // fit: labels preview, then the stripped-signing count (or the overwrite
-    // note) as a suffix.
-    let restore_slots: usize = matched
-        .iter()
-        .map(|(_, bm)| bm.connection_slots.len())
-        .sum();
-    let has_existing: bool = matched
-        .iter()
-        .any(|(device_slot, _)| !policy_engine.list_slots(*device_slot).is_empty());
-    if restore_slots > 0 || has_existing {
-        let prompt = if restore_slots > 0 {
-            format!("Restore {restore_slots} slots?\nRenew app consent")
-        } else {
-            // A matched master with no slots in the backup has its pairings
-            // wiped by the replace below — the prompt must exist for that.
-            "Replace pairings?\nbackup holds no slots".to_string()
-        };
-
-        let result = crate::approval::run_approval_loop(
-            display,
-            buttons,
-            30,
-            |d, remaining| {
-                crate::oled::show_change_approval(d, &prompt, remaining, 30);
-            },
-        );
-
+    // Content summary on the OLED before the hold (FW-H2). The card renders
+    // at most two ~25-glyph lines; a matched identity with no slots in the
+    // backup has its pairings wiped by the replace, so that needs the card.
+    let has_existing = plan.restores.iter().any(|(device_slot, _)| !policy_engine.list_slots(*device_slot).is_empty());
+    if let Some(prompt) = plan.prompt(has_existing) {
+        let result = crate::approval::run_approval_loop(display, buttons, 30, |d, remaining| {
+            crate::oled::show_change_approval(d, &prompt, remaining, 30);
+        });
         if !matches!(result, crate::approval::ApprovalResult::Approved) {
             log::info!("Backup import denied by user");
             protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &ImportRefusal::Declined.response());
@@ -411,90 +649,52 @@ pub fn handle_import(
         }
     }
 
-    // Retain rollback points for every attempted master. NVS is atomic per
-    // key, not across masters: never report a partially persisted restore as
-    // complete. A failed read-back may have committed, so compensate durably.
-    let mut restored_snapshots = Vec::new();
-    for (device_slot, backup_master) in &matched {
-        // A corrupt/quarantined table needs an explicit empty recovery baseline,
-        // verified before serving any authority. This is after the physical hold.
-        let recovered = policy_engine.recover_pairings_for_backup_restore(nvs, *device_slot);
-        if recovered {
-            restored_snapshots.push(policy_engine.snapshot_slot_state(*device_slot));
-            let slots = policy_engine.slots_mut(*device_slot);
-            slots.clear();
-            slots.extend(backup_master.connection_slots.iter().cloned());
-            policy_engine.slots_dirty = true;
-        }
-        if !recovered || !policy_engine.persist_slots(nvs, *device_slot) {
-            let mut rollback_ok = true;
-            for snapshot in restored_snapshots.into_iter().rev() {
-                rollback_ok &= policy_engine.restore_slot_state_durably(nvs, snapshot);
-            }
-            log::error!("Backup import failed: slot persistence; rollback verified={rollback_ok}");
-            crate::oled::show_error(display, if rollback_ok {
-                "Restore failed\nStorage error"
-            } else {
-                "Storage fault\nUse USB recovery"
-            });
-            // Long enough to read: it flashed past before Sapwood repainted.
-            esp_idf_hal::delay::FreeRtos::delay_ms(2500);
-            protocol::write_frame(
-                usb,
-                FRAME_TYPE_BACKUP_IMPORT_RESPONSE,
-                &if rollback_ok { ImportRefusal::StorageFailed } else { ImportRefusal::StorageFault }.response(),
-            );
-            return;
-        }
-
-        log::info!(
-            "Backup import: restored {} slots for master slot {}",
-            backup_master.connection_slots.len(),
-            device_slot
-        );
+    let heartwood_common::backup::RestorePlan { restores, bridge_secret, .. } = plan;
+    let outcome = policy_engine.apply_backup_restore(nvs, restores);
+    if outcome != BackupApply::Applied {
+        let verified = outcome == BackupApply::StorageFailed;
+        crate::oled::show_error(display, if verified { "Restore failed\nStorage error" } else { "Storage fault\nUse USB recovery" });
+        // Long enough to read: it flashed past before Sapwood repainted.
+        esp_idf_hal::delay::FreeRtos::delay_ms(2500);
+        let code = if verified { ImportRefusal::StorageFailed } else { ImportRefusal::StorageFault };
+        protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &code.response());
+        return;
     }
 
-    // Restore the bridge secret only under its OWN distinct approval — it
+    // Restore the bridge secret only under its OWN distinct approval: it
     // decides who can open an authenticated USB session at all, so it must
     // never ride the slot-restore hold (FW-H2). Denial skips the secret but
     // keeps the restored slots.
-    let mut bridge_secret = backup.bridge_secret;
     if bridge_secret.len() == 64 {
-        let decoded: Option<[u8; 32]> = heartwood_common::hex::hex_decode(&bridge_secret)
-            .ok()
-            .and_then(|v| v.try_into().ok());
+        let decoded: Option<[u8; 32]> = heartwood_common::hex::hex_decode(&bridge_secret).ok().and_then(|mut v| {
+            let secret = <[u8; 32]>::try_from(v.as_slice()).ok();
+            v.zeroize();
+            secret
+        });
         match decoded {
-            Some(secret_bytes) => {
+            Some(mut secret_bytes) => {
                 let action = if session::read_bridge_secret(nvs).is_some() {
                     "Replace bridge\nsecret?"
                 } else {
                     "Set bridge\nsecret?"
                 };
-                let result = crate::approval::run_approval_loop(
-                    display,
-                    buttons,
-                    30,
-                    |d, remaining| {
-                        crate::oled::show_change_approval(d, action, remaining, 30);
-                    },
-                );
+                let result = crate::approval::run_approval_loop(display, buttons, 30, |d, remaining| {
+                    crate::oled::show_change_approval(d, action, remaining, 30);
+                });
                 if matches!(result, crate::approval::ApprovalResult::Approved) {
                     match session::write_bridge_secret(nvs, &secret_bytes) {
                         Ok(()) => log::info!("Backup import: bridge secret restored"),
-                        Err(e) => {
-                            log::error!("Backup import: failed to write bridge secret: {e}")
-                        }
+                        Err(e) => log::error!("Backup import: failed to write bridge secret: {e}"),
                     }
                 } else {
                     log::info!("Backup import: bridge secret skipped (denied by user)");
                 }
+                secret_bytes.zeroize();
             }
-            None => {
-                log::warn!("Backup import: bridge secret is not valid 32-byte hex — skipped");
-            }
+            None => log::warn!("Backup import: bridge secret is not valid 32-byte hex, skipped"),
         }
     }
-    bridge_secret.zeroize();
+    drop(bridge_secret);
 
     log::info!("Backup import complete");
     crate::oled::show_change_done(display, "Restore complete", "App pairings imported");

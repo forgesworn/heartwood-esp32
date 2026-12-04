@@ -4374,9 +4374,10 @@ board as above. The previous beta's app image to hand for step 6.
    pairing listed as before (labels, methods in the same order, kinds, keys)
    and each paired app signs as before without a new card. `nvs_blobs`:
    `largest_hot` now about a sixth of step 1's (816 for the model's six),
-   and `nvs` available up by roughly the difference in entries. The log
-   shows `bytes of JSON now a N-byte record`. Reboot once more: the same,
-   and no migration line.
+   and `nvs` available up by roughly the difference in entries. The
+   T-Display builds with its console off (`CONFIG_ESP_CONSOLE_NONE`), so
+   read the outcome from `nvs_blobs`, not a log line. Reboot once more:
+   the same.
 3. Add pairings on that identity until it has 16. Expected: each is saved;
    the 17th is refused for the slot cap, not `storage_full`. Read `nvs` and
    `nvs_blobs` after the 16th (the model's sixteen typical pairings take
@@ -4393,8 +4394,8 @@ board as above. The previous beta's app image to hand for step 6.
 5. Downgrade (to a beta.13 or later image only; beta.12 and older read a
    record as no pairings and may overwrite it): flash the previous beta's
    app image. Expected: that identity
-   serves no pairing (its apps get no answer; the log says `Unreadable slot
-   table`), no `default` pairing appears even if `master_0_conn` is still
+   serves no pairing (its apps get no answer), no `default` pairing
+   appears even if `master_0_conn` is still
    on flash, and `largest_hot` is unchanged (nothing rewrote the table).
    Other identities still on JSON, if any, work as before.
 6. Re-upgrade: flash this image again. Expected: every pairing back, as in
@@ -4407,7 +4408,15 @@ A table this image cannot hold as a record (a slot with no grant snapshot,
 or a client key listed twice) stays JSON; nothing in Sapwood makes one, so
 it is host-tested only (`a_table_the_record_cannot_hold_is_still_saved_as_json`).
 
-On failure: keep the board as it is and record the log lines from the first
-boot, `nvs`, `nvs_blobs` and `list_clients`. A raw NVS dump holds slot
+With only the owner's board: run steps 1, 2, 3, 5 and 6, and skip 4 and
+7. Keep step 1's backup to hand throughout. On the previous beta (step 5)
+change nothing on that identity: pairing changes are refused while it is
+quarantined, and a backup restore there replaces the record with the
+backup's pairings. If anything does not match, flash this image again and
+restore step 1's backup.
+
+On failure: keep the board as it is and record `nvs`, `nvs_blobs` and
+`list_clients` (and the first boot's log lines on a board with a
+console). A raw NVS dump holds slot
 secrets (and the seeds on a board without a PIN or vault key): take one only
 from a scratch board, and treat it as key material.

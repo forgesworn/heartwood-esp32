@@ -780,6 +780,8 @@ impl SigningBackend for SoftBackend {
     }
 
     fn create_slot(&self, master: u8, label: &str) -> Result<Value, BackendError> {
+        // The owner typed it: refused, not cut, as the board refuses it.
+        policy::check_slot_label(label).map_err(|why| BackendError::Refused(why.into()))?;
         let mut secret_bytes = [0u8; 32];
         getrandom::getrandom(&mut secret_bytes)
             .map_err(|e| BackendError::Internal(format!("getrandom: {e}")))?;
@@ -833,6 +835,11 @@ impl SigningBackend for SoftBackend {
     }
 
     fn update_slot(&self, master: u8, index: u8, patch: Value) -> Result<Value, BackendError> {
+        // A rename is refused over the cap; no label leaves a stored one of
+        // any length alone.
+        if let Some(label) = patch.get("label").and_then(|v| v.as_str()) {
+            policy::check_slot_label(label).map_err(|why| BackendError::Refused(why.into()))?;
+        }
         let path = self.keyfile_path();
         let updated_slot = {
             let mut guard = self.state_write();
@@ -1716,6 +1723,33 @@ mod tests {
         assert_eq!(arr[0]["label"].as_str().unwrap(), "nostrudel");
         // Secret is redacted.
         assert_eq!(arr[0]["secret"].as_str().unwrap_or(""), "");
+    }
+
+    #[test]
+    fn a_slot_label_over_64_bytes_is_refused_and_a_stored_one_is_left_alone() {
+        let dir = TempDir::new().unwrap();
+        let backend = make_cheap_backend(&dir);
+        let master_slot = backend.create_master("test", 12).unwrap()["index"].as_u64().unwrap() as u8;
+
+        let refused = backend.create_slot(master_slot, &"x".repeat(65)).unwrap_err();
+        assert!(matches!(&refused, BackendError::Refused(r) if r == policy::SLOT_LABEL_TOO_LONG), "{refused:?}");
+        assert!(backend.list_slots(master_slot).unwrap().as_array().unwrap().is_empty());
+        let made = backend.create_slot(master_slot, &"\u{20AC}".repeat(21)).unwrap();
+        let index = made["slot_index"].as_u64().unwrap() as u8;
+
+        let rename = backend.update_slot(master_slot, index, serde_json::json!({"label": "y".repeat(65)}));
+        assert!(matches!(rename, Err(BackendError::Refused(_))));
+        // A label stored long (by an older heartwoodd) survives an update
+        // that does not rename it.
+        {
+            let mut guard = backend.state_write();
+            let state = guard.as_mut().unwrap();
+            let m = state.keystore.masters.iter_mut().find(|m| m.slot == master_slot).unwrap();
+            m.connection_slots[0].label = "z".repeat(200);
+        }
+        backend.update_slot(master_slot, index, serde_json::json!({"auto_approve": false})).unwrap();
+        let listed = backend.list_slots(master_slot).unwrap();
+        assert_eq!(listed[0]["label"].as_str().unwrap().len(), 200);
     }
 
     #[test]

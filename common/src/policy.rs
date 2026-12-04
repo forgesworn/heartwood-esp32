@@ -22,6 +22,41 @@ pub use crate::method_set::MethodSet;
 /// decided by the NVS growth gate first (`nvs_budget::growth_allowed`).
 pub const MAX_CONNECT_SLOTS: u8 = 32;
 
+/// The longest slot label a new pairing or a rename may set, in bytes of
+/// UTF-8. Set 2026-12-04: before it labels had no limit, so one long label
+/// made a `list_clients` page of its own and one past NIP-44's limit stopped
+/// a paged walk there. Only creation and rename apply it; a stored label of
+/// any length still decodes, lists, exports and imports, and nothing
+/// rewrites it.
+pub const MAX_SLOT_LABEL_LEN: usize = 64;
+
+/// The refusal where the owner or the operator typed the label.
+pub const SLOT_LABEL_TOO_LONG: &str = "label too long: at most 64 bytes";
+
+/// A label the owner or the operator typed: refused, not cut, over
+/// [`MAX_SLOT_LABEL_LEN`] bytes.
+pub fn check_slot_label(label: &str) -> Result<(), &'static str> {
+    if label.len() <= MAX_SLOT_LABEL_LEN {
+        Ok(())
+    } else {
+        Err(SLOT_LABEL_TOO_LONG)
+    }
+}
+
+/// A label an app supplied for itself (a `nostrconnect` name, `connect`
+/// metadata): cut to at most [`MAX_SLOT_LABEL_LEN`] bytes at a character
+/// boundary, so a long name never costs the app its pairing.
+pub fn truncate_slot_label(label: &str) -> &str {
+    if label.len() <= MAX_SLOT_LABEL_LEN {
+        return label;
+    }
+    let mut end = MAX_SLOT_LABEL_LEN;
+    while !label.is_char_boundary(end) {
+        end -= 1;
+    }
+    &label[..end]
+}
+
 /// Maximum client pubkeys retained per slot. A slot's secret is a shared
 /// credential, so every device that pairs with it is remembered and stays
 /// auto-approved. Beyond this cap the oldest entry is dropped (FIFO), never
@@ -1781,6 +1816,64 @@ pub fn unsaved_key_removal(stored: &[ConnectSlot], ram: &[ConnectSlot], slot_ind
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_path_that_names_a_pairing_applies_the_label_cap() {
+        // Firmware glue, read from its source: where the owner or operator
+        // types a label it is refused before anything is made or a card
+        // goes up; where an app names itself it is cut.
+        fn src(path: &str) -> String {
+            std::fs::read_to_string(std::format!("{}/../{path}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+        }
+        fn between<'a>(text: &'a str, from: &str, to: &str) -> &'a str {
+            let at = text.find(from).unwrap_or_else(|| panic!("{from}"));
+            let rest = &text[at..];
+            &rest[..rest.find(to).unwrap_or_else(|| panic!("{to} after {from}"))]
+        }
+        let relay = src("firmware/src/relay.rs");
+        let create = between(&relay, "\"create_client\" | \"create_client_v2\" => {", "\"nostrconnect\" | \"nostrconnect_v2\" => {");
+        let check = create.find("check_slot_label(&label)?").unwrap();
+        assert!(check < create.find(".create_slot(").unwrap() && check < create.find("create_slot_with_exact_policy(").unwrap());
+        let connect = between(&relay, "\"nostrconnect\" | \"nostrconnect_v2\" => {", "update_slot(");
+        assert!(connect.contains("truncate_slot_label("));
+        let update = between(&relay, "\"update_client\" => {", ".update_slot(master_slot, slot_index");
+        assert!(update.contains("check_slot_label(label)?"));
+        let handler = src("firmware/src/nip46_handler.rs");
+        assert!(between(&handler, "fn connect_app_label(", "\n}\n").contains("truncate_slot_label("));
+        let usb = src("firmware/src/connslot.rs");
+        let usb_create = between(&usb, "pub fn handle_create(", "\n}\n");
+        assert!(usb_create.find("check_slot_label(&label)").unwrap() < usb_create.find(".create_slot(").unwrap());
+        let usb_update = between(&usb, "pub fn handle_update(", "\n}\n");
+        assert!(usb_update.find("check_slot_label").unwrap() < usb_update.find("run_approval_loop(").unwrap());
+        // Site links refuse a label the phone sent over the same cap.
+        assert_eq!(crate::site_link::MAX_LABEL_LEN, MAX_SLOT_LABEL_LEN);
+        // The wallet pairing's own name is cleaned to 24 characters of
+        // printable ASCII, inside the cap.
+        assert!(between(&handler, "fn pair_wallet_label(", "\n}\n").contains(".take(24)"));
+    }
+
+    #[test]
+    fn slot_labels_are_capped_at_64_bytes_on_a_character_boundary() {
+        assert_eq!(check_slot_label(""), Ok(()));
+        assert_eq!(check_slot_label(&"a".repeat(64)), Ok(()));
+        assert_eq!(check_slot_label(&"a".repeat(65)), Err(SLOT_LABEL_TOO_LONG));
+        assert_eq!(check_slot_label(&"é".repeat(32)), Ok(()), "64 bytes of two-byte characters");
+        assert_eq!(check_slot_label(&"é".repeat(33)), Err(SLOT_LABEL_TOO_LONG));
+        assert_eq!(truncate_slot_label("short"), "short");
+        assert_eq!(truncate_slot_label(&"a".repeat(64)), "a".repeat(64));
+        assert_eq!(truncate_slot_label(&"a".repeat(200)), "a".repeat(64));
+        // 63 bytes, then a four-byte character across the cap: cut before it.
+        let across = format!("{}\u{1F600}tail", "a".repeat(63));
+        assert_eq!(truncate_slot_label(&across), "a".repeat(63));
+        // Three-byte characters: 21 of them are 63 bytes.
+        assert_eq!(truncate_slot_label(&"\u{20AC}".repeat(30)), "\u{20AC}".repeat(21));
+        for n in 0..80 {
+            let label = "\u{00E9}x".repeat(n);
+            let cut = truncate_slot_label(&label);
+            assert!(cut.len() <= MAX_SLOT_LABEL_LEN && label.starts_with(cut));
+            assert!(check_slot_label(cut).is_ok());
+        }
+    }
 
     fn sample_pubkey(c: char) -> String {
         c.to_string().repeat(64)

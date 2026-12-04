@@ -641,6 +641,15 @@ fn long_label(name: &str) -> String {
     format!("{name} {}", "x".repeat(300))
 }
 
+/// A pairing whose label is stored long, past the 64-byte cap a new pairing
+/// now gets: as older firmware or a restore leaves one, and these storage
+/// tests need a table of several chunks.
+fn create_long_slot(engine: &mut PolicyEngine, m: u8, name: &str, secret: String) -> Option<u8> {
+    let index = engine.create_slot(m, name.to_string(), secret)?;
+    let slot = engine.slots_mut(m).iter_mut().find(|s| s.slot_index == index)?;
+    slot.label = long_label(name);
+    Some(index)
+}
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -1034,7 +1043,7 @@ fn full_storage_drops_the_avatar_cache_before_refusing_pairings() {
     nvs.backend.seed("iman0", b"TheCryptoDonkey");
     nvs.backend.seed("imav3", &vec![0u8; 8194]);
     let mut engine = PolicyEngine::new();
-    engine.create_slot(0, long_label("app"), secret_hex(0x06)).unwrap();
+    create_long_slot(&mut engine, 0, "app", secret_hex(0x06)).unwrap();
     // No room for the table until the avatars go: they are dropped before
     // the write, and the write lands.
     nvs.backend.limit_headroom(20);
@@ -1044,7 +1053,7 @@ fn full_storage_drops_the_avatar_cache_before_refusing_pairings() {
 
     // A write that fails is not retried: a table is several chunks, and a
     // failed multi-chunk write is not repeated in the same boot.
-    engine.create_slot(0, long_label("second"), secret_hex(0x07)).unwrap();
+    create_long_slot(&mut engine, 0, "second", secret_hex(0x07)).unwrap();
     nvs.backend.limit_headroom(10_000);
     nvs.backend.fail_once(NvsOp::SetBlob, CONNSLOTS_0, FaultKind::WriteFailBeforeCommit);
     assert!(!engine.persist_slots(&mut nvs, 0));
@@ -1828,7 +1837,7 @@ fn a_pairing_the_growth_gate_refuses_says_storage_full_and_a_fault_does_not() {
     // With room, a failed write is a fault, not a full board. (Last: the
     // failure blocks the key for the rest of this test thread's "boot".)
     let (mut nvs, mut engine) = full_table(4);
-    engine.create_slot(0, long_label("app 6"), secret_hex(0x78)).unwrap();
+    create_long_slot(&mut engine, 0, "app 6", secret_hex(0x78)).unwrap();
     nvs.backend.fail_once(NvsOp::SetBlob, CONNSLOTS_0, FaultKind::WriteFailBeforeCommit);
     assert_eq!(engine.try_persist_slots(&mut nvs, 0), Err(SlotSaveError::Failed));
 }

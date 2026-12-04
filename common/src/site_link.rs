@@ -53,9 +53,10 @@ pub const COOLDOWN_MS: u64 = 60_000;
 /// The only methods a site link may carry (design 4.3 rule 6).
 pub const LINK_METHODS: [&str; 4] = ["get_public_key", "sign_event", "nip44_encrypt", "nip44_decrypt"];
 
-/// The longest label a link request may carry. My Signet's
-/// `mysignet:<host>:<8 hex>` is far inside it.
-pub const MAX_LABEL_LEN: usize = 64;
+/// The longest label a link request may carry: every slot label's cap
+/// (`policy::MAX_SLOT_LABEL_LEN`). My Signet's `mysignet:<host>:<8 hex>` is
+/// far inside it.
+pub const MAX_LABEL_LEN: usize = crate::policy::MAX_SLOT_LABEL_LEN;
 
 /// Live inherit entries kept at once. Beyond it the oldest is dropped, which
 /// only costs that link the ordinary `REMEMBER AS` card at its first

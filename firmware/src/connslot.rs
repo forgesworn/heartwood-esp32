@@ -65,6 +65,11 @@ pub fn handle_create(
         } else {
             "unnamed".to_string()
         };
+        // The owner typed it: refused, not cut.
+        if let Err(why) = heartwood_common::policy::check_slot_label(&label) {
+            protocol::write_frame(usb, FRAME_TYPE_NACK, why.as_bytes());
+            return;
+        }
 
         // Generate secret via hardware RNG, with a guaranteed entropy source
         // (the radio may be off in USB mode).
@@ -216,6 +221,17 @@ pub fn handle_update(
                         Ok(Err(reason)) => protocol::write_frame(usb, FRAME_TYPE_NACK, reason.as_bytes()),
                         Err(reason) => protocol::write_frame(usb, FRAME_TYPE_NACK, reason.as_bytes()),
                     }
+                    return;
+                }
+
+                // A rename the owner typed: refused before the card, not
+                // cut. No label leaves a stored one of any length alone.
+                if let Some(Err(why)) = v
+                    .get("label")
+                    .and_then(|l| l.as_str())
+                    .map(heartwood_common::policy::check_slot_label)
+                {
+                    protocol::write_frame(usb, FRAME_TYPE_NACK, why.as_bytes());
                     return;
                 }
 

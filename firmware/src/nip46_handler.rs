@@ -751,11 +751,17 @@ fn connect_app_label(params: &[Value]) -> String {
     // Standard NIP-46 connect params are:
     // [remote_pubkey, secret, permissions, metadata].
     // Older Heartwood clients placed metadata at params[2], so keep a fallback.
-    params
+    // The app names itself, so its name is cut to the slot label cap rather
+    // than refused (`policy::truncate_slot_label`).
+    let name = params
         .get(3)
         .and_then(metadata_name)
         .or_else(|| params.get(2).and_then(metadata_name))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    match heartwood_common::policy::truncate_slot_label(&name) {
+        cut if cut.len() == name.len() => name,
+        cut => cut.to_string(),
+    }
 }
 
 /// Return the 32-byte secret to use for nsec-tree derivation.

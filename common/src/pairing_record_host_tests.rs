@@ -820,3 +820,28 @@ fn a_stored_table_is_compared_in_its_own_format() {
     assert!(!slot_table_unsaved(None, &[]));
     assert!(slot_table_unsaved(Some(b"garbage"), &table));
 }
+
+#[test]
+fn a_stored_label_past_the_cap_still_loads_lists_and_imports() {
+    // The 64-byte cap (`policy::MAX_SLOT_LABEL_LEN`) is a creation and
+    // rename rule only. A table older firmware stored with a 200-byte label
+    // still decodes from the record and from JSON, validates, lists and
+    // passes a restore's checks, unchanged.
+    use crate::policy::{sanitise_imported_slot, validate_slot_table, MAX_SLOT_LABEL_LEN};
+    let mut slot = typical(3);
+    slot.label = "z".repeat(200);
+    assert!(slot.label.len() > MAX_SLOT_LABEL_LEN);
+    let table = vec![typical(0), slot.clone()];
+    let record = encode(&table, usize::MAX).unwrap();
+    let decoded = decode(&record).unwrap();
+    assert_eq!(decoded[1].label, slot.label);
+    assert_eq!(validate_slot_table(&decoded), Ok(()));
+    let json = serde_json::to_vec(&table).unwrap();
+    let read: Vec<ConnectSlot> = serde_json::from_slice(&json).unwrap();
+    assert_eq!(read[1].label, slot.label);
+    let mut imported = slot.clone();
+    assert!(sanitise_imported_slot(&mut imported).is_ok());
+    assert_eq!(imported.label, slot.label);
+    let listed = crate::mgmt::encode_list_clients_page("1", &decoded, 0).unwrap();
+    assert!(listed.contains(&slot.label));
+}

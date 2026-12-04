@@ -191,6 +191,18 @@ fn legacy_connection_absent(nvs: &EspNvs<NvsDefault>, slot: u8) -> bool {
     matches!(nvs.blob_len(&format!("master_{slot}_conn")), Ok(None))
 }
 
+/// A new or renamed slot's label, cut to the cap at a character boundary.
+/// A backstop: every caller that takes a label from the owner or the
+/// operator has refused an over-long one already, and every caller that
+/// takes an app's own name has cut it. Stored labels never pass through
+/// here, so one of any length stays as it is until it is renamed.
+fn capped_label(label: String) -> String {
+    match heartwood_common::policy::truncate_slot_label(&label) {
+        cut if cut.len() == label.len() => label,
+        cut => cut.to_string(),
+    }
+}
+
 /// Maximum concurrent client sessions (device-wide, RAM only). 64, twice
 /// the per-identity pairing cap, so three identities' worth of apps (about
 /// 50 on the family board) each keep their session; past it the table
@@ -870,6 +882,7 @@ impl PolicyEngine {
         // The secret arrives as the hex the bunker URI carries; a slot holds
         // its bytes. Every caller generates it, so it always parses.
         let secret = parse_key_hex(&secret)?;
+        let label = capped_label(label);
         let slot_index = {
             let slots = self.list_slots(master_slot);
             next_slot_index(slots)?
@@ -911,6 +924,7 @@ impl PolicyEngine {
         policy: ExactSlotPolicy,
     ) -> Option<u8> {
         let secret = parse_key_hex(&secret)?;
+        let label = capped_label(label);
         let slot_index = {
             let slots = self.list_slots(master_slot);
             next_slot_index(slots)?
@@ -1038,7 +1052,7 @@ impl PolicyEngine {
             let allowed_kinds = allowed_kinds
                 .map(|kinds| heartwood_common::owner_pairing::update_slot_kinds(slot, kinds));
             if let Some(l) = label {
-                slot.label = l;
+                slot.label = capped_label(l);
             }
             if let Some(methods) = allowed_methods {
                 // Security: the management API cannot grant sign_event.
@@ -2269,6 +2283,26 @@ mod tests {
         engine.restore_slot_state(snapshot);
         assert!(engine.list_slots(3).is_empty());
         assert!(!engine.slots_dirty);
+    }
+
+    #[test]
+    fn a_new_or_renamed_label_is_capped_and_a_stored_one_is_left_alone() {
+        use heartwood_common::policy::MAX_SLOT_LABEL_LEN;
+        let mut engine = PolicyEngine::new();
+        let long = "\u{20AC}".repeat(40); // 120 bytes
+        let index = engine.create_slot(0, long.clone(), "55".repeat(32)).unwrap();
+        let cut = "\u{20AC}".repeat(21);
+        assert_eq!(engine.list_slots(0)[0].label, cut);
+        let exact = validate_exact_slot_policy(vec!["nip44_encrypt".into()], vec![], true).unwrap();
+        let strict = engine.create_slot_with_exact_policy(0, "x".repeat(65), "66".repeat(32), exact).unwrap();
+        assert_eq!(engine.list_slots(0)[1].label.len(), MAX_SLOT_LABEL_LEN);
+        assert!(engine.update_slot(0, index, Some("y".repeat(200)), None, None, None));
+        assert_eq!(engine.list_slots(0)[0].label, "y".repeat(64));
+        // A label stored long (by older firmware, or a restore) stays long
+        // through an update that does not rename it.
+        engine.slots_mut(0)[1].label = "z".repeat(200);
+        assert!(engine.update_slot(0, strict, None, None, None, None));
+        assert_eq!(engine.list_slots(0)[1].label.len(), 200);
     }
 
     #[test]

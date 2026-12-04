@@ -10381,6 +10381,8 @@ fn dispatch_mgmt(
                 .and_then(|v| v.as_str())
                 .unwrap_or("relay-client")
                 .to_string();
+            // The operator typed it: refused, not cut.
+            heartwood_common::policy::check_slot_label(&label)?;
 
             // Fresh secrets need fresh entropy — fail closed like the USB
             // connslot path if the boot-time RNG self-test didn't pass.
@@ -10521,11 +10523,14 @@ fn dispatch_mgmt(
                 .pointer("/params/created_at")
                 .and_then(|v| v.as_u64())
                 .ok_or("nostrconnect requires params.created_at")?;
-            let label = req
-                .pointer("/params/label")
-                .and_then(|v| v.as_str())
-                .unwrap_or("nostrconnect app")
-                .to_string();
+            // The app's own name (the manager copies it from the
+            // nostrconnect URI): cut to the cap, never a refused pairing.
+            let label = heartwood_common::policy::truncate_slot_label(
+                req.pointer("/params/label")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("nostrconnect app"),
+            )
+            .to_string();
             let auto_sign = exact_policy
                 .as_ref()
                 .map(|policy| policy.signing_approved)
@@ -11277,6 +11282,11 @@ fn dispatch_mgmt(
                 .pointer("/params/label")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
+            // A rename the operator typed: refused, not cut. An update that
+            // names no label leaves a stored one of any length alone.
+            if let Some(label) = &label {
+                heartwood_common::policy::check_slot_label(label)?;
+            }
             let methods = if target.strict_permissions {
                 match req.pointer("/params/allowed_methods") {
                     None => None,

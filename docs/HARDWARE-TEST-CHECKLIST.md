@@ -4676,7 +4676,10 @@ and `largest_block` before and after each transfer.
    needs repair; restore without personas", nothing changed; then
    `--without-personas` restores the pairings. The same refusal answers a
    board whose registry holds data past its count (step 9's power cut can
-   leave that); the log names which.
+   leave that); the log names which. Correction (after beta.46): an empty
+   chunk past the count, which removing personas down to a chunk boundary
+   or removing the only one leaves, is not data; remove to 16 (or to 0)
+   and restore: it must succeed.
 8. Locked board: with a PIN or vault set and the board locked, try the
    restore. Expected: the locked loop does not serve the stream frames
    (no BEGIN ACK); unlock, and it restores as step 3. (An identity still

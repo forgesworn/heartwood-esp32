@@ -4274,6 +4274,81 @@ fn chunks(nvs: &EspNvs<NvsDefault>) -> Vec<Option<Vec<u8>>> {
     (0..heartwood_common::persona_pack::MAX_CHUNKS).map(|c| nvs.backend.get(&format!("pc{c}"))).collect()
 }
 
+/// An ordinary removal to a chunk boundary leaves the chunk past the count
+/// as an empty blob (`resume_pending_removal`'s truncate: 17 to 16, or the
+/// only persona, 1 to 0). An empty chunk is not data: a persona restore
+/// over it succeeds, starts it afresh, and loses nothing; a rolled-back one
+/// leaves the registry as it was. (Beta.46 refused every such restore as
+/// "needs repair".) The harness caps at 32, so the T-Display's later
+/// boundaries (33 to 32, 49 to 48) stand as empty pc2 and pc3 seeded past a
+/// count of 16.
+#[test]
+fn an_empty_chunk_past_the_count_never_blocks_a_restore() {
+    let empty = heartwood_common::persona_pack::encode_chunk(&[]).unwrap();
+    // (entries seeded, removed, extra empty chunks seeded)
+    let cases: [(u8, usize, &[u8]); 4] = [(17, 1, &[]), (1, 1, &[]), (32, 16, &[]), (16, 0, &[2, 3])];
+    for (seeded, removed, extra) in cases {
+        for fail in [false, true] {
+            let why = format!("{seeded} less {removed}, empty {extra:?}, failing {fail}");
+            let (mut nvs, mut engine, _) = three_saved_tables(1);
+            let held = seed_registry(&mut nvs, Base::Entries(seeded));
+            for gone in held.iter().rev().take(removed) {
+                assert!(personas::remove_by_pubkey(&mut nvs, &gone.4).unwrap(), "{why}");
+            }
+            for c in extra {
+                nvs.backend.seed(&format!("pc{c}"), &empty);
+            }
+            let want = full(&boot_registry(&mut nvs));
+            let count = want.len();
+            assert_eq!(count, usize::from(seeded) - removed, "{why}");
+            // The chunks past the count are there, and empty: the one the
+            // removal truncated, or the seeded ones.
+            let past: Vec<u8> = if extra.is_empty() { vec![(count / 16) as u8] } else { extra.to_vec() };
+            for c in past {
+                let blob = nvs.backend.get(&format!("pc{c}"));
+                assert_eq!(blob.as_deref().and_then(heartwood_common::persona_pack::decode_chunk), Some(Vec::new()), "{why}: pc{c}");
+            }
+            let additions = persona_additions(&[0, 1, 2]);
+            assert!(personas::restore_room(&nvs, &additions, 0).is_ok(), "{why}: refused");
+            if fail {
+                let plan = restore_plan(&[3, 3, 3], &[0, 1, 2]);
+                nvs.backend.fail_once(NvsOp::SetBlob, "connslots_1", FaultKind::WriteFailBeforeCommit);
+                let outcome = personas::restore_with(&mut nvs, &additions, apply_tables(&mut engine, plan));
+                assert_eq!(outcome, RegistryRestore::ThenFailed { value: BackupApply::StorageFailed, clean: true }, "{why}");
+                assert_eq!(full(&boot_registry(&mut nvs)), want, "{why}: rolled back");
+                assert!(personas::restore_room(&nvs, &additions, 0).is_ok(), "{why}: refused after the rollback");
+            } else {
+                let outcome = personas::restore_with(&mut nvs, &additions, |_| Ok::<_, ()>(()));
+                assert_eq!(outcome, RegistryRestore::Applied(()), "{why}");
+                let mut now = want.clone();
+                now.extend(added_entries(&additions));
+                assert_eq!(full(&boot_registry(&mut nvs)), now, "{why}");
+                adds_after(&mut nvs, &now, &why);
+            }
+        }
+    }
+}
+
+/// A chunk past the count that does not decode is still data: refused,
+/// nothing written. An empty chunk whose bytes are damaged, and one too
+/// long to read, among them.
+#[test]
+fn an_undecodable_chunk_past_the_count_is_still_refused() {
+    let mut damaged_empty = heartwood_common::persona_pack::encode_chunk(&[]).unwrap();
+    let last = damaged_empty.len() - 1;
+    damaged_empty[last] ^= 0x01;
+    for (why, bytes) in [("damaged empty chunk", damaged_empty), ("garbage", vec![0xff, 0x00, 0x13]), ("too long", vec![0; 8192])] {
+        let (mut nvs, _engine, _) = three_saved_tables(1);
+        seed_registry(&mut nvs, Base::Entries(16));
+        nvs.backend.seed("pc1", &bytes);
+        let before = chunks(&nvs);
+        let additions = persona_additions(&[0, 1]);
+        assert_eq!(personas::restore_room(&nvs, &additions, 0), Err(personas::RESTORE_NEEDS_REPAIR), "{why}");
+        assert_eq!(personas::restore_with(&mut nvs, &additions, |_| Ok::<_, ()>(())), RegistryRestore::RegistryFailed { clean: true }, "{why}");
+        assert_eq!(chunks(&nvs), before, "{why}: a chunk changed");
+    }
+}
+
 /// A restore onto a registry holding data past its count is refused before
 /// the card and, should one reach the hold, writes nothing (review, third
 /// round): the cursor would start such a chunk afresh, and a rollback would

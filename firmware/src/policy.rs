@@ -17,6 +17,7 @@ use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use crate::nvs::ReplaceBlob;
 use heartwood_common::nip46::Nip46Method;
 use heartwood_common::owner_pairing::VaultContext;
+use heartwood_common::pairing_record;
 use heartwood_common::policy::{
     authorize_pubkey_on_unique_slot, clear_approved_identities, evaluate_slot_policy_for_event,
     find_slot_by_pubkey,
@@ -1300,9 +1301,7 @@ impl PolicyEngine {
         // advised only where it would find the stored table.
         let stored = match Self::stored_table_bytes(nvs, master_slot) {
             Some(None) => StoredSlotTable::Absent,
-            Some(Some(bytes)) if serde_json::from_slice::<Vec<ConnectSlot>>(&bytes).is_ok() => {
-                StoredSlotTable::Readable
-            }
+            Some(Some(bytes)) if pairing_record::decode_stored(&bytes).is_ok() => StoredSlotTable::Readable,
             _ => StoredSlotTable::Unreadable,
         };
         heartwood_common::policy::unsaved_revocation(
@@ -1331,10 +1330,11 @@ impl PolicyEngine {
         }
     }
 
-    /// The stored table, parsed. `None` when absent or unreadable.
+    /// The stored table, parsed, in whichever codec wrote it. `None` when
+    /// absent or unreadable.
     fn stored_slots(nvs: &EspNvs<NvsDefault>, master_slot: u8) -> Option<Vec<ConnectSlot>> {
         let bytes = Self::stored_table_bytes(nvs, master_slot)??;
-        serde_json::from_slice(&bytes).ok()
+        pairing_record::decode_stored(&bytes).ok().map(|(slots, _)| slots)
     }
 
     /// RAM's table for a master whose pairings can be written, or `None`.
@@ -1419,21 +1419,31 @@ impl PolicyEngine {
         // Set when the store refused the write for lack of room.
         let mut no_room = false;
         let persisted = match ms {
-            Some(ms) => match serde_json::to_string(&ms.slots) {
+            // The compact record (`pairing_record`), encoded straight from the
+            // slots into one buffer sized and reserved first; JSON only for a
+            // table the record cannot hold.
+            Some(ms) => match pairing_record::encode_for_storage(&ms.slots, MAX_SLOT_BLOB_BYTES) {
                 // A table the boot loader could not read back is refused, not
                 // written: persisting fails closed and the caller rolls back.
-                Ok(json) if json.len() > MAX_SLOT_BLOB_BYTES => {
+                Err(pairing_record::EncodeError::TooLarge(_)) => {
                     log::error!("Slot table for slot {master_slot} exceeds the load cap; not written");
                     false
                 }
-                Ok(json) => {
+                Err(pairing_record::EncodeError::OutOfMemory(len)) => {
+                    log::error!("Slot table for slot {master_slot}: no heap for its {len}-byte buffer; not written");
+                    false
+                }
+                Ok((encoded, format)) => {
+                    if format == pairing_record::StoredFormat::Json {
+                        log::warn!("Slot table for slot {master_slot} cannot be a compact record; written as JSON");
+                    }
                     let stored_len = nvs.blob_len(&key);
-                    let growing = !matches!(stored_len, Ok(Some(len)) if json.len() <= len);
+                    let growing = !matches!(stored_len, Ok(Some(len)) if encoded.len() <= len);
                     let adding = core::mem::take(&mut self.slot_added);
                     if mode == SlotWrite::Change
                         && adding
                         && growing
-                        && !crate::nvs::make_room_to_grow(nvs, &key, json.len())
+                        && !crate::nvs::make_room_to_grow(nvs, &key, encoded.len())
                     {
                         log::error!(
                             "Slot table for slot {master_slot} would leave too little room to rewrite it in place; not written"
@@ -1448,9 +1458,9 @@ impl PolicyEngine {
                     let may_erase = !table_present || clear_legacy_connection(nvs, master_slot);
                     let write = |nvs: &mut EspNvs<NvsDefault>| {
                         if may_erase {
-                            nvs.replace_blob(&key, json.as_bytes())
+                            nvs.replace_blob(&key, &encoded[..])
                         } else {
-                            nvs.replace_blob_in_place(&key, json.as_bytes())
+                            nvs.replace_blob_in_place(&key, &encoded[..])
                         }
                     };
                     // Pairings outrank the avatar cache (an avatar is a
@@ -1473,7 +1483,7 @@ impl PolicyEngine {
                     } else {
                         heartwood_common::nvs_budget::Fallback::Never
                     };
-                    let dropped = crate::nvs::make_room_to_replace(nvs, &key, json.as_bytes(), fallback);
+                    let dropped = crate::nvs::make_room_to_replace(nvs, &key, &encoded[..], fallback);
                     if dropped > 0 {
                         log::warn!("Slot table for slot {master_slot} short of room: dropped {dropped} cached avatar(s)");
                     }
@@ -1486,17 +1496,17 @@ impl PolicyEngine {
                     // boundary. Read the exact bytes back before a caller may
                     // ACK a new client or signing grant.
                     match nvs.blob_len(&key) {
-                        Ok(Some(len)) if len == json.len() => {
+                        Ok(Some(len)) if len == encoded.len() => {
                             let mut verify = vec![0u8; len];
                             matches!(
                                 nvs.get_blob(&key, &mut verify),
-                                Ok(Some(stored)) if stored == json.as_bytes()
+                                Ok(Some(stored)) if stored == &encoded[..]
                             )
                         }
                         Ok(Some(len)) => {
                             log::error!(
                                 "Slot persistence read-back length mismatch for slot {master_slot}: {len} != {}",
-                                json.len()
+                                encoded.len()
                             );
                             false
                         }
@@ -1515,7 +1525,7 @@ impl PolicyEngine {
                     }
                 }
                 Err(e) => {
-                    log::error!("Failed to serialise slots: {e}");
+                    log::error!("Failed to serialise slots: {e:?}");
                     false
                 }
             },
@@ -1558,16 +1568,78 @@ impl PolicyEngine {
     pub fn recover_pairings_for_backup_restore(&mut self, nvs: &mut EspNvs<NvsDefault>, master_slot: u8) -> bool {
         if self.storage_ready(master_slot) { return true; }
         let key = slots_key(master_slot);
-        let _ = nvs.replace_blob(&key, b"[]");
-        let mut verify = [0u8; 2];
-        let verified = matches!(nvs.blob_len(&key), Ok(Some(2)))
-            && matches!(nvs.get_blob(&key, &mut verify), Ok(Some(bytes)) if bytes == b"[]");
+        let empty = pairing_record::empty_table();
+        let _ = nvs.replace_blob(&key, &empty);
+        let mut verify = [0u8; 7];
+        let verified = matches!(nvs.blob_len(&key), Ok(Some(len)) if len == empty.len())
+            && matches!(nvs.get_blob(&key, &mut verify), Ok(Some(bytes)) if bytes == empty);
         if !verified { return false; }
         self.invalidate_approvals();
         self.master_slots.retain(|entry| entry.master_slot != master_slot);
         self.master_slots.push(MasterSlots { master_slot, slots: Vec::new() });
         self.quarantined_masters.retain(|slot| *slot != master_slot);
         true
+    }
+
+    /// Rewrite master `slot`'s JSON table (`json`, as read at boot, and
+    /// `slots`, what it decoded to) as a compact record in the same key.
+    /// True once the record is on flash and reads back as `slots`.
+    ///
+    /// Never quarantines, and never leaves neither copy: the record is
+    /// written in place only (`replace_blob_in_place`), beside the JSON, so a
+    /// cut leaves one or the other, and both fit since the record is about a
+    /// sixth of the JSON. Every failure keeps serving `slots` from RAM, which
+    /// the JSON still holds; the next boot finds the JSON and tries again.
+    /// Nothing is written when the legacy `master_N_conn` credential cannot be
+    /// proven gone, when the key is blocked after a failed write this boot
+    /// (`nvs::write_blocked`), or when the record does not decode back to
+    /// `slots` before it is written.
+    fn migrate_table_format(nvs: &mut EspNvs<NvsDefault>, slot: u8, slots: &[ConnectSlot], json: &[u8]) -> bool {
+        let key = slots_key(slot);
+        if crate::nvs::write_blocked(&key) {
+            return false;
+        }
+        // Later rewrites may erase the table first, and an absent table with
+        // this credential still present comes back as a default pairing.
+        if !clear_legacy_connection(nvs, slot) {
+            log::warn!("Pairing table for master {slot} stays JSON this boot: legacy credential not removed");
+            return false;
+        }
+        let record = match pairing_record::encode(slots, MAX_SLOT_BLOB_BYTES) {
+            Ok(record) => record,
+            Err(e) => {
+                log::warn!("Pairing table for master {slot} stays JSON: {e:?}");
+                return false;
+            }
+        };
+        // Proven in RAM before flash is touched.
+        if !pairing_record::decode(&record).is_ok_and(|back| pairing_record::tables_identical(&back, slots)) {
+            log::error!("Pairing table for master {slot} stays JSON: its record does not read back");
+            return false;
+        }
+        let written = nvs.replace_blob_in_place(&key, &record);
+        let mut verify = vec![0u8; record.len().max(json.len())];
+        let stored = match nvs.get_blob(&key, &mut verify) {
+            Ok(Some(bytes)) => Some(bytes.to_vec()),
+            _ => None,
+        };
+        drop(verify);
+        let landed = stored.as_deref().is_some_and(|bytes| {
+            bytes == &record[..]
+                && pairing_record::decode(bytes).is_ok_and(|back| pairing_record::tables_identical(&back, slots))
+        });
+        if landed {
+            log::info!("Pairing table for master {slot}: {} bytes of JSON now a {}-byte record", json.len(), record.len());
+            return true;
+        }
+        log::warn!("Pairing table for master {slot} stays JSON this boot (write {written:?})");
+        // An in-place write that did not land leaves the JSON. If flash holds
+        // something else and the key may still be written, put the JSON back.
+        if stored.as_deref() != Some(json) && !crate::nvs::write_blocked(&key) {
+            let restored = nvs.replace_blob_in_place(&key, json);
+            log::error!("Pairing table for master {slot} did not read back after migration; JSON restored: {}", restored.is_ok());
+        }
+        false
     }
 
     /// Load persisted slots from NVS for all master slots.
@@ -1590,19 +1662,27 @@ impl PolicyEngine {
             match nvs.blob_len(&new_key) {
                 Ok(Some(len)) if len <= MAX_SLOT_BLOB_BYTES => {
                     let mut buf = vec![0u8; len];
+                    // A compact record or, until it is migrated, the JSON
+                    // written before it. A record that does not decode is
+                    // unreadable, never retried as JSON.
                     let parsed = match nvs.get_blob(&new_key, &mut buf) {
-                        Ok(Some(data)) => serde_json::from_slice::<Vec<ConnectSlot>>(data).ok(),
+                        Ok(Some(data)) if data.len() == len => pairing_record::decode_stored(data).ok(),
                         _ => None,
                     };
-                    if let Some(mut slots) = parsed {
+                    if let Some((mut slots, format)) = parsed {
+                        let mut repaired = false;
                         if remove_ambiguous_pubkeys(&mut slots) {
                             log::warn!(
                                 "Removed ambiguous client ownership for master slot {slot}"
                             );
                             persist_migrations.push(slot);
+                            repaired = true;
                         }
                         match heartwood_common::policy::migrate_client_grants(&mut slots) {
-                            Ok(true) => { if !persist_migrations.contains(&slot) { persist_migrations.push(slot); } }
+                            Ok(true) => {
+                                repaired = true;
+                                if !persist_migrations.contains(&slot) { persist_migrations.push(slot); }
+                            }
                             Ok(false) => {}
                             Err(reason) => {
                                 log::error!("Invalid client authority for master {slot}: {reason}; pairings disabled");
@@ -1610,6 +1690,15 @@ impl PolicyEngine {
                                 continue;
                             }
                         }
+                        // JSON whose slots needed no repair: only its format
+                        // changes, so a failure here costs nothing but a retry
+                        // next boot. A repaired table is written by the
+                        // persist below, which quarantines on failure, as the
+                        // client-grants migration always has.
+                        if format == pairing_record::StoredFormat::Json && !repaired {
+                            Self::migrate_table_format(nvs, slot, &slots, &buf);
+                        }
+                        drop(buf);
                         engine.master_slots.push(MasterSlots {
                             master_slot: slot,
                             slots,

@@ -314,24 +314,6 @@ pub fn export_fits_one_frame(json_len: usize) -> bool {
     json_len.saturating_add(EXPORT_IMPORT_MARGIN) <= crate::types::MAX_PAYLOAD_SIZE
 }
 
-/// `value`'s JSON length as `serde_json` writes it, counted without a
-/// buffer.
-#[cfg(feature = "std")]
-pub fn json_len<T: Serialize + ?Sized>(value: &T) -> Result<usize, serde_json::Error> {
-    struct Count(usize);
-    impl std::io::Write for Count {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 += bytes.len();
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Count(0);
-    serde_json::to_writer(&mut count, value)?;
-    Ok(count.0)
-}
 
 /// One master of an export, borrowing its pairing table rather than cloning
 /// it, as `BackupMaster` would.
@@ -356,7 +338,8 @@ pub struct ExportMaster<'a> {
 /// `redacted` writes every slot secret as 64 zeros, the hex length of every
 /// secret, so a count taken before the card holds no copy of one; pass a
 /// placeholder of the right length for the bridge secret and its
-/// fingerprint too, and the count is the export's length to the byte.
+/// fingerprint too, and [`export_len`] is the export's length to the byte.
+#[derive(Clone, Copy)]
 pub struct ExportView<'a> {
     pub device_id: &'a str,
     pub masters: &'a [ExportMaster<'a>],
@@ -440,6 +423,46 @@ impl Serialize for ExportView<'_> {
     }
 }
 
+/// The length of `view`'s JSON, without writing it whole: the view with
+/// every table empty, then each slot alone, in a scratch buffer a slot long.
+/// Through `serde_json`'s `Vec<u8>` writer, the one the export itself and
+/// the rest of the firmware write through, so the count adds no second copy
+/// of the slot serialiser to the image (a counting writer of its own cost
+/// several KB). The board refuses an export one frame cannot carry by this
+/// count, before its card: at the family target (three identities, 50
+/// persona-bound apps, 53 KB) it peaks at a few KB
+/// (`tests/backup_export_memory.rs`), where building the JSON took 130 KB.
+#[cfg(feature = "std")]
+pub fn export_len(view: &ExportView<'_>) -> Result<usize, ExportEncodeError> {
+    let empty: Vec<ExportMaster<'_>> = view
+        .masters
+        .iter()
+        .map(|m| ExportMaster {
+            slot: m.slot,
+            label: m.label,
+            mode: m.mode,
+            derivation_version: m.derivation_version,
+            pubkey: m.pubkey,
+            table: &[],
+        })
+        .collect();
+    let mut scratch: Vec<u8> = Vec::new();
+    let base = ExportView { masters: &empty, ..*view };
+    serde_json::to_writer(&mut scratch, &base).map_err(|_| ExportEncodeError::Encode)?;
+    let mut len = scratch.len();
+    for m in view.masters {
+        for (n, slot) in m.table.iter().enumerate() {
+            scratch.clear();
+            let one = ExportTable { table: core::slice::from_ref(slot), redacted: view.redacted };
+            serde_json::to_writer(&mut scratch, &one).map_err(|_| ExportEncodeError::Encode)?;
+            // `[slot]`: the slot, and a comma before every one but the first.
+            len += scratch.len() - 2 + usize::from(n > 0);
+        }
+    }
+    zeroize::Zeroize::zeroize(&mut scratch);
+    Ok(len)
+}
+
 /// Why [`encode_export`] wrote nothing.
 #[cfg(feature = "std")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -455,7 +478,7 @@ pub enum ExportEncodeError {
 /// The export's JSON in one buffer reserved fallibly at its counted length
 /// plus the frame's overhead, so `write_owned_frame` frames it in place: the
 /// only allocation of any size an export makes after the hold. `counted` is
-/// what [`json_len`] said of the redacted view before the card.
+/// what [`export_len`] said of the redacted view before the card.
 #[cfg(feature = "std")]
 pub fn encode_export(view: &ExportView<'_>, counted: usize) -> Result<alloc::string::String, ExportEncodeError> {
     if !export_fits_one_frame(counted) {

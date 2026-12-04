@@ -5,7 +5,7 @@
 //! only after building the whole JSON: the backup-chunks design measured a
 //! 149 KB peak with one 64 KB block on the host for that, more than a
 //! T-Display has free, and a failed allocation there resets the board rather
-//! than refusing. The firmware now counts the export (`backup::json_len` over
+//! than refusing. The firmware now counts the export (`backup::export_len` over
 //! a redacted `ExportView` that borrows every table) and refuses before the
 //! card, and a fitting export is written once into a buffer reserved
 //! fallibly at the counted length plus its frame (`backup::encode_export`).
@@ -22,7 +22,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
 use heartwood_common::backup::{
-    encode_export, export_fits_one_frame, json_len, BackupMaster, BackupPayload, ExportMaster, ExportView,
+    encode_export, export_fits_one_frame, export_len, BackupMaster, BackupPayload, ExportMaster, ExportView,
     NoteInventory, NoteInventoryEntry,
 };
 use heartwood_common::client_grants::GrantSnapshot;
@@ -198,7 +198,7 @@ fn masters<'a>(meta: &'a [Meta], tables: &'a [Vec<ConnectSlot>]) -> Vec<ExportMa
 fn count_before_the_card(meta: &[Meta], tables: &[Vec<ConnectSlot>], inventory: &[NoteInventoryEntry]) -> usize {
     let masters = masters(meta, tables);
     let placeholder = "0".repeat(64);
-    json_len(&ExportView {
+    export_len(&ExportView {
         device_id: &placeholder,
         masters: &masters,
         bridge_secret: &placeholder,

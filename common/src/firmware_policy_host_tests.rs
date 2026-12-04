@@ -2606,9 +2606,35 @@ fn export_view_bytes(payload: &heartwood_common::backup::BackupPayload, engine: 
 }
 
 #[cfg(feature = "std")]
+fn export_len_of(payload: &heartwood_common::backup::BackupPayload, engine: &PolicyEngine, redacted: bool) -> usize {
+    use heartwood_common::backup::{export_len, ExportMaster, ExportView};
+    let masters: Vec<ExportMaster<'_>> = payload
+        .masters
+        .iter()
+        .map(|m| ExportMaster {
+            slot: m.slot,
+            label: &m.label,
+            mode: m.mode,
+            derivation_version: m.derivation_version,
+            pubkey: &m.pubkey,
+            table: engine.list_slots(m.slot),
+        })
+        .collect();
+    export_len(&ExportView {
+        device_id: &payload.device_id,
+        masters: &masters,
+        bridge_secret: &payload.bridge_secret,
+        note_inventory: payload.note_inventory.as_ref().map_or(&[][..], |i| i.entries()),
+        note_inventory_unreadable: payload.note_inventory_unreadable,
+        redacted,
+    })
+    .unwrap()
+}
+
+#[cfg(feature = "std")]
 #[test]
 fn the_export_view_writes_the_payload_byte_for_byte() {
-    use heartwood_common::backup::{encode_export, json_len, NoteInventory, NoteInventoryEntry};
+    use heartwood_common::backup::{encode_export, export_len, NoteInventory, NoteInventoryEntry};
     for per_master in [&[][..], &[0], &[1], &[32], &[5, 0, 7], &[11, 11, 11]] {
         let (mut payload, mut engine) = backup_export_payload(per_master);
         // An owner pairing's names are stripped on the way out, an
@@ -2641,7 +2667,8 @@ fn the_export_view_writes_the_payload_byte_for_byte() {
             assert!(core::str::from_utf8(&whole).unwrap().contains(&secret));
             assert!(!core::str::from_utf8(&redacted).unwrap().contains(&secret));
         }
-        assert_eq!(json_len(&serde_json::from_slice::<serde_json::Value>(&whole).unwrap()).unwrap(), whole.len());
+        // The count before the card, slot by slot, is the length to the byte.
+        assert_eq!(export_len_of(&payload, &engine, true), whole.len(), "{per_master:?}");
         // The encoder writes the same bytes into a buffer with room for the frame.
         if heartwood_common::backup::export_fits_one_frame(whole.len()) {
             let masters: Vec<_> = payload

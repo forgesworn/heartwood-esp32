@@ -93,7 +93,7 @@ pub fn handle_export(
     let masters = export_masters(&metadata, policy_engine);
     let bridge_present = session::read_bridge_secret(nvs).map(|mut secret| secret.zeroize()).is_some();
     let placeholder = if bridge_present { "0".repeat(64) } else { String::new() };
-    let counted = heartwood_common::backup::json_len(&ExportView {
+    let counted = heartwood_common::backup::export_len(&ExportView {
         device_id: &placeholder,
         masters: &masters,
         bridge_secret: &placeholder,
@@ -109,7 +109,7 @@ pub fn handle_export(
             return;
         }
         Err(e) => {
-            log::error!("Backup export could not be sized: {e}");
+            log::error!("Backup export could not be sized: {e:?}");
             refuse(usb, display, b"export failed on the board", "Backup export\nfailed");
             return;
         }

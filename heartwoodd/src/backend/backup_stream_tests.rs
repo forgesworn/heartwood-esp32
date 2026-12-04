@@ -7,10 +7,12 @@
 use super::*;
 use crate::backend::serial::nack_error;
 use heartwood_common::backup::{
-    encode_export, export_len, plan_restore, stage_one_frame_import, ExportMaster, ExportView, StagedImport,
+    encode_export, export_len, plan_restore, stage_one_frame_import, BackupPersona, ExportMaster, ExportPersona,
+    ExportView, PersonaList, StagedImport,
 };
 use heartwood_common::backup_stream::{
-    serve_export_chunk, ChunkAsk, CommitReply, HeapRoom, ImportReply, ServeError, StreamSessions,
+    decode_import_begin, serve_export_chunk, ChunkAsk, CommitReply, HeapRoom, ImportReply, ServeError,
+    StreamSessions, IMPORT_BEGIN_LEN, IMPORT_BEGIN_V2_LEN,
 };
 use heartwood_common::hex::hex_encode;
 use heartwood_common::pairing_record::tables_identical;
@@ -36,6 +38,32 @@ fn slot(master: u8, index: u8) -> ConnectSlot {
     table.pop().unwrap()
 }
 
+/// A persona on a board: what its registry holds.
+#[derive(Clone, Debug, PartialEq)]
+struct Persona {
+    purpose: String,
+    index: u32,
+    name: Option<String>,
+    pubkey: [u8; 32],
+}
+
+/// The key `(purpose, index)` "derives to" under identity `m` on these
+/// boards: the mock's stand-in for `derive::derives_to`, so a file whose
+/// key was changed fails the check before the card as the firmware's does.
+fn persona_key(m: u8, purpose: &str, index: u32) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update([m]);
+    h.update(purpose.as_bytes());
+    h.update(index.to_be_bytes());
+    h.finalize().into()
+}
+
+fn persona(m: u8, n: u32) -> Persona {
+    let purpose = format!("nostr:persona:p{n}");
+    Persona { pubkey: persona_key(m, &purpose, n), name: Some(format!("persona {n} of {m}")), purpose, index: n }
+}
+
 struct Plenty;
 impl HeapRoom for Plenty {
     fn room_for(&self, _: usize) -> bool {
@@ -48,8 +76,20 @@ impl HeapRoom for Plenty {
 #[derive(Default)]
 struct Board {
     streams: bool,
+    /// Lists `backup_personas_v1` (firmware from 2026-12-04).
+    carries_personas: bool,
     tables: Vec<Vec<ConnectSlot>>,
     keys: Vec<[u8; 32]>,
+    /// Each identity's persona registry.
+    registry: Vec<Vec<Persona>>,
+    /// Free places in the registry (the firmware's MAX_PERSONAS less its count).
+    room: usize,
+    /// Registry entries the board could not read, for an export's H record.
+    unreadable: u32,
+    /// The payload of every frame sent, beside `sent`'s types.
+    payloads: Vec<Vec<u8>>,
+    /// The stream version of the export session in progress.
+    export_version: u8,
     sessions: StreamSessions<()>,
     sent: Vec<u8>,
     chunk_requests: usize,
@@ -75,19 +115,44 @@ impl Board {
             streams,
             tables: per_master.iter().enumerate().map(|(m, &n)| (0..n).map(|i| slot(m as u8, i)).collect()).collect(),
             keys: (0..per_master.len()).map(|m| key(m as u8, 0xaa)).collect(),
+            registry: vec![Vec::new(); per_master.len()],
+            room: 64,
             ..Board::default()
         }
     }
 
-    fn with_view<R>(&self, f: impl FnOnce(&ExportView<'_>) -> R) -> R {
+    /// Today's firmware: streams, carries personas, and holds `personas[m]`
+    /// of them under identity `m`.
+    fn current(per_master: &[u8], personas: &[u32]) -> Board {
+        let mut b = Board::new(true, per_master);
+        b.carries_personas = true;
+        for (m, &n) in personas.iter().enumerate() {
+            b.registry[m] = (0..n).map(|i| persona(m as u8, i)).collect();
+        }
+        b.room = 64 - b.registry.iter().map(Vec::len).sum::<usize>();
+        b
+    }
+
+    fn with_view<R>(&self, version: u8, f: impl FnOnce(&ExportView<'_>) -> R) -> R {
         let labels: Vec<String> = (0..self.tables.len()).map(|m| format!("Identity {m}")).collect();
         let pubkeys: Vec<String> = self.keys.iter().map(|k| hex_encode(k)).collect();
+        let v2 = version == stream::STREAM_VERSION_PERSONAS;
+        let personas: Vec<Vec<ExportPersona<'_>>> = self
+            .registry
+            .iter()
+            .map(|list| {
+                list.iter()
+                    .filter(|_| v2)
+                    .map(|p| ExportPersona { purpose: &p.purpose, index: p.index, name: p.name.as_deref(), pubkey: p.pubkey })
+                    .collect()
+            })
+            .collect();
         let masters: Vec<ExportMaster<'_>> = self
             .tables
             .iter()
             .enumerate()
             .map(|(m, t)| ExportMaster {
-                personas: &[],
+                personas: &personas[m],
                 slot: m as u8,
                 label: &labels[m],
                 mode: 1,
@@ -97,8 +162,8 @@ impl Board {
             })
             .collect();
         f(&ExportView {
-            stream_version: heartwood_common::backup_stream::STREAM_VERSION,
-            personas_unreadable: 0,
+            stream_version: version,
+            personas_unreadable: if v2 { self.unreadable } else { 0 },
             device_id: DEVICE_ID,
             masters: &masters,
             bridge_secret: BRIDGE,
@@ -110,12 +175,29 @@ impl Board {
 
     fn restore(&mut self, staged: Result<StagedImport, ImportRefusal>) -> (u8, Vec<u8>) {
         let device: Vec<(u8, [u8; 32])> = self.keys.iter().enumerate().map(|(m, k)| (m as u8, *k)).collect();
-        let plan = match staged.and_then(|s| plan_restore(s, &device)) {
+        let mut plan = match staged.and_then(|s| plan_restore(s, &device)) {
             Ok(plan) => plan,
             Err(code) => return (FRAME_TYPE_BACKUP_IMPORT_RESPONSE, code.response().to_vec()),
         };
+        // The check before the card, as firmware `restore_staged` runs it.
+        let keys = self.keys.clone();
+        let registry = &self.registry;
+        let checked = plan.check_personas(
+            |slot, p| keys.get(usize::from(slot)).is_some() && p.pubkey == persona_key(slot, &p.purpose, p.index),
+            |pk| registry.iter().flatten().any(|p| p.pubkey == *pk),
+            self.room,
+        );
+        if let Err(code) = checked {
+            return (FRAME_TYPE_BACKUP_IMPORT_RESPONSE, code.response().to_vec());
+        }
         if self.decline {
             return (FRAME_TYPE_BACKUP_IMPORT_RESPONSE, ImportRefusal::Declined.response().to_vec());
+        }
+        // The registry before the tables (one commit point; its rollback
+        // is the firmware harness's to prove).
+        for (m, p) in std::mem::take(&mut plan.additions) {
+            self.registry[usize::from(m)].push(Persona { purpose: p.purpose, index: p.index, name: p.name, pubkey: p.pubkey });
+            self.room -= 1;
         }
         for (m, table) in plan.restores {
             self.tables[usize::from(m)] = table.into_vec();
@@ -127,23 +209,46 @@ impl Board {
         let nack = |why: &[u8]| Ok((FRAME_TYPE_NACK, why.to_vec()));
         match frame_type {
             FRAME_TYPE_FIRMWARE_INFO => {
-                let info = if self.streams {
-                    serde_json::json!({ "version": "new", "capabilities": [stream::BACKUP_STREAM_CAPABILITY] })
-                } else {
-                    serde_json::json!({ "version": "old" })
+                let info = match (self.streams, self.carries_personas) {
+                    (true, true) => serde_json::json!({
+                        "version": "current",
+                        "capabilities": [stream::BACKUP_STREAM_CAPABILITY, stream::BACKUP_PERSONAS_CAPABILITY]
+                    }),
+                    (true, false) => serde_json::json!({ "version": "beta.45", "capabilities": [stream::BACKUP_STREAM_CAPABILITY] }),
+                    _ => serde_json::json!({ "version": "old" }),
                 };
                 Ok((FRAME_TYPE_FIRMWARE_INFO_RESPONSE, info.to_string().into_bytes()))
             }
-            FRAME_TYPE_BACKUP_EXPORT_REQUEST if self.streams && payload == [stream::EXPORT_STREAM_REQUEST] => {
-                let (manifest, _) = self.with_view(|v| stream::export_manifest(v)).unwrap();
+            FRAME_TYPE_PROVISION_LIST => {
+                let mut rows: Vec<serde_json::Value> = self
+                    .keys
+                    .iter()
+                    .enumerate()
+                    .map(|(m, k)| serde_json::json!({ "slot": m, "npub": heartwood_common::encoding::encode_npub(k) }))
+                    .collect();
+                for (m, list) in self.registry.iter().enumerate() {
+                    rows.extend(list.iter().map(|p| {
+                        serde_json::json!({ "slot": m, "npub": heartwood_common::encoding::encode_npub(&p.pubkey), "persona": true })
+                    }));
+                }
+                Ok((FRAME_TYPE_PROVISION_LIST_RESPONSE, serde_json::to_vec(&rows).unwrap()))
+            }
+            FRAME_TYPE_BACKUP_EXPORT_REQUEST
+                if self.streams
+                    && (payload == [stream::EXPORT_STREAM_REQUEST]
+                        || (self.carries_personas && payload == [stream::EXPORT_PERSONAS_REQUEST])) =>
+            {
+                self.export_version = payload[0];
+                let (manifest, _) = self.with_view(self.export_version, |v| stream::export_manifest(v)).unwrap();
                 let session = [7u8; 8];
                 self.sessions.start_export(session, manifest, (), 0);
-                let begin = ExportBegin { version: heartwood_common::backup_stream::STREAM_VERSION, session, manifest, budget: stream::EXPORT_BUDGET };
+                let begin = ExportBegin { version: self.export_version, session, manifest, budget: stream::EXPORT_BUDGET };
                 Ok((FRAME_TYPE_BACKUP_STREAM_BEGIN, begin.encode().to_vec()))
             }
-            // Every firmware before the stream answers any request this way.
+            // Every firmware before the stream answers any request this way,
+            // and beta.45 any but [0x01].
             FRAME_TYPE_BACKUP_EXPORT_REQUEST => {
-                let json = self.with_view(|v| encode_export(v, export_len(v).unwrap())).unwrap();
+                let json = self.with_view(stream::STREAM_VERSION, |v| encode_export(v, export_len(v).unwrap())).unwrap();
                 Ok((FRAME_TYPE_BACKUP_EXPORT_RESPONSE, json.into_bytes()))
             }
             FRAME_TYPE_BACKUP_CHUNK_REQUEST if self.streams => {
@@ -168,7 +273,7 @@ impl Board {
                     }
                 };
                 let (from, session, manifest) = served;
-                match self.with_view(|v| serve_export_chunk(v, &session, &manifest, from)) {
+                match self.with_view(self.export_version, |v| serve_export_chunk(v, &session, &manifest, from)) {
                     Ok(mut chunk) => {
                         if self.corrupt_at == Some(n) {
                             let last = chunk.len() - 2;
@@ -184,6 +289,10 @@ impl Board {
                 }
             }
             FRAME_TYPE_BACKUP_IMPORT_BEGIN if self.streams => {
+                // beta.45 knows only the version 1 BEGIN.
+                if !self.carries_personas && decode_import_begin(payload).map_or(true, |b| b.version != stream::STREAM_VERSION) {
+                    return Ok((FRAME_TYPE_BACKUP_IMPORT_RESPONSE, ImportRefusal::Malformed.response().to_vec()));
+                }
                 Ok(reply(self.sessions.begin_import(payload, [9; 8], &Plenty, 0)))
             }
             FRAME_TYPE_BACKUP_IMPORT_CHUNK if self.streams => Ok(reply(self.sessions.import_chunk(payload, &Plenty, 0))),
@@ -219,6 +328,7 @@ fn reply(r: ImportReply) -> (u8, Vec<u8>) {
 impl Exchange for Board {
     fn exchange(&mut self, frame_type: u8, payload: &[u8], expected: &[u8], _timeout: u64) -> Result<Frame, BackendError> {
         self.sent.push(frame_type);
+        self.payloads.push(payload.to_vec());
         let (t, p) = self.answer(frame_type, payload)?;
         if expected.contains(&t) {
             Ok(Frame { frame_type: t, payload: p })
@@ -233,6 +343,16 @@ impl Exchange for Board {
     fn pause(&mut self, _ms: u64) {}
 }
 
+/// A board that streams, without personas: beta.45.
+const STREAMS: BoardBackup = BoardBackup { streams: true, personas: false };
+
+/// The export as `SerialBackend::backup_export` runs it: the capability
+/// probe, then the walk it chooses.
+fn export_from(e: &mut dyn Exchange) -> Result<BackupPayload, BackendError> {
+    let board = board_backup(e)?;
+    export(e, board)
+}
+
 fn value(p: &BackupPayload) -> serde_json::Value {
     serde_json::to_value(p).unwrap()
 }
@@ -240,13 +360,17 @@ fn value(p: &BackupPayload) -> serde_json::Value {
 #[test]
 fn a_streamed_export_is_the_one_frame_export_record_for_record() {
     let mut new = Board::new(true, &[20, 12, 9]);
-    let streamed = export(&mut new).unwrap();
+    let streamed = export_from(&mut new).unwrap();
     let chunks = new.sent.iter().filter(|&&t| t == FRAME_TYPE_BACKUP_CHUNK_REQUEST).count();
     assert!(chunks >= 3, "a multi-chunk export ({chunks} requests, the last closing the session)");
     assert!(new.sessions.is_idle(), "the host closed the session");
     let mut old = Board::new(false, &[20, 12, 9]);
-    let whole = export(&mut old).unwrap();
-    assert_eq!(old.sent, [FRAME_TYPE_BACKUP_EXPORT_REQUEST], "an older board answers the request in one frame");
+    let whole = export_from(&mut old).unwrap();
+    assert_eq!(
+        old.sent,
+        [FRAME_TYPE_FIRMWARE_INFO, FRAME_TYPE_BACKUP_EXPORT_REQUEST],
+        "an older board answers the request in one frame"
+    );
     assert_eq!(value(&streamed), value(&whole));
 }
 
@@ -254,31 +378,31 @@ fn a_streamed_export_is_the_one_frame_export_record_for_record() {
 fn a_table_changed_mid_export_ends_it_and_nothing_is_returned() {
     let mut b = Board::new(true, &[20, 12]);
     b.change_at = Some(2);
-    assert!(matches!(export(&mut b), Err(BackendError::Refused(r)) if r == "backup changed; export again"));
+    assert!(matches!(export_from(&mut b), Err(BackendError::Refused(r)) if r == "backup changed; export again"));
 }
 
 #[test]
 fn a_stream_that_fails_its_digest_is_refused_before_it_is_parsed() {
     let mut b = Board::new(true, &[20, 12]);
     b.corrupt_at = Some(2);
-    assert!(matches!(export(&mut b), Err(BackendError::Internal(m)) if m.contains("failed its check")));
+    assert!(matches!(export_from(&mut b), Err(BackendError::Internal(m)) if m.contains("failed its check")));
 }
 
 #[test]
 fn a_lost_chunk_fails_the_export_whole() {
     let mut b = Board::new(true, &[20, 12]);
     b.lose_at = Some(2);
-    assert!(matches!(export(&mut b), Err(BackendError::DeviceTimeout)));
+    assert!(matches!(export_from(&mut b), Err(BackendError::DeviceTimeout)));
 }
 
 #[test]
 fn a_chunk_refused_for_low_memory_is_asked_for_again() {
     let mut b = Board::new(true, &[20]);
     b.low_memory = LOW_MEMORY_RETRIES;
-    assert!(export(&mut b).is_ok());
+    assert!(export_from(&mut b).is_ok());
     let mut b = Board::new(true, &[20]);
     b.low_memory = LOW_MEMORY_RETRIES + 1;
-    assert!(matches!(export(&mut b), Err(BackendError::Refused(r)) if r == "low memory"));
+    assert!(matches!(export_from(&mut b), Err(BackendError::Refused(r)) if r == "low memory"));
 }
 
 #[test]
@@ -291,27 +415,27 @@ fn a_declined_export_is_the_owner_saying_no() {
         }
         fn pause(&mut self, _: u64) {}
     }
-    assert!(matches!(export(&mut Declines), Err(BackendError::UserCancelled)));
+    assert!(matches!(export_from(&mut Declines), Err(BackendError::UserCancelled)));
 }
 
 /// The backup a donor board exports, to restore onto another with the same
 /// identities.
 fn donor_backup(per_master: &[u8]) -> BackupPayload {
-    export(&mut Board::new(true, per_master)).unwrap()
+    export_from(&mut Board::new(true, per_master)).unwrap()
 }
 
 #[test]
 fn a_streamed_import_leaves_the_tables_a_one_frame_import_leaves() {
     let backup = donor_backup(&[20, 12, 9]);
     let mut new = Board::new(true, &[0, 3, 0]);
-    let streams = board_streams(&mut new).unwrap();
-    assert!(streams);
+    let streams = board_backup(&mut new).unwrap();
+    assert_eq!(streams, STREAMS);
     import(&mut new, &backup, streams).unwrap();
     assert!(new.sent.contains(&FRAME_TYPE_BACKUP_IMPORT_BEGIN) && !new.sent.contains(&FRAME_TYPE_BACKUP_IMPORT_REQUEST));
     assert!(new.sent.iter().filter(|&&t| t == FRAME_TYPE_BACKUP_IMPORT_CHUNK).count() >= 3);
     let mut old = Board::new(false, &[0, 3, 0]);
-    let streams = board_streams(&mut old).unwrap();
-    assert!(!streams);
+    let streams = board_backup(&mut old).unwrap();
+    assert_eq!(streams, BoardBackup::default());
     import(&mut old, &backup, streams).unwrap();
     assert!(old.sent.contains(&FRAME_TYPE_BACKUP_IMPORT_REQUEST) && !old.sent.contains(&FRAME_TYPE_BACKUP_IMPORT_BEGIN));
     for (a, b) in new.tables.iter().zip(&old.tables) {
@@ -324,13 +448,13 @@ fn a_streamed_import_leaves_the_tables_a_one_frame_import_leaves() {
 fn a_board_without_the_stream_is_never_sent_a_backup_too_large_for_its_frame() {
     let backup = donor_backup(&[32, 32, 32]);
     let mut old = Board::new(false, &[0, 0, 0]);
-    let streams = board_streams(&mut old).unwrap();
+    let streams = board_backup(&mut old).unwrap();
     assert!(matches!(import(&mut old, &backup, streams), Err(BackendError::Refused(r)) if r == IMPORT_TOO_LARGE));
     assert!(!old.sent.contains(&FRAME_TYPE_BACKUP_IMPORT_REQUEST));
     assert!(old.tables.iter().all(|t| t.is_empty()));
     // The same backup streams onto a board that can take it.
     let mut new = Board::new(true, &[0, 0, 0]);
-    import(&mut new, &backup, true).unwrap();
+    import(&mut new, &backup, STREAMS).unwrap();
     assert_eq!(new.tables.iter().map(Vec::len).collect::<Vec<_>>(), [32, 32, 32]);
 }
 
@@ -340,13 +464,13 @@ fn declines_and_refusals_keep_their_answers_and_change_nothing() {
     let mut b = Board::new(true, &[2]);
     let before = b.tables.clone();
     b.decline = true;
-    assert!(matches!(import(&mut b, &backup, true), Err(BackendError::UserCancelled)));
+    assert!(matches!(import(&mut b, &backup, STREAMS), Err(BackendError::UserCancelled)));
     assert!(tables_identical(&b.tables[0], &before[0]));
     // A board holding none of the backup's identities: the board's refusal.
     let mut other = Board::new(true, &[2]);
     other.keys = vec![key(9, 0xaa)];
     assert!(matches!(
-        import(&mut other, &backup, true),
+        import(&mut other, &backup, STREAMS),
         Err(BackendError::Refused(r)) if r == import_refusal_words(ImportRefusal::NoMatchingIdentity as u8)
     ));
 }
@@ -356,7 +480,7 @@ fn a_commit_refused_while_a_card_is_up_is_sent_again() {
     let backup = donor_backup(&[6]);
     let mut b = Board::new(true, &[0]);
     b.screen_busy = 2;
-    import(&mut b, &backup, true).unwrap();
+    import(&mut b, &backup, STREAMS).unwrap();
     assert_eq!(b.sent.iter().filter(|&&t| t == FRAME_TYPE_BACKUP_IMPORT_COMMIT).count(), 3);
     assert_eq!(b.tables[0].len(), 6);
 }
@@ -365,9 +489,160 @@ fn a_commit_refused_while_a_card_is_up_is_sent_again() {
 fn the_import_answer_keeps_the_owner_apart_from_the_board() {
     assert!(import_answer(&[0x01]).is_ok());
     assert!(matches!(import_answer(&ImportRefusal::Declined.response()), Err(BackendError::UserCancelled)));
-    for code in [1u8, 2, 3, 4, 5, 6, 8, 9, 10, 11, 200] {
+    for code in [1u8, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 200] {
         assert!(matches!(import_answer(&[0x00, code]), Err(BackendError::Refused(_))), "code {code}");
     }
     // An older firmware's bare answer keeps its old mapping.
     assert!(matches!(import_answer(&[0x00]), Err(BackendError::UserCancelled)));
+}
+
+// ---------------------------------------------------------------------------
+// Personas (stream version 2)
+// ---------------------------------------------------------------------------
+
+fn sent_payload(b: &Board, frame_type: u8) -> Vec<&[u8]> {
+    b.sent.iter().zip(&b.payloads).filter(|(t, _)| **t == frame_type).map(|(_, p)| p.as_slice()).collect()
+}
+
+fn carried(p: &BackupPayload) -> Vec<usize> {
+    p.masters.iter().map(|m| m.personas.as_ref().map_or(0, |l| l.entries().len())).collect()
+}
+
+#[test]
+fn the_export_asks_for_personas_only_of_a_board_that_lists_them() {
+    let mut current = Board::current(&[3, 2], &[4, 1]);
+    current.unreadable = 2;
+    let backup = export_from(&mut current).unwrap();
+    assert_eq!(sent_payload(&current, FRAME_TYPE_BACKUP_EXPORT_REQUEST), [&[stream::EXPORT_PERSONAS_REQUEST][..]]);
+    assert_eq!(carried(&backup), [4, 1]);
+    assert_eq!(backup.persona_registry_unreadable, 2);
+    let names: Vec<_> = backup.masters[0].personas.as_ref().unwrap().entries().iter().map(|p| p.name.clone()).collect();
+    assert_eq!(names[0].as_deref(), Some("persona 0 of 0"), "labels are carried");
+    // beta.45 streams and is asked [0x01], exactly as before.
+    let mut beta45 = Board::new(true, &[3, 2]);
+    beta45.registry = Board::current(&[3, 2], &[4, 1]).registry;
+    let backup = export_from(&mut beta45).unwrap();
+    assert_eq!(sent_payload(&beta45, FRAME_TYPE_BACKUP_EXPORT_REQUEST), [&[stream::EXPORT_STREAM_REQUEST][..]]);
+    assert_eq!(carried(&backup), [0, 0]);
+}
+
+#[test]
+fn a_restore_adds_the_personas_a_board_lacks_and_reads_its_identities_again() {
+    let backup = export_from(&mut Board::current(&[3, 2], &[4, 2])).unwrap();
+    // The new board already holds persona 0 of identity 0, under its own label.
+    let mut b = Board::current(&[0, 0], &[0, 0]);
+    let mut own = persona(0, 0);
+    own.name = Some("the board's own label".into());
+    b.registry[0].push(own.clone());
+    b.room -= 1;
+    let board = board_backup(&mut b).unwrap();
+    assert_eq!(board, BoardBackup { streams: true, personas: true });
+    let outcome = import(&mut b, &backup, board).unwrap();
+    assert_eq!(outcome, ImportOutcome { personas_left_out: 0 });
+    let begin = sent_payload(&b, FRAME_TYPE_BACKUP_IMPORT_BEGIN);
+    assert_eq!(begin.len(), 1);
+    assert_eq!(begin[0].len(), IMPORT_BEGIN_V2_LEN);
+    assert_eq!(decode_import_begin(begin[0]).unwrap().personas, 6, "BEGIN declares every carried persona");
+    assert_eq!(b.registry[0].len(), 4, "only the three it lacked were added");
+    assert_eq!(b.registry[0][0], own, "the board's label wins");
+    assert_eq!(b.registry[1].len(), 2);
+    assert_eq!(b.tables.iter().map(Vec::len).collect::<Vec<_>>(), [3, 2]);
+    // Decision 13: the list read again names the restored personas.
+    let keys = signing_pubkeys(&mut b).unwrap();
+    for p in b.registry.iter().flatten() {
+        assert!(keys.contains(&p.pubkey));
+    }
+    assert_eq!(keys.len(), 2 + 6);
+}
+
+#[test]
+fn a_board_that_cannot_take_personas_restores_the_rest_and_says_how_many_it_left() {
+    let backup = export_from(&mut Board::current(&[3], &[5])).unwrap();
+    let before = serde_json::to_vec(&backup.without_personas().0).unwrap();
+    // beta.45: the version 1 stream, byte for byte what it was sent before.
+    let mut beta45 = Board::new(true, &[0]);
+    let board = board_backup(&mut beta45).unwrap();
+    assert_eq!(import(&mut beta45, &backup, board).unwrap(), ImportOutcome { personas_left_out: 5 });
+    let begin = sent_payload(&beta45, FRAME_TYPE_BACKUP_IMPORT_BEGIN);
+    assert_eq!(begin[0].len(), IMPORT_BEGIN_LEN);
+    let (_, manifest) = stream::import_stream(&backup.without_personas().0).unwrap();
+    assert_eq!(begin[0], encode_import_begin(&manifest), "the version 1 stream of the file without personas");
+    assert!(beta45.registry[0].is_empty());
+    assert_eq!(beta45.tables[0].len(), 3);
+    // Before the stream: the one frame, without any persona list.
+    let mut old = Board::new(false, &[0]);
+    let board = board_backup(&mut old).unwrap();
+    assert_eq!(import(&mut old, &backup, board).unwrap(), ImportOutcome { personas_left_out: 5 });
+    assert_eq!(sent_payload(&old, FRAME_TYPE_BACKUP_IMPORT_REQUEST), [before.as_slice()]);
+}
+
+#[test]
+fn a_persona_that_does_not_derive_refuses_the_whole_restore_until_it_is_left_out() {
+    let mut backup = export_from(&mut Board::current(&[3], &[3])).unwrap();
+    if let Some(PersonaList::Entries(list)) = backup.masters[0].personas.as_mut() {
+        list[1].pubkey = hex_encode(&persona_key(0, "nostr:persona:someone else", 1));
+    }
+    let mut b = Board::current(&[1], &[0]);
+    let (tables, registry) = (b.tables.clone(), b.registry.clone());
+    let board = board_backup(&mut b).unwrap();
+    let refused = import(&mut b, &backup, board);
+    let words = import_refusal_words(ImportRefusal::PersonaMismatch as u8);
+    assert!(matches!(&refused, Err(BackendError::Refused(r)) if *r == words), "{refused:?}");
+    assert!(words.ends_with(RESTORE_WITHOUT_PERSONAS));
+    assert!(tables_identical(&b.tables[0], &tables[0]));
+    assert_eq!(b.registry, registry, "nothing written");
+    // The restore without personas.
+    let (bare, left_out) = backup.without_personas();
+    assert_eq!(left_out, 3);
+    assert_eq!(import(&mut b, &bare, board).unwrap(), ImportOutcome::default());
+    assert_eq!(b.tables[0].len(), 3);
+    assert!(b.registry[0].is_empty());
+}
+
+#[test]
+fn a_registry_without_room_refuses_before_anything_is_written() {
+    let backup = export_from(&mut Board::current(&[2], &[5])).unwrap();
+    let mut b = Board::current(&[0], &[0]);
+    b.room = 4;
+    let board = board_backup(&mut b).unwrap();
+    let refused = import(&mut b, &backup, board);
+    let words = import_refusal_words(ImportRefusal::PersonaRoom as u8);
+    assert!(matches!(&refused, Err(BackendError::Refused(r)) if *r == words), "{refused:?}");
+    assert!(!words.ends_with(RESTORE_WITHOUT_PERSONAS), "room is not the file's fault");
+    assert!(b.tables[0].is_empty() && b.registry[0].is_empty());
+    // Room for the five it lacks is enough, whatever the file carries.
+    b.room = 5;
+    import(&mut b, &backup, board).unwrap();
+    assert_eq!(b.registry[0].len(), 5);
+}
+
+#[test]
+fn more_personas_than_one_restore_carries_are_refused_before_the_board_is_asked() {
+    let mut backup = export_from(&mut Board::current(&[1], &[0])).unwrap();
+    let many: Vec<BackupPersona> = (0..65u32)
+        .map(|n| {
+            let p = persona(0, n);
+            BackupPersona { purpose: p.purpose, index: p.index, name: p.name, pubkey: hex_encode(&p.pubkey) }
+        })
+        .collect();
+    backup.masters[0].personas = Some(PersonaList::Entries(many));
+    let mut b = Board::current(&[0], &[0]);
+    let board = board_backup(&mut b).unwrap();
+    assert!(matches!(import(&mut b, &backup, board), Err(BackendError::Refused(r)) if r == TOO_MANY_PERSONAS));
+    assert_eq!(b.sent, [FRAME_TYPE_FIRMWARE_INFO], "nothing but the probe");
+    assert!(TOO_MANY_PERSONAS.ends_with(RESTORE_WITHOUT_PERSONAS));
+    let (bare, _) = backup.without_personas();
+    import(&mut b, &bare, board).unwrap();
+}
+
+#[test]
+fn a_restore_of_personas_alone_is_a_restore() {
+    let backup = export_from(&mut Board::current(&[0], &[2])).unwrap();
+    let mut b = Board::current(&[0], &[0]);
+    let board = board_backup(&mut b).unwrap();
+    import(&mut b, &backup, board).unwrap();
+    assert_eq!(b.registry[0].len(), 2);
+    // Restored again it adds nothing and raises no card, so writes nothing.
+    import(&mut b, &backup, board).unwrap();
+    assert_eq!(b.registry[0].len(), 2);
 }

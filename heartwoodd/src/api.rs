@@ -605,15 +605,25 @@ async fn post_backup_export(State(state): State<AppState>) -> Response {
     }
 }
 
+/// `POST /api/backup/import?without_personas=true`: restore the pairings
+/// and leave every persona in the file out, the way on after a refusal
+/// ending in "restore without personas".
+#[derive(Debug, Default, Deserialize)]
+struct BackupImportQuery {
+    #[serde(default)]
+    without_personas: bool,
+}
+
 /// Protected: upload an encrypted backup, decrypt it, and import matching masters into the device.
 async fn post_backup_import(
     State(state): State<AppState>,
+    Query(query): Query<BackupImportQuery>,
     body: axum::body::Bytes,
 ) -> Response {
     let data = body.to_vec();
     let result = join_backend(tokio::task::spawn_blocking(move || {
         let token = state.api_token.as_deref().map(|s| s.as_str()).unwrap_or("");
-        import_backup_file(state.backend.as_ref(), &state.passphrase_path, token, &data)
+        import_backup_file(state.backend.as_ref(), &state.passphrase_path, token, &data, query.without_personas)
     })).await;
 
     match result {
@@ -626,11 +636,18 @@ async fn post_backup_import(
 /// the masters this backend holds to `backup_import`. A file that does not
 /// read whole (a slot whose secret or client key is not lowercase 64-hex
 /// included) is refused here, before the backend is touched.
+///
+/// The answer adds, beside `masters`: `personas_left_out`, the readable
+/// personas of the matched identities not restored (`without_personas`, or
+/// a board or tier that cannot take them), and
+/// `persona_registry_unreadable`, the registry entries the exporting board
+/// could not read and so never put in the file. Both are always present.
 pub(crate) fn import_backup_file(
     backend: &dyn SigningBackend,
     passphrase_path: &std::path::Path,
     token: &str,
     data: &[u8],
+    without_personas: bool,
 ) -> Result<serde_json::Value, BackendError> {
     {
         let envelope: crate::backup::BackupEnvelope = serde_json::from_slice(data)
@@ -655,15 +672,25 @@ pub(crate) fn import_backup_file(
                 "label": bm.label,
                 "matched": matched,
                 "slot_count": bm.connection_slots.len(),
+                "persona_count": bm.personas.as_ref().map_or(0, |list| list.entries().len()),
             }));
             matched
         });
+        let unreadable = payload.persona_registry_unreadable;
+        let mut asked_without = 0;
+        if without_personas {
+            let (bare, dropped) = matched_payload.without_personas();
+            matched_payload = bare;
+            asked_without = dropped;
+        }
 
-        backend.backup_import(&matched_payload)?;
+        let report = backend.backup_import(&matched_payload)?;
 
         Ok::<_, BackendError>(serde_json::json!({
             "ok": true,
             "masters": match_report,
+            "personas_left_out": asked_without + report.personas_left_out,
+            "persona_registry_unreadable": unreadable,
         }))
     }
 }

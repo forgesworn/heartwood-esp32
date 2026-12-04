@@ -285,7 +285,15 @@ pub trait SigningBackend: Send + Sync {
     fn backup_import(
         &self,
         payload: &heartwood_common::backup::BackupPayload,
-    ) -> Result<(), BackendError>;
+    ) -> Result<BackupImportReport, BackendError>;
+}
+
+/// What a restore did that the caller should say beyond "restored".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackupImportReport {
+    /// Readable personas in the backup that were not restored: the board
+    /// (or Soft mode, which keeps no persona registry) cannot take them.
+    pub personas_left_out: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -361,7 +369,7 @@ mod tests {
             Err(BackendError::NotSupported)
         }
 
-        fn backup_import(&self, _payload: &heartwood_common::backup::BackupPayload) -> Result<(), BackendError> {
+        fn backup_import(&self, _payload: &heartwood_common::backup::BackupPayload) -> Result<BackupImportReport, BackendError> {
             Err(BackendError::NotSupported)
         }
     }

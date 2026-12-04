@@ -621,34 +621,52 @@ kinds, the bound identity, then the grant snapshot in its binary form
 (`GrantSnapshot::encode_binary_into`, the bytes its hex form always carried),
 whose member list is the slot's only copy of its client keys; the current key
 and `authorized_pubkeys` are indices into it. The decoder is strict and
-canonical (one encoding per table: it re-encodes what it read and refuses any
-difference) and runs `validate_slot_table`. Only snapshot-bearing slots are
-representable; since the client-grants migration every slot that reaches a
-save has one, and a valid table that cannot be a record (no snapshot, or a key
-listed twice) is still saved as JSON. Saves encode straight from the slots
-into one buffer sized and reserved first (`try_reserve_exact`); the empty
-table is the 7-byte empty record. Every reader of the key takes either codec
+canonical (one encoding per table: it streams a re-encoding against the bytes
+it read, allocating nothing, and refuses any difference), runs
+`validate_slot_table`, and names the rule that refused a table
+(`pairing_record::DecodeError`, which the tests pin rule by rule). Only
+snapshot-bearing slots are representable; since the client-grants migration
+every slot that reaches a save has one, and a valid table that cannot be a
+record (no snapshot, or a key listed twice) is still saved as JSON. No record
+is written while the pre-migration `master_N_conn` credential is on flash
+(`encode_for_storage`'s `record_allowed`): beside a present table the save
+removes it first, beside none it keeps it and writes JSON, and backup
+recovery writes `[]` rather than the empty record while it stays. Saves
+encode straight from the slots: the output buffer is the encoder's only
+allocation, sized by a counting pass and reserved fallibly
+(`try_reserve_exact`); `validate_slot_table`'s working lists, the decoded
+slots and the save's read-back buffer are ordinary infallible allocations.
+The empty table is the 7-byte empty record. Every reader of the key takes either codec
 (`pairing_record::decode_stored`), and `slot_table_unsaved` compares in the
 stored codec. Boot migration (`PolicyEngine::migrate_table_format`): a JSON
 table whose slots needed no repair is rewritten as a record in place only,
 never erased first, after `clear_legacy_connection`, once the record decodes
-back to the RAM table, and read back and compared again; any failure serves the
+back to the RAM table, and compared byte for byte on read-back (length
+first, a buffer the record's size, no second decode); any failure serves the
 JSON and retries next boot, never quarantines (a write that fails part-way
 blocks the key for the boot, and a record that does not read back is replaced
 by the JSON again; if that write also fails, the next boot reads whichever
 table is on flash, and a record that is truly damaged quarantines, as any
 unreadable table does). A table the client-grants migration or ambiguity removal
 changed is still persisted through the save path and quarantines on failure,
-as before. Older firmware reads a record as an unreadable table and
-quarantines that identity without resurrecting `master_N_conn`; the pairings
-return on re-upgrade, and a backup (JSON, unchanged) restores on either.
+as before. Downgrade, from 0.18.0-beta.13 (`ce6bf30`) on: older firmware
+reads a record, the 7-byte empty one included (which it would have read as
+`[]`, no pairings), as an unreadable table and quarantines that identity
+without resurrecting `master_N_conn`; the pairings return on re-upgrade, and
+a backup (JSON, unchanged) restores on either. Up to beta.12 there is no
+quarantine: a record reads as an absent table, so the identity serves no
+pairings and its next pairing overwrites the record, losing the old ones;
+since no record is ever written beside `master_N_conn`, it rebuilds no
+default pairing either, so no authority is gained. OTA has no version floor,
+so nothing stops such a downgrade.
 Host-tested in `common/src/pairing_record_host_tests.rs` and
 `firmware_policy_host_tests.rs` (migration faults, a power cut at every write,
-the downgrade loader frozen, sizes and capacity). The in-RAM `ConnectSlot`,
+both older loaders copied by hand, no record beside the credential, sizes and
+capacity). The in-RAM `ConnectSlot`,
 the cap, `list_clients` and the growth gate are unchanged (phase B is the
 in-RAM struct). Image cost, M4 release builds against `fd790af`: T-Display
-+13,200 B (2,298,576 to 2,311,776 of 3,145,728), heltec-v4 +10,464 B
-(2,077,936 to 2,088,400 on the M4, whose absolute sizes differ from CI's for
++12,032 B (2,298,576 to 2,310,608 of 3,145,728), heltec-v4 +9,584 B
+(2,077,936 to 2,087,520 on the M4, whose absolute sizes differ from CI's for
 the same source). Main's V4 had about 2 KB spare on CI, so the Heltec images
 very likely no longer fit their 2,097,152-byte slot: read the branch's CI
 sizes, and make room, before this merges. heltec-v3 was not built.

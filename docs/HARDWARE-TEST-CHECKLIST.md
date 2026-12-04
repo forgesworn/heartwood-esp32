@@ -4354,8 +4354,9 @@ The table is now a binary record in the same key
 (`common/src/pairing_record.rs`): the model's six pairings go from 5,280
 bytes to 816, and the board should gain about 139 entries (176 + 167 - 28 in
 the model). The first boot rewrites the JSON as a record in place, beside
-the JSON, and serves the JSON if that does not land; older firmware
-quarantines an identity whose table is a record. Host tests:
+the JSON, and serves the JSON if that does not land; firmware from
+beta.13 quarantines an identity whose table is a record (the empty record
+included), and beta.12 and older read it as no pairings. Host tests:
 `common/src/pairing_record_host_tests.rs` and the compact-record block of
 `firmware_policy_host_tests.rs` (`the_owners_board_migrates_in_place_and_gains_room`,
 `on_the_migrated_board_pairings_fill_to_the_cap`, the migration fault tests,
@@ -4389,7 +4390,9 @@ board as above. The previous beta's app image to hand for step 6.
    pairing served, none missing and no `default` pairing; `largest_hot` is
    either the JSON length (the migration had not landed; it runs again) or
    the record length.
-5. Downgrade: flash the previous beta's app image. Expected: that identity
+5. Downgrade (to a beta.13 or later image only; beta.12 and older read a
+   record as no pairings and may overwrite it): flash the previous beta's
+   app image. Expected: that identity
    serves no pairing (its apps get no answer; the log says `Unreadable slot
    table`), no `default` pairing appears even if `master_0_conn` is still
    on flash, and `largest_hot` is unchanged (nothing rewrote the table).

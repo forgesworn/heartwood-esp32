@@ -24,8 +24,21 @@ export const FIRMWARE_INFO_RESPONSE = 0x5a
 export const PROVISION_LIST = 0x05
 export const PROVISION_LIST_RESPONSE = 0x07
 
-/** `policy::MAX_CONNECT_SLOTS`: pairings per identity (16 before phase C). */
+/** `policy::MAX_CONNECT_SLOTS`: pairings per identity (16 before phase C).
+ *  The most any firmware holds, so the bound on cursors and fills; what a
+ *  given board holds is `pairingCap`. */
 export const MAX_PAIRINGS = 32
+
+/** The cap before phase C, and what a board that does not name one holds. */
+export const OLD_PAIRING_CAP = 16
+
+/** The pairing cap a board names in FIRMWARE_INFO (`max_client_slots`, from
+ *  phase C), else the old 16. Anything that is not a whole number from 1 to
+ *  MAX_PAIRINGS is read as not named. */
+export function pairingCap(info) {
+  const n = info?.max_client_slots
+  return Number.isInteger(n) && n >= 1 && n <= MAX_PAIRINGS ? n : OLD_PAIRING_CAP
+}
 
 /** The refusal `create_client` gives when the table already holds the cap
  *  (relay.rs, `create_slot` returning None), and the prefix of the NVS growth
@@ -149,6 +162,7 @@ export function summariseInfo(info) {
     nvs_total_entries: info.nvs_total_entries ?? null,
     nvs_blobs: info.nvs_blobs,
     largest_hot: largest,
+    max_client_slots: pairingCap(info),
   }
 }
 

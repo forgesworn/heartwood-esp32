@@ -12,6 +12,8 @@ import {
   FIRMWARE_INFO_RESPONSE,
   Ledger,
   MAX_PAIRINGS,
+  OLD_PAIRING_CAP,
+  pairingCap,
   PROVISION_LIST,
   PROVISION_LIST_RESPONSE,
   Report,
@@ -750,3 +752,24 @@ test('the report stops at the first failure and prints a table', () => {
   assert.match(table, /INFO\s+measured/)
   assert.match(table, /FAIL\s+second\s+wrong/)
 })
+
+test('the cap a board names: max_client_slots, else the old 16', () => {
+  assert.equal(pairingCap({ max_client_slots: 32 }), 32)
+  assert.equal(pairingCap({ max_client_slots: 16 }), 16)
+  for (const info of [{}, null, undefined, { max_client_slots: 0 }, { max_client_slots: 33 }, { max_client_slots: '32' }, { max_client_slots: 31.5 }]) {
+    assert.equal(pairingCap(info), OLD_PAIRING_CAP, JSON.stringify(info))
+  }
+  // The firmware writes the key from the one constant, beside the cap.
+  assert.match(read('firmware/src/main.rs'), /heartwood_common::mgmt::MAX_CLIENT_SLOTS_KEY,\s*heartwood_common::policy::MAX_CONNECT_SLOTS,/)
+  assert.match(read('common/src/mgmt.rs'), /MAX_CLIENT_SLOTS_KEY: &str = "max_client_slots"/)
+})
+
+test('a cap-16 board answering from: 0 with its whole list ends the walk', () => {
+  // Firmware before paging ignores params and answers {"clients":[...]} with
+  // no next: the whole list, taken as complete.
+  const whole = { clients: Array.from({ length: 16 }, (_, i) => ({ slot_index: i, label: `l${i}` })) }
+  const page = readClientsPage(whole, 0)
+  assert.equal(page.clients.length, 16)
+  assert.equal(page.next, null)
+})
+

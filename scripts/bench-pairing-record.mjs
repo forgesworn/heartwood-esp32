@@ -711,11 +711,17 @@ async function cmdFill(ctx) {
   const steps = []
   log('step table: bytes and entries after each step')
   await stepRecord(ctx, steps, 0, 'start')
-  // Up to the cap (32), or until the storage gate refuses first, which on a
-  // board with other identities' pairings it may: that is a finding to
-  // record (how many fitted, and NVS), not a failure of the record.
+  // Up to the board's cap (FIRMWARE_INFO `max_client_slots`: 32, or 16 on
+  // firmware that does not name one), or until the storage gate refuses
+  // first, which on a board with other identities' pairings it may: that is
+  // a finding to record (how many fitted, and NVS), not a failure of the
+  // record. A refusal for the slot cap ends the fill wherever it comes; the
+  // check below says whether it came at the cap the board names.
+  const cap = ctx.board.firmware.max_client_slots
+  log(`the board names a cap of ${cap} pairings per identity`)
   let n = 0
   let storageFull = null
+  let capRefusal = null
   while (ctx.ledger.size < MAX_PAIRINGS) {
     n += 1
     const label = `${FILL_PREFIX}${String(n).padStart(2, '0')}`
@@ -723,6 +729,10 @@ async function cmdFill(ctx) {
     const made = await createPairing(ctx, label)
     if (made.refused === 'storage_full') {
       storageFull = made
+      break
+    }
+    if (made.refused === 'slot_cap') {
+      capRefusal = made
       break
     }
     ctx.report.check(`fill: ${label} saved`, !made.refused && !made.lost, made.message ?? '')
@@ -736,9 +746,10 @@ async function cmdFill(ctx) {
   writeJson(ctx, `fill-after-${held}.json`, atFull)
 
   if (storageFull) {
-    ctx.report.note('fill: storage_full before the cap', `${held} of ${MAX_PAIRINGS} held: ${storageFull.message}`)
+    ctx.report.note('fill: storage_full before the cap', `${held} of ${cap} held: ${storageFull.message}`)
   } else {
-    const over = await createPairing(ctx, OVERFLOW_LABEL)
+    ctx.report.check(`fill: the cap is the ${cap} the board names`, held === cap, `${held} held when the slot cap refused`)
+    const over = capRefusal ?? (await createPairing(ctx, OVERFLOW_LABEL))
     if (over.entry) ctx.report.check('fill: the one past the cap is refused', false, 'it was saved; cleanup will revoke it')
     ctx.report.check('fill: the one past the cap got an answer', !over.lost, over.message ?? '')
     ctx.report.check('fill: the one past the cap is refused for the slot cap', over.refused === 'slot_cap', over.refused ? `refused as ${over.refused}: ${over.message}` : 'no refusal')

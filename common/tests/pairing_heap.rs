@@ -35,6 +35,8 @@ struct Counting;
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+/// The largest single allocation since `largest` last reset it.
+static LARGEST: AtomicUsize = AtomicUsize::new(0);
 
 fn note_peak() {
     PEAK.fetch_max(CURRENT.load(SeqCst), SeqCst);
@@ -46,6 +48,7 @@ unsafe impl GlobalAlloc for Counting {
         if !p.is_null() {
             CURRENT.fetch_add(layout.size(), SeqCst);
             ALLOCS.fetch_add(1, SeqCst);
+            LARGEST.fetch_max(layout.size(), SeqCst);
             note_peak();
         }
         p
@@ -61,6 +64,7 @@ unsafe impl GlobalAlloc for Counting {
         let p = unsafe { System.realloc(ptr, layout, new_size) };
         if !p.is_null() {
             // A move briefly holds both blocks: count the new one first.
+            LARGEST.fetch_max(new_size, SeqCst);
             CURRENT.fetch_add(new_size, SeqCst);
             note_peak();
             CURRENT.fetch_sub(layout.size(), SeqCst);
@@ -230,7 +234,14 @@ fn transient_peaks_at_the_cap() {
     let (migrated, migrate) = peak(|| migrate_client_grants(&mut again));
     assert_eq!(migrated, Ok(false), "already migrated: nothing to change");
     drop(again);
-    let (snapshot, clone) = peak(|| table.clone());
+    // `snapshot_slot_state`: the clone a request that may change slot
+    // authority takes (`request_may_mutate_slot_state`: a connect with a
+    // secret, a button-tier sign_event, the owner-pairing methods, and every
+    // management mutation), infallibly, in this many blocks, the largest
+    // being the table's own vector.
+    LARGEST.store(0, SeqCst);
+    let ((snapshot, _, clone_blocks), clone) = peak(|| held(|| table.clone()));
+    let clone_largest = LARGEST.load(SeqCst);
     drop(snapshot);
     // The legacy JSON tables a boot migrates: no grant snapshot yet.
     let mut legacy: Vec<ConnectSlot> = decode_stored(&json).ok().unwrap().0;
@@ -242,10 +253,16 @@ fn transient_peaks_at_the_cap() {
     println!(
         "32 typical apps: record {} B, JSON {} B; peaks: save (encode) {save} B, boot decode {boot} B, \
          JSON read {json_boot} B, validate_slot_table {validate} B, migrate (migrated) {migrate} B, \
-         migrate (legacy) {migrate_legacy} B, whole-table clone {clone} B",
+         migrate (legacy) {migrate_legacy} B, whole-table clone {clone} B in {clone_blocks} blocks, \
+         the largest {clone_largest} B (size_of::<ConnectSlot>() {} B)",
         record.len(),
         json.len(),
+        std::mem::size_of::<ConnectSlot>(),
     );
+    // The clone's largest block is the table vector: one `ConnectSlot` per
+    // pairing (its strings and lists are their own, smaller, blocks).
+    assert_eq!(clone_largest, std::mem::size_of::<ConnectSlot>() * usize::from(cap));
+    assert!(clone_blocks >= usize::from(cap), "{clone_blocks}");
     // The save reserves its one buffer at the record's exact length.
     assert!(save <= record.len() + 64, "save peak {save} for a {} B record", record.len());
     // Validation allocates almost nothing (measured 192 B at 32).

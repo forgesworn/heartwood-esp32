@@ -482,7 +482,7 @@ fn write_record_body(
         }
         ExportItem::Master(m) => {
             let master = &view.masters[m];
-            if RECORD_HEADER + master.label.len() > MAX_RECORD {
+            if RECORD_HEADER + crate::policy::json_string_len(master.label) > MAX_RECORD {
                 return Err(too_large(view, item));
             }
             out.extend_from_slice(&[TAG_MASTER, 0, 0]);
@@ -501,10 +501,16 @@ fn write_record_body(
         }
         ExportItem::Slot(m, s) => {
             let slot = &view.masters[m].table[s];
-            // The JSON carries the label at least byte for byte: a label
-            // stored before the cap that could never fit is refused before
-            // a copy of it is written.
-            if RECORD_HEADER + slot.label.len() > MAX_RECORD {
+            // The JSON carries at least the label and method names at their
+            // escaped length (`policy::slot_json_floor`, less the owner names
+            // the export strips): a label stored before the cap that could
+            // never fit, control bytes included, is refused before a copy of
+            // it is written.
+            let floor = crate::policy::slot_json_floor(
+                slot,
+                &[crate::owner_pairing::OWNER_MARK, crate::owner_pairing::BUNDLE_METHOD],
+            );
+            if RECORD_HEADER + floor > MAX_RECORD {
                 return Err(too_large(view, item));
             }
             out.extend_from_slice(&[TAG_SLOT, 0, 0]);

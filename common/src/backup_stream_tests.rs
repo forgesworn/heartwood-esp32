@@ -221,6 +221,17 @@ fn a_pairing_too_large_for_a_frame_is_refused_by_name_before_it_is_copied() {
         Err(ExportStreamError::RecordTooLarge { master_slot: 1, slot_index: Some(2) })
     );
     assert_eq!(record_too_large_reason(1, Some(2)), "backup pairing too large: identity 1 slot 2");
+    // A label of control bytes is six bytes each once escaped: refused on
+    // its escaped floor, though its raw length would fit.
+    let mut b = board(&[2, 3]);
+    b.tables[0][1].label = "\u{1}".repeat(MAX_RECORD / 4);
+    assert!(b.tables[0][1].label.len() < MAX_RECORD);
+    let masters = b.masters();
+    let v = ExportView { redacted: true, ..view(&b, &masters) };
+    assert_eq!(
+        export_manifest(&v),
+        Err(ExportStreamError::RecordTooLarge { master_slot: 0, slot_index: Some(1) })
+    );
     // Just under the frame still travels, alone.
     let mut b = board(&[2]);
     b.tables[0][1].label = "y".repeat(20_000);

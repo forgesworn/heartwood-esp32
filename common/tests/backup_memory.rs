@@ -43,7 +43,7 @@ use heartwood_common::backup::{
 use heartwood_common::backup_stream::{
     assemble_export, chunk_ranges, decode_export_chunk, encode_import_begin, encode_import_chunk, export_manifest,
     import_stream, records, serve_export_chunk, CommitReply, HeapRoom, ImportReply, ImportStager, Manifest, SessionId,
-    StreamSessions, END_OF_STREAM, EXPORT_BUDGET, EXPORT_CHUNK_HEADER, IMPORT_BUDGET, IMPORT_CHUNK_HEADER,
+    ExportStreamError, StreamSessions, END_OF_STREAM, EXPORT_BUDGET, EXPORT_CHUNK_HEADER, IMPORT_BUDGET, IMPORT_CHUNK_HEADER,
 };
 use heartwood_common::client_grants::GrantSnapshot;
 use heartwood_common::hex::hex_encode;
@@ -686,4 +686,17 @@ fn backup_heap_cost() {
         assert!(truncated.peak <= stage_full.peak, "{}: refusal {} over the import", case.name, truncated.peak);
         assert!(oom.peak <= stage_full.peak, "{}: low memory {} over the import", case.name, oom.peak);
     }
+
+    // A label of control bytes stored before phase C's cap (20,000 of
+    // them, six bytes each once escaped) is refused by name on its escaped
+    // floor before the card, never written into the scratch buffer first.
+    // In this test rather than its own, since the counter is global.
+    let mut live = tables(&[2], board_slot);
+    live[0][1].label = "\u{1}".repeat(20_000);
+    let board = Board::new(&live);
+    let masters = board.masters();
+    let (refused, cost) = measure(|| export_manifest(&view(&masters, &board.inventory, true)));
+    assert!(matches!(refused, Err(ExportStreamError::RecordTooLarge { master_slot: 0, slot_index: Some(_) })));
+    println!("control-byte label refused before the card: peak {} B", cost.peak);
+    assert!(cost.peak < 5 * 1024, "control-byte label: peak {} B", cost.peak);
 }

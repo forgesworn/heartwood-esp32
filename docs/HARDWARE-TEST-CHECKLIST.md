@@ -4517,3 +4517,81 @@ live identity), and the previous beta's app image for step 8.
 On failure: record the request, its raw reply or error, `last_reset`,
 `crashed_during`, the heap figures and `nvs`.
 
+
+## 50. Streamed backup export and import (added 2026-12-04, NOT YET BENCH-RUN)
+
+Why: at the family target (three identities, about 15 personas, about 50
+pairings) a backup no longer fits one 32 KB frame, and building it whole
+costs more heap than a T-Display has. The board now streams it as whole
+records (frames 0x68 to 0x6E) after one hold each way. Contract and
+measured host peaks: `docs/2026-12-04-chunked-backup-design.md` section 13.
+Host tests: `common/src/backup_stream_tests.rs`, the restore-apply sweeps in
+`firmware_policy_host_tests.rs`, `common/tests/backup_memory.rs`,
+`heartwoodd/src/backend/backup_stream_tests.rs`,
+`scripts/lib/backup-stream.test.mjs`. Bench driver:
+`node scripts/backup-stream.mjs info|export|import --port <port>
+--secret-file <bridge secret file>`.
+
+A T-Display with this image, the bench bridge secret, and only throwaway
+bench identities (never the owner's live ones: `--out` writes every
+pairing's secret in plaintext). Run each step in USB-bridged mode and again
+in WiFi-standalone mode unless it says otherwise. Read FIRMWARE_INFO's
+`free_heap` and `largest_block` before and after every transfer.
+
+1. `info`. Expected: "The board streams (backup_stream_v1)"; FIRMWARE_INFO
+   carries `"capabilities":["backup_stream_v1"]` beside `max_client_slots`,
+   locked or not; in WiFi mode the device operator's `get_status`
+   capabilities list it too.
+2. Fill the bench identities to the family target with section 49's
+   `bench-pairing-record.mjs fill` (about 17, 17 and 16 pairings). Record
+   `nvs` and the heap.
+3. `export --compare` on a board whose backup still fits one frame (fewer
+   pairings, or before step 2). Expected: one hold, "Sending backup", the
+   chunks, "Backup exported"; then a second hold for the one-frame export;
+   "The streamed export equals the one-frame export."
+4. `export --out <file>` at the family target. Expected: one hold, the
+   stream checked against its SHA-256, counts matching the board; the old
+   one-frame request (Sapwood before this change) refused `backup too large
+   for one frame` before any card. Record the chunk count, the time taken,
+   and `free_heap`, `largest_block` and `min_free_heap` after. No reset.
+5. Change during an export (WiFi mode; timed by hand, so record whether it
+   landed): run `export` at the family target and, while the chunks flow,
+   rename a pairing from a second terminal (`mgmt-request.mjs --method
+   update_client`). Expected, if it lands mid-walk: `backup changed; export
+   again` and no file written. Then `export --stop-after 2` followed at once
+   by a fresh `export`: the second request ends the first session and
+   completes.
+6. Restore onto a wiped board: factory-reset, re-provision the same bench
+   identities, then `import --in <file>`. Expected: chunks ACKed, one
+   RESTORE hold ("Restore N slots? / Renew app consent"), the bridge-secret
+   card if the file carries a different one, "Restore complete"; every
+   pairing back with signing stripped. Record the heap before BEGIN and
+   after COMMIT. No reset.
+7. Restore over full tables: `import --in <file>` again on the filled board.
+   Expected: as step 6; the tables equal the file's.
+8. Abandon: `import --in <file> --stop-after 2`, then nothing for 40 s.
+   Expected: no card, nothing changed (`list_clients` as before), the log
+   line "Backup transfer idle; session ended", and the heap back to its
+   level before BEGIN.
+9. Damage: `import --in <file> --corrupt`. Expected: COMMIT answered code 10
+   ("backup transfer incomplete; nothing was changed"), no card, nothing
+   changed.
+10. Pull the cable mid-import (after a few chunks) and plug it back.
+    Expected: the board unchanged; after 30 s the staging is gone.
+11. WiFi mode only: start an import, and with a relay card on screen (a
+    signing request from the bench client) send COMMIT. Expected: `approval
+    on screen` and the staging kept; COMMIT again once the relay card is
+    answered restores as step 7. No secondary relay dial while the transfer
+    is open (`runtime.secondary_index` stays null), and one afterwards.
+12. Decline: hold nothing on the RESTORE card. Expected: code 7, nothing
+    changed.
+13. Low memory: if the board can be brought low (a second relay session and
+    a large `list_clients` in flight), an import refused code 11 changes
+    nothing. Record whether it could be provoked.
+14. heartwoodd in Hard mode, if to hand: `POST /api/backup/export` then
+    `/api/backup/import` at the family target. Expected: both stream; the
+    endpoint answers are shaped as before.
+15. Delete every plaintext file `--out` wrote, and revoke the bench pairings.
+
+On failure: record the step, the driver's output, `last_reset`,
+`crashed_during`, `crash_detail` and the heap figures.

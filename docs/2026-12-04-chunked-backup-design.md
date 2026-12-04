@@ -1,7 +1,10 @@
 # Chunked backup export and import (design, 2026-12-04)
 
-Status: design only. Nothing here is built, flashed or bench-run. It sits on
-phase C (the cap of 32 pairings and paged slot lists,
+Status: built on `feat/chunked-backup` (common, firmware, heartwoodd,
+scripts), host-tested, NOT YET BENCH-RUN (checklist section 50). Section 13
+records what was built where it differs from the design below, the measured
+peaks of the real codec, and the contract Sapwood follows. It sits on phase C
+(the cap of 32 pairings and paged slot lists,
 `docs/2026-12-04-pairing-cap-32-and-paged-lists.md`), which is under review
 and not merged. The numbers marked "measured" come from
 `common/tests/backup_memory.rs`; everything marked "estimate" is reasoning,
@@ -286,12 +289,11 @@ the WiFi loop's export arm ever passes the frame's payload to
 payload, and a board with no identity NACKs `no identity: provision first`,
 as today.
 
-Consistency: the session records a table generation counter (new,
-`PolicyEngine::tables_generation`, bumped on every save, table replacement,
-recovery and quarantine) and the master count. A chunk request after either
-changes is NACKed `backup changed; export again` and the session ends. The
-host's digest check is the backstop: a change the counter missed fails the
-walk rather than writing a mixed file.
+Consistency (as built; see 13.1): before serving each chunk the board
+counts and hashes the whole stream again through one scratch buffer and
+compares it with the session's manifest. Any difference is NACKed `backup
+changed; export again` and the session ends. The host's digest check is the
+backstop.
 
 ### 6.2 Import
 
@@ -344,7 +346,7 @@ validator, one card and one apply.
   whole within a chunk, so a resend never splits one.
 - **Abandonment.** A session ends after 30 s with no frame for it, on a new
   0x50 or 0x6B (which replaces it), on any 0x53, and on restart. Staging is
-  RAM only.
+  RAM only. One transfer at a time: an export and an import never coexist.
 - **Nothing is applied before COMMIT and the hold.** A partial, refused,
   expired or corrupt transfer leaves the board exactly as it was.
 - **One hold covers the restore.** The RESTORE card at COMMIT approves the
@@ -503,9 +505,10 @@ unknown frame empty, the WiFi loop NACKs `unknown frame`.
   session id is random per transfer; stream sizes reveal table sizes, as the
   one-frame export always has, over the same cable.
 
-## 10. Image size (estimate)
+## 10. Image size
 
-Not built, so nothing is measured. New code: the record writer and reader
+Measured as built (13.4): the T-Display release image grew by 22,912 bytes,
+above the estimate below. The estimate, as written before the build: New code: the record writer and reader
 (mostly existing serde code; two small new record types), the cursor, the
 manifest pass, two session state machines, four new frame arms (0x69,
 0x6B, 0x6D, 0x6E) and a changed 0x50 in each of `main.rs` and `relay.rs`, the generation counter, and a FIRMWARE_INFO field.
@@ -614,3 +617,147 @@ All recommendations accepted:
 4. Import: declare count, bytes and SHA-256, send every record, board checks, then one hold, then apply with today's rollback across masters. New hosts always use the chunked import.
 5. Heltec V4: out of scope while Heltec releases are paused.
 6. The persona registry joins the backup as a follow-up, as another record type in the same stream.
+
+## 13. As built (2026-12-04)
+
+### 13.1 Deviations from the design
+
+- **No generation counter.** An export session re-counts and re-hashes the
+  stream before each chunk (`backup_stream::serve_export_chunk`) instead of
+  recording `PolicyEngine::tables_generation`. It catches every change to
+  what the card approved, whichever path made it (a saved pairing, a label,
+  a new identity, the bridge secret, a master's label), needs nothing kept in
+  step with the write paths, and does not end an export on a write that
+  changed nothing (`record_identity` can take a table mutably without
+  changing it). It costs a pass over every record per chunk; its time on the
+  board is not bench-run. The
+  manifest of the redacted view counted before the card must also have the
+  same records and bytes as the real one counted after the hold.
+- **A pairing too large to travel is refused before the card**, by name:
+  `backup pairing too large: identity <m> slot <i>` (or `backup identity too
+  large: identity <m>` for a master's label). Each record is bounded on
+  phase C's escaped floor (`policy::slot_json_floor`, `json_string_len`)
+  before it is written, so a stored label of control bytes is refused at a
+  2.5 KB peak (measured) rather than serialised first.
+- **Duplicate identities are refused at COMMIT, not at `M`**: in today's
+  order (sanitise every slot, migrate grants, then duplicates, then match),
+  so the stream and the one frame answer the same code for the same file.
+- **The host's import stream carries `I`** when the payload has an
+  inventory. The board shape-checks it for the log and drops it, as the one
+  frame does; the restore never reads it.
+- **Every staging step asks the heap first** (`backup_stream::HeapRoom`):
+  BEGIN asks for half the declared bytes plus 16 KiB, each identity's table
+  is reserved fallibly at its declared count, and every record's parse asks
+  for twice its JSON. The firmware's answer (`backup.rs` `BoardHeap`) wants
+  12 KiB free beside the step and a largest block for it (capped at 16 KiB).
+  serde's own allocations inside a parse remain infallible. Figures not
+  bench-run.
+- **Both transfer kinds hold off the secondary and home-return dials** in
+  the WiFi loop, not only an import: a chunk buffer and a third TLS session
+  should not compete either.
+- **The end of an export** (a chunk request from 0xFFFF) is answered ACK.
+  A chunk that cannot be written for low memory is NACKed `low memory` and
+  the session stays; a request past the last record is NACKed `bad backup
+  cursor` and the session stays.
+- **Under a relay card**, the stream's frames that raise no card (0x69, 0x6B,
+  0x6D) are still served, and the export's closing screen is drawn only once
+  the panel is free. COMMIT is refused `approval on screen` before the
+  session is looked at, so its staging stays until the 30 s idle end.
+- **heartwoodd's import answers** now keep the owner apart from the board,
+  as phase C's NACK mapping does: code 7 is 409, every other refusal code is
+  422 with its words; a bare answer from older firmware keeps its old 409.
+
+### 13.2 Wire as built
+
+As section 6, with these details:
+
+- 0x50 with any payload other than `[0x01]` is the one-frame export, as every
+  earlier firmware treats it.
+- 0x68's `budget` is 8,192; 0x6C's is 3,072. A chunk holds whole records to
+  the budget, a first record past it alone. The largest record is
+  `MAX_PAYLOAD_SIZE - 12` (32,756 bytes).
+- NACK reasons: `bridge auth required`, `backup session unknown`, `backup
+  changed; export again`, `bad backup cursor`, `low memory`, `export failed
+  on the board`, `backup too large`, `backup pairing too large: identity <m>
+  slot <i>`, `backup identity too large: identity <m>`, `approval on screen`
+  (WiFi loop, COMMIT), `declined on the board` (the export card).
+- 0x53 codes 10 and 11 as 6.6. A BEGIN the heap cannot take answers 11; a
+  record or byte past the declaration answers 10 at once.
+- FIRMWARE_INFO: `"capabilities":["backup_stream_v1"]`, beside
+  `max_client_slots`. `get_status.capabilities` lists it too.
+
+### 13.3 Measured peaks (host, 64-bit, `common/tests/backup_memory.rs`)
+
+| Case | Export today | Stream BEGIN | Stream chunk | Import today | Stream import | Refused (10) | Low memory (11) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 32 on one | 65,623 | 3,077 | 11,085 | 60,306 | 20,467 | 19,687 | 19,687 |
+| family 17/17/16 | 123,191 | 3,077 | 11,085 | 100,744 | 29,260 | 28,439 | 28,439 |
+| 32/32/32 | 242,297 | 3,077 | 11,085 | 173,062 | 50,059 | 49,092 | 49,345 |
+| persona family | 130,165 | 4,375 | 11,181 | 113,702 | 31,210 | 29,904 | 30,040 |
+| max-cap 32 on one | 253,943 | 10,861 | 15,429 | 177,535 | 53,504 | 45,342 | 45,342 |
+
+Bytes held at once. The stream import is the same onto empty tables and over
+full ones (the old tables move into the rollback list). The refused and
+low-memory columns stage every chunk but the last and are then refused:
+nothing is applied. A chunk's largest block is 9,153 to 10,949 bytes. The
+staged tables alone at the family target are 22,978 bytes. Board figures
+remain estimates.
+
+### 13.4 Tests and image
+
+- common: `backup_stream_tests.rs` (round trip against the one-frame value
+  at budgets 1 to 8,192, splicing, truncation at every chunk, reordering,
+  replay across sessions, over-declared streams, unknown and reserved tags,
+  every refusal, low memory at every probe), `firmware_policy_host_tests.rs`
+  (the apply: a cut after every write across three identities, a failed save
+  on each, an unverifiable rollback, and #321's table quarantined beside its
+  credential, cut anywhere, with and without room), `backup_memory.rs`.
+- heartwoodd: the walk against a board built from common's codec
+  (`backend/backup_stream_tests.rs`).
+- scripts: `scripts/lib/backup-stream.test.mjs` against
+  `scripts/lib/fixtures/backup-stream.json`, which a Rust test writes from the
+  codec and checks is current.
+- T-Display release image on the M4: 2,349,536 bytes, against 2,326,624 for
+  phase C's head built the same way (+22,912). Heltec images not built (D9).
+
+### 13.5 Compatibility as tested
+
+| Host | Board | Tested in |
+| --- | --- | --- |
+| old host (0x50 empty, 0x52) | new | one-frame paths unchanged in shape: the 0x52 import runs `stage_one_frame_import` then the shared commit (`backup_stream_tests.rs`, heartwoodd's fake board) |
+| new heartwoodd | old (no capability) | export takes 0x51 as complete; import sends 0x52 when it fits and refuses by name when it does not, sending nothing (`backend/backup_stream_tests.rs`) |
+| new heartwoodd | new | stream both ways, value-equal to the one frame (same) |
+| bench driver | new | `scripts/backup-stream.mjs`, checklist section 50 |
+
+### 13.6 Sapwood contract
+
+Sapwood follows the same contract as heartwoodd (`heartwoodd/src/backend/backup_stream.rs` is the reference walk):
+
+1. Read FIRMWARE_INFO. `capabilities` containing `backup_stream_v1` means
+   the board streams. Never fall back to 0x52 on such a board.
+2. Export: send 0x50 `[0x01]` and accept 0x68 or 0x51. On 0x51 the payload is
+   the whole v1 JSON, as before. On 0x68, request chunks from `from = 0`,
+   following `next` until 0xFFFF; check each chunk's session and `from`; keep
+   the bytes to the declared total; send `from = 0xFFFF` to close; check
+   records, bytes and SHA-256 over the raw bytes before parsing; rebuild v1
+   (`assemble_export`, or `scripts/lib/backup-stream.mjs` `assembleExport`);
+   seal as today. Ask a chunk again after `low memory`; start again after
+   `backup changed; export again`.
+3. Import: decrypt, match, build the stream (`H`, `M` and `S` per identity,
+   `I` optional), send 0x6B, then 0x6D chunks of whole records within the
+   board's budget, resuming from the `next` of each 0x6C, then 0x6E and wait
+   for 0x53 as for 0x52 (two cards, 90 s). Send 0x6E again after `approval
+   on screen`, within the board's 30 s idle end.
+4. Messages for codes 10 and 11 and the NACK reasons in 13.2; code 3's text
+   says 32 on a board with `max_client_slots` 32.
+5. A board without the capability and a backup past one frame: say the
+   board's firmware must be updated; do not send part of it.
+
+### 13.7 Open
+
+- Nothing is bench-run (checklist section 50).
+- The image grew 22.9 KB on the T-Display, above the 8 to 14 KB estimate.
+- The heap thresholds (16 KiB admission reserve, 12 KiB floor) are unbenched.
+- Heltec V4 is out of scope (owner decision 5); its image is not built.
+- Sapwood is a follow-up in its own repository.
+

@@ -206,6 +206,16 @@ pub fn growth_run(nvs: &EspNvs<NvsDefault>, steps: &[(Option<usize>, usize)]) ->
     nvs_budget::growth_run(stats.available_entries, largest_hot(nvs), steps.iter().copied())
 }
 
+/// [`growth_run`] with the hot-blob floor raised to at least `floor`: for a
+/// press whose later write (a restore's pairing table) must still fit in
+/// place after these growths, though it is not stored at that size yet.
+pub fn growth_run_over(nvs: &EspNvs<NvsDefault>, floor: usize, steps: &[(Option<usize>, usize)]) -> usize {
+    let Some(stats) = crate::nvs_stats::read() else {
+        return 0;
+    };
+    nvs_budget::growth_run(stats.available_entries, largest_hot(nvs).max(floor), steps.iter().copied())
+}
+
 /// Entries dropping every cached avatar (`imav<slot>`) can be counted on to
 /// free (`nvs_budget::avatar_reclaim`). What a pre-card check counts as room,
 /// since the write after the press drops them when that is what lets it

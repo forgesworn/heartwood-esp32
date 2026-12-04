@@ -106,7 +106,9 @@ pub const SESSION_IDLE_MS: u64 = 30_000;
 /// And after this long however it is going, counted from the export's hold
 /// or the import's BEGIN. A session keeps the WiFi loop from dialling a
 /// second relay or going home, and anyone who can publish to the board can
-/// keep a relay card up, so something has to end it. Three minutes is the
+/// keep a relay card up, so no one session may outlive this. (A
+/// bridge-authenticated host can still open a new one, with a fresh BEGIN,
+/// as often as it likes: within "USB is physical", and not capped here.) Three minutes is the
 /// family stream (about 110 KB, some ten seconds of bytes at the V3 bridge's
 /// 115,200 baud, a few times that for the board to stage it) with room to
 /// spare, plus the 90 s a host goes on offering COMMIT while a relay card
@@ -965,7 +967,7 @@ impl ImportStager {
             }
             (TAG_SLOT, Phase::Slots(left)) => {
                 let mut slot: ConnectSlot = serde_json::from_slice(body).map_err(|_| ImportRefusal::Malformed)?;
-                let stripped = admit_imported_slot(&mut slot)?;
+                let stripped = admit_imported_slot(&mut slot).inspect_err(|_| zeroize::Zeroize::zeroize(&mut slot.secret))?;
                 self.staged.signing_stripped += usize::from(stripped);
                 // Reserved at the declared count, which this stays within:
                 // the push never grows the table.

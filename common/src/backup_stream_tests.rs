@@ -673,6 +673,16 @@ fn an_inventory_record_is_read_leniently_and_dropped() {
     let entries = serde_json::to_string(&inventory(4)).unwrap();
     let staged = outcome(&[header(1), master(0, 0), (TAG_INVENTORY, entries)]).unwrap();
     assert_eq!(staged.inventory.entries, 4);
+    // A field given twice counts as its last value, as the reader before
+    // this one (through `serde_json::Value`) kept it.
+    let entry = serde_json::to_string(&inventory(1)[0]).unwrap();
+    let twice = entry.replacen('{', r#"{"state":"wibble","amount_msat":"x","#, 1);
+    let staged = outcome(&[header(1), master(0, 0), (TAG_INVENTORY, format!("[{twice}]"))]).unwrap();
+    assert_eq!((staged.inventory.entries, staged.inventory.malformed, staged.inventory.unreadable_field), (1, 0, false));
+    // And of the wrong type, last, it is unreadable.
+    let wrong = entry.replacen('}', r#","amount_msat":"x"}"#, 1);
+    let staged = outcome(&[header(1), master(0, 0), (TAG_INVENTORY, format!("[{wrong}]"))]).unwrap();
+    assert!(staged.inventory.unreadable_field);
     // The header's count is read as the one-frame field is: garbage is 0.
     for (count, want) in [("3", 3), ("\"four\"", 0), ("-1", 0), ("4294967296", 0)] {
         let h = (TAG_HEADER, format!(r#"{{"v":1,"bridge_secret":"","masters":1,"note_inventory_unreadable":{count}}}"#));

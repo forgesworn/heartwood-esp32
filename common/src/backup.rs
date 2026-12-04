@@ -340,9 +340,11 @@ mod lenient {
         }
     }
 
-    /// One inventory element: `Some` when the derived reader would have
-    /// read it (every field present once, each of its type; unknown fields
-    /// skipped; `key_index` may be absent or null), else `None`.
+    /// One inventory element: `Some` when the reader before this one would
+    /// have read it (every field present, each of its type; unknown fields
+    /// skipped; `key_index` may be absent or null; a field given twice
+    /// counts as its last value, as `serde_json::Value` kept it), else
+    /// `None`.
     struct LooseEntry(Option<NoteInventoryEntry>);
 
     struct EntryVisitor;
@@ -365,32 +367,30 @@ mod lenient {
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<LooseEntry, A::Error> {
             let (mut id, mut commitment, mut state, mut host) = (None, None, None, None);
             let (mut amount, mut created, mut updated, mut key_index) = (None, None, None, None);
-            let mut readable = true;
             while let Some(field) = map.next_key::<Field>()? {
                 if matches!(field, Field::Unknown) {
                     map.next_value::<IgnoredAny>()?;
                     continue;
                 }
                 let value: Loose = map.next_value()?;
-                // A second copy of a field, or a value of the wrong type,
-                // is what made the derived reader fail.
-                let fresh = match field {
-                    Field::Id => id.replace(value.text()).is_none(),
-                    Field::Commitment => commitment.replace(value.text()).is_none(),
-                    Field::State => state.replace(value.text()).is_none(),
-                    Field::Host => host.replace(value.text()).is_none(),
-                    Field::Amount => amount.replace(value.number()).is_none(),
-                    Field::Created => created.replace(value.count()).is_none(),
-                    Field::Updated => updated.replace(value.count()).is_none(),
-                    Field::KeyIndex => key_index
-                        .replace(match value {
+                // `None` inside: present, but of the wrong type, which is
+                // what made the typed reader fail.
+                match field {
+                    Field::Id => id = Some(value.text()),
+                    Field::Commitment => commitment = Some(value.text()),
+                    Field::State => state = Some(value.text()),
+                    Field::Host => host = Some(value.text()),
+                    Field::Amount => amount = Some(value.number()),
+                    Field::Created => created = Some(value.count()),
+                    Field::Updated => updated = Some(value.count()),
+                    Field::KeyIndex => {
+                        key_index = Some(match value {
                             Loose::Null => Some(None),
                             other => other.count().map(Some),
                         })
-                        .is_none(),
-                    Field::Unknown => true,
-                };
-                readable &= fresh;
+                    }
+                    Field::Unknown => {}
+                }
             }
             let entry = (|| {
                 Some(NoteInventoryEntry {
@@ -404,7 +404,7 @@ mod lenient {
                     updated_at: updated??,
                 })
             })();
-            Ok(LooseEntry(entry.filter(|_| readable)))
+            Ok(LooseEntry(entry))
         }
     }
 

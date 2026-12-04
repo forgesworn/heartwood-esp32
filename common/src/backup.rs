@@ -432,6 +432,14 @@ impl Serialize for ExportView<'_> {
 /// count, before its card: at the family target (three identities, 50
 /// persona-bound apps, 53 KB) it peaks at a few KB
 /// (`tests/backup_export_memory.rs`), where building the JSON took 130 KB.
+///
+/// Exact while the export could still fit one frame. Once it certainly
+/// cannot, the count stops and answers a lower bound past the frame: before
+/// each slot it adds that slot's label, which the JSON carries at least
+/// byte for byte, and stops there if the frame is already passed. So a
+/// stored label of any length (older firmware and restores left them
+/// uncapped) is never written into the scratch buffer unless the export
+/// could still fit, and the buffer never outgrows the frame.
 #[cfg(feature = "std")]
 pub fn export_len(view: &ExportView<'_>) -> Result<usize, ExportEncodeError> {
     let empty: Vec<ExportMaster<'_>> = view
@@ -452,6 +460,11 @@ pub fn export_len(view: &ExportView<'_>) -> Result<usize, ExportEncodeError> {
     let mut len = scratch.len();
     for m in view.masters {
         for (n, slot) in m.table.iter().enumerate() {
+            let floor = len.saturating_add(slot.label.len()).saturating_add(usize::from(n > 0));
+            if floor > crate::types::MAX_PAYLOAD_SIZE {
+                zeroize::Zeroize::zeroize(&mut scratch);
+                return Ok(floor);
+            }
             scratch.clear();
             let one = ExportTable { table: core::slice::from_ref(slot), redacted: view.redacted };
             serde_json::to_writer(&mut scratch, &one).map_err(|_| ExportEncodeError::Encode)?;

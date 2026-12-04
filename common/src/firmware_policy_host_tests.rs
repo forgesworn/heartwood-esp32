@@ -2667,8 +2667,14 @@ fn the_export_view_writes_the_payload_byte_for_byte() {
             assert!(core::str::from_utf8(&whole).unwrap().contains(&secret));
             assert!(!core::str::from_utf8(&redacted).unwrap().contains(&secret));
         }
-        // The count before the card, slot by slot, is the length to the byte.
-        assert_eq!(export_len_of(&payload, &engine, true), whole.len(), "{per_master:?}");
+        // The count before the card, slot by slot, is the length to the
+        // byte while it fits, and past the frame once it cannot.
+        let counted = export_len_of(&payload, &engine, true);
+        if heartwood_common::backup::export_fits_one_frame(whole.len()) {
+            assert_eq!(counted, whole.len(), "{per_master:?}");
+        } else {
+            assert!(counted <= whole.len() && !heartwood_common::backup::export_fits_one_frame(counted), "{per_master:?}");
+        }
         // The encoder writes the same bytes into a buffer with room for the frame.
         if heartwood_common::backup::export_fits_one_frame(whole.len()) {
             let masters: Vec<_> = payload

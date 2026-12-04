@@ -29,7 +29,7 @@ use heartwood_common::client_grants::GrantSnapshot;
 use heartwood_common::hex::hex_encode;
 use heartwood_common::owner_pairing::strip_owner_names;
 use heartwood_common::policy::{identity_tag, ConnectSlot};
-use heartwood_common::types::FRAME_OVERHEAD;
+use heartwood_common::types::{FRAME_OVERHEAD, MAX_PAYLOAD_SIZE};
 
 struct Counting;
 
@@ -250,13 +250,23 @@ fn an_oversized_export_is_refused_for_a_few_kilobytes_and_a_fitting_one_sent_in_
     let meta = metadata(3);
     let (counted, count_peak, count_largest) = measure(|| count_before_the_card(&meta, &family, &inventory));
     let (whole, whole_peak, whole_largest) = measure(|| built_whole(&meta, &family, &inventory));
-    assert_eq!(counted, whole, "the count is the export's length");
+    // The count stops once the frame is passed: a lower bound, past it.
+    assert!(counted <= whole && counted > MAX_PAYLOAD_SIZE, "count {counted}, export {whole}");
     assert!(!export_fits_one_frame(counted), "the family target does not fit: {counted}");
     println!(
-        "family 17/17/16: export {counted} B; refusing it by count peaks at {count_peak} B (largest {count_largest} B), \
+        "family 17/17/16: export {whole} B; refusing it by count peaks at {count_peak} B (largest {count_largest} B), \
          building it whole peaked at {whole_peak} B (largest {whole_largest} B)"
     );
     assert!(count_peak < 8 * 1024, "refusal peak {count_peak}");
+
+    // A stored label longer than the frame (older firmware wrote any
+    // length) is refused without ever being written out.
+    let mut long = tables(&[1, 0, 0]);
+    long[0][0].label = "x".repeat(40_000);
+    let (counted, long_peak, _) = measure(|| count_before_the_card(&meta, &long, &inventory));
+    assert!(!export_fits_one_frame(counted));
+    assert!(long_peak < 8 * 1024, "a long stored label is counted, not copied: {long_peak}");
+    println!("one stored 40,000-byte label: refused by count at a {long_peak} B peak");
 
     // The largest family export that fits: one block, at its length and
     // the frame's overhead, and a slot's copy at most beside it.

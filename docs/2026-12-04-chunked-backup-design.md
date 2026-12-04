@@ -507,7 +507,7 @@ unknown frame empty, the WiFi loop NACKs `unknown frame`.
 
 ## 10. Image size
 
-Measured as built (13.4): the T-Display release image grew by 22,912 bytes,
+Measured as built (13.4): the T-Display release image grew by 22,896 bytes,
 above the estimate below. The estimate, as written before the build: New code: the record writer and reader
 (mostly existing serde code; two small new record types), the cursor, the
 manifest pass, two session state machines, four new frame arms (0x69,
@@ -722,8 +722,8 @@ remain estimates.
 - scripts: `scripts/lib/backup-stream.test.mjs` against
   `common/tests/fixtures/backup-stream.json`, which a Rust test writes from the
   codec and checks is current.
-- T-Display release image on the M4: 2,349,536 bytes, against 2,326,624 for
-  phase C's head (170cbca) built the same way (+22,912). The delta includes
+- T-Display release image on the M4: 2,349,520 bytes, against 2,326,624 for
+  phase C's head (170cbca) built the same way (+22,896). The delta includes
   phase C's own escaped-floor fix, carried on this branch ahead of the
   rebase. Heltec images not built (D9).
 

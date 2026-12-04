@@ -4415,6 +4415,13 @@ quarantined, and a backup restore there replaces the record with the
 backup's pairings. If anything does not match, flash this image again and
 restore step 1's backup.
 
+`scripts/bench-pairing-record.mjs` automates steps 1, 2, 3, 5 and 6 on a
+T-Display against one throwaway identity (`--bench-master`, never slot 0;
+the owner's identities are only read and compared). Its header lists the
+prerequisites and the subcommands (`snapshot`, `upgrade`, `sign-check`,
+`fill`, `reboot`, `downgrade-cycle`, `cleanup`, `all`); its tests are
+`scripts/lib/bench-pairing-record.test.mjs`. NOT YET RUN on hardware.
+
 On failure: keep the board as it is and record `nvs`, `nvs_blobs` and
 `list_clients` (and the first boot's log lines on a board with a
 console). A raw NVS dump holds slot

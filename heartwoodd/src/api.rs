@@ -639,9 +639,14 @@ async fn post_backup_import(
 ///
 /// The answer adds, beside `masters`: `personas_left_out`, the readable
 /// personas of the matched identities not restored (`without_personas`, or
-/// a board or tier that cannot take them), and
+/// a board or tier that cannot take them); `persona_lists_unreadable`, how
+/// many matched identities' persona lists in the file could not be read
+/// (never restored, and never counted as zero personas); and
 /// `persona_registry_unreadable`, the registry entries the exporting board
-/// could not read and so never put in the file. Both are always present.
+/// could not read and so never put in the file. All three are always
+/// present. Each row of `masters` carries `persona_count`, the readable
+/// personas the file holds for it, or `null` with `personas_unreadable:
+/// true` when its list could not be read.
 pub(crate) fn import_backup_file(
     backend: &dyn SigningBackend,
     passphrase_path: &std::path::Path,
@@ -665,15 +670,28 @@ pub(crate) fn import_backup_file(
         let mut match_report = Vec::new();
 
         let held = device_master_keys(&device_masters);
+        let mut lists_unreadable = 0;
         matched_payload.masters.retain(|bm| {
             let matched = held.iter().any(|k| *k == bm.pubkey);
-            match_report.push(serde_json::json!({
+            let unreadable = matches!(bm.personas, Some(heartwood_common::backup::PersonaList::Unreadable));
+            if matched && unreadable {
+                lists_unreadable += 1;
+            }
+            let mut row = serde_json::json!({
                 "slot": bm.slot,
                 "label": bm.label,
                 "matched": matched,
                 "slot_count": bm.connection_slots.len(),
-                "persona_count": bm.personas.as_ref().map_or(0, |list| list.entries().len()),
-            }));
+                "persona_count": if unreadable {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!(bm.personas.as_ref().map_or(0, |list| list.entries().len()))
+                },
+            });
+            if unreadable {
+                row["personas_unreadable"] = serde_json::json!(true);
+            }
+            match_report.push(row);
             matched
         });
         let unreadable = payload.persona_registry_unreadable;
@@ -690,6 +708,7 @@ pub(crate) fn import_backup_file(
             "ok": true,
             "masters": match_report,
             "personas_left_out": asked_without + report.personas_left_out,
+            "persona_lists_unreadable": lists_unreadable,
             "persona_registry_unreadable": unreadable,
         }))
     }

@@ -1630,6 +1630,22 @@ mod tests {
             assert_eq!(report["persona_registry_unreadable"], 1);
             assert_eq!(report["masters"][0]["persona_count"], 2);
             assert_eq!(report["masters"][0]["matched"], true);
+            assert_eq!(report["persona_lists_unreadable"], 0);
+            assert!(report["masters"][0].get("personas_unreadable").is_none());
+        }
+        // A list that cannot be read is reported as unreadable, never as
+        // zero personas, and is not counted among those left out.
+        export["masters"][0]["personas"] = serde_json::json!({"not": "a list"});
+        let plaintext = serde_json::to_vec(&export).unwrap();
+        let file =
+            serde_json::to_vec(&crate::backup::encrypt_backup_plaintext(&plaintext, "backup-pass", 256, 1, 1).unwrap())
+                .unwrap();
+        for without in [false, true] {
+            let report = crate::api::import_backup_file(&backend, &passphrase_path, "", &file, without).unwrap();
+            assert_eq!(report["masters"][0]["persona_count"], serde_json::Value::Null, "without_personas {without}");
+            assert_eq!(report["masters"][0]["personas_unreadable"], true);
+            assert_eq!(report["persona_lists_unreadable"], 1);
+            assert_eq!(report["personas_left_out"], 0);
         }
     }
 

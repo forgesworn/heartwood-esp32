@@ -366,15 +366,29 @@ impl SerialBackend {
     }
 }
 
-/// What an unexpected NACK means to the caller: its reason verbatim when the
-/// firmware gave one (`slot list too large`, `backup too large for one
-/// frame`, `bad slot list cursor`, `slots full`, ...), else the old generic
-/// error. The reason is the device's own ASCII text; anything else in the
-/// payload is replaced, never passed on as bytes.
+/// The firmware's NACK when the owner says no to a provision, derive or
+/// network-config card (`provision.rs`, `net_config_store.rs`).
+const NACK_DENIED: &str = "denied";
+
+/// What an unexpected NACK means to the caller. The owner saying no on the
+/// board is kept apart from the board refusing, so a host can tell them
+/// apart: `denied` is [`BackendError::Denied`] (403, as a declined slot
+/// update always was), a declined backup export
+/// ([`heartwood_common::backup::BACKUP_NACK_DECLINED`]) is
+/// [`BackendError::UserCancelled`] (409, as a declined import always was).
+/// Any other worded NACK is the board refusing (`slot list too large`,
+/// `backup too large for one frame`, `bad slot list cursor`, `slots full`,
+/// ...), passed on verbatim as [`BackendError::Refused`]; a bare one keeps
+/// the old generic error. The reason is the device's own ASCII text;
+/// anything else in the payload is replaced, never passed on as bytes.
 fn nack_error(payload: &[u8]) -> BackendError {
     let reason = String::from_utf8_lossy(payload).trim().to_string();
     if reason.is_empty() {
         BackendError::Internal("ESP32 sent NACK".into())
+    } else if reason == NACK_DENIED {
+        BackendError::Denied
+    } else if reason.as_bytes() == heartwood_common::backup::BACKUP_NACK_DECLINED {
+        BackendError::UserCancelled
     } else {
         BackendError::Refused(reason)
     }
@@ -440,6 +454,27 @@ mod timeout_tests {
         for bare in [&b""[..], b"  "] {
             assert!(matches!(nack_error(bare), BackendError::Internal(m) if m == "ESP32 sent NACK"));
         }
+    }
+
+    #[test]
+    fn the_owner_saying_no_is_a_decline_not_a_refusal() {
+        // Provision, derive and network-config cards NACK `denied`.
+        assert!(matches!(nack_error(b"denied"), BackendError::Denied));
+        // A declined backup export, as a declined import has always been.
+        assert!(matches!(
+            nack_error(heartwood_common::backup::BACKUP_NACK_DECLINED),
+            BackendError::UserCancelled
+        ));
+        // Words that only contain a decline word are still the board's.
+        assert!(matches!(nack_error(b"parent identity is PIN-locked"), BackendError::Refused(_)));
+        assert!(matches!(nack_error(b"denied by policy"), BackendError::Refused(_)));
+        // The firmware still sends these exact words.
+        let provision = include_str!("../../../firmware/src/provision.rs");
+        let net = include_str!("../../../firmware/src/net_config_store.rs");
+        assert!(provision.matches("FRAME_TYPE_NACK, b\"denied\")").count() >= 2);
+        assert!(net.contains("FRAME_TYPE_NACK, b\"denied\")"));
+        let backup = include_str!("../../../firmware/src/backup.rs");
+        assert!(backup.contains("FRAME_TYPE_NACK, BACKUP_NACK_DECLINED)"));
     }
 
     #[test]
@@ -695,7 +730,9 @@ impl SigningBackend for SerialBackend {
 
         if resp.frame_type == FRAME_TYPE_NACK {
             // A bare NACK is the owner declining the card; one with words is
-            // a refusal before it (a label over the cap, a bad flag).
+            // a refusal before it (a label over the cap, a bad flag, a
+            // consent withdrawal naming no such pairing) or a save that
+            // failed after it, passed on with its words.
             return Err(match nack_error(&resp.payload) {
                 refused @ BackendError::Refused(_) => refused,
                 _ => BackendError::Denied,

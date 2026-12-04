@@ -1308,6 +1308,38 @@ mod error_card_tests {
         }
     }
 
+    /// In the WiFi loop a streamed import's COMMIT is a card frame, so the
+    /// generic card gate in `poll_usb_frame` refuses it under a relay card
+    /// before its arm runs. The deferral that keeps the staging for the
+    /// host's next COMMIT must therefore sit in that gate, ahead of the
+    /// refusal and its `return`, and only for an authenticated bridge
+    /// session (the gate runs before the arm's own auth check). Re-review,
+    /// 2026-12-04: it had been in the arm, where it was never reached.
+    #[test]
+    fn a_commit_refused_under_a_relay_card_keeps_its_staging() {
+        use heartwood_common::phone_unlock::{cable_frame_claim, CableClaim};
+        use heartwood_common::types::FRAME_TYPE_BACKUP_IMPORT_COMMIT;
+        assert_eq!(cable_frame_claim(FRAME_TYPE_BACKUP_IMPORT_COMMIT, &[0; 8], None), CableClaim::Card);
+        let relay = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../firmware/src/relay.rs")).unwrap();
+        let start = relay.find("fn poll_usb_frame(").expect("poll_usb_frame is in relay.rs");
+        let body = &relay[start..start + relay[start..].find("\n}\n").unwrap()];
+        let gate_at = body
+            .find("if claim == heartwood_common::phone_unlock::CableClaim::Card && cable_card_refused(ctx)")
+            .expect("the card gate");
+        let dispatch_at = body.find("    match frame.frame_type {").expect("the dispatch match");
+        assert!(gate_at < dispatch_at, "the card gate runs before the dispatch");
+        let gate = &body[gate_at..gate_at + body[gate_at..].find("\n    }\n").expect("the gate's end")];
+        let guard = gate
+            .find("frame.frame_type == FRAME_TYPE_BACKUP_IMPORT_COMMIT && ctx.policy_engine.bridge_authenticated")
+            .expect("the gate defers an authenticated COMMIT");
+        let deferred = gate.find("ctx.backup_sessions.commit_deferred(").expect("the gate keeps the staging");
+        let refused = gate.find("b\"approval on screen\"").expect("the gate refuses");
+        let returned = gate.find("return true;").expect("the gate returns");
+        assert!(guard < deferred && deferred < refused && refused < returned, "{gate}");
+        // Nowhere else: the arm itself never sees a COMMIT under a card.
+        assert_eq!(body.matches("commit_deferred(").count(), 1);
+    }
+
     /// The RESTORE card's words (`backup::restore_card`, the text
     /// `firmware/src/backup.rs::restore_staged` hands to
     /// `show_change_approval`) read whole on every panel at their widest:

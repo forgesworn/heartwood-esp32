@@ -4501,6 +4501,14 @@ fn poll_usb_frame(
     // through, and a bundle there is refused before any card of its own.
     let bundle_may_race = frame.frame_type == FRAME_TYPE_ENCRYPTED_REQUEST && full_access_waiting(ctx);
     if claim == heartwood_common::phone_unlock::CableClaim::Card && cable_card_refused(ctx) && !bundle_may_race {
+        // A streamed import's COMMIT refused here keeps its staging for the
+        // host's next one (it offers COMMIT every 2 s), never past the
+        // session's three-minute cap (`StreamSessions::commit_deferred`).
+        // Only from an authenticated bridge session: this gate runs before
+        // the arm's own auth check, and nothing else may keep a session up.
+        if frame.frame_type == FRAME_TYPE_BACKUP_IMPORT_COMMIT && ctx.policy_engine.bridge_authenticated {
+            ctx.backup_sessions.commit_deferred(&frame.payload, crate::backup::now_ms());
+        }
         crate::protocol::write_frame(usb, FRAME_TYPE_NACK, b"approval on screen");
         // Some of these carry secrets (a PIN, a vault key, a seed).
         frame.scrub_payload();
@@ -4923,18 +4931,11 @@ fn poll_usb_frame(
             frame.scrub_payload();
         }
         FRAME_TYPE_BACKUP_IMPORT_COMMIT => {
-            // Same gates as the one-frame import. Refused while a card is up
-            // before the session is consumed, so the staged stream stays and
-            // the host may commit again.
+            // Same gates as the one-frame import. A COMMIT under a relay
+            // card never gets here: the card gate above refuses it, before
+            // the session is consumed, and keeps the staging.
             if !ctx.policy_engine.bridge_authenticated {
                 crate::protocol::write_frame(usb, FRAME_TYPE_NACK, heartwood_common::backup::BACKUP_NACK_AUTH);
-            } else if cable_card_refused(ctx) {
-                // The host offers COMMIT again every 2 s; each refusal that
-                // names the open import keeps its staging for the next
-                // (`StreamSessions::commit_deferred`, never past the
-                // session's three-minute cap).
-                ctx.backup_sessions.commit_deferred(&frame.payload, crate::backup::now_ms());
-                crate::protocol::write_frame(usb, FRAME_TYPE_NACK, b"approval on screen");
             } else {
                 crate::backup::handle_import_commit(
                     usb,

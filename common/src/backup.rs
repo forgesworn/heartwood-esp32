@@ -295,6 +295,19 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
+/// Whether a backup export's JSON fits the one USB frame (0x51) it travels
+/// in. Every master's pairings share that frame, so a board can hold more
+/// than it can export: a full table of 32 typical pairings on one master
+/// fits, but only about 36 spread over three masters
+/// (`firmware_policy_host_tests` measures both), and the firmware refuses a
+/// larger export with [`EXPORT_TOO_LARGE`] rather than sending nothing.
+pub fn export_fits_one_frame(json_len: usize) -> bool {
+    json_len <= crate::types::MAX_PAYLOAD_SIZE
+}
+
+/// The NACK reason for an export over one frame.
+pub const EXPORT_TOO_LARGE: &[u8] = b"backup too large for one frame";
+
 /// Why a restore was refused: the byte after the 0x00 of a refused
 /// BACKUP_IMPORT_RESPONSE. Firmware before this sent the 0x00 alone, so a
 /// host reading a one-byte refusal knows only that it failed.

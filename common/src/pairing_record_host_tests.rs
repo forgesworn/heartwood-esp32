@@ -136,10 +136,12 @@ fn corpus() -> Vec<Vec<ConnectSlot>> {
         vec![typical(0)],
         (0..6).map(typical).collect(),
         (0..16).map(typical).collect(),
+        (0..32).map(typical).collect(),
         migrated(vec![legacy_unmigrated(3)]),
         migrated(vec![legacy_unmigrated(0), fresh(5)]),
         vec![kitchen_sink(7)],
         vec![at_the_caps(15), typical(2)],
+        vec![at_the_caps(31), typical(16)],
     ]
 }
 
@@ -571,7 +573,7 @@ fn the_header_is_checked() {
     raw.count = 2;
     refused(&raw, DecodeError::Truncated, "count larger than the slots present");
     let (mut raw, _) = Raw::base();
-    raw.count = 17;
+    raw.count = 33;
     refused(&raw, DecodeError::TooManySlots, "count over the cap");
     assert_eq!(decode(&[MAGIC, VERSION, 0]).err(), Some(DecodeError::Truncated));
 }
@@ -746,8 +748,11 @@ fn the_snapshot_is_checked_as_its_own_decoder_checks_it() {
 #[test]
 fn slot_codec_invariants_are_enforced() {
     let (mut raw, _) = Raw::base();
-    raw.index = 16;
+    raw.index = 32;
     refused(&raw, DecodeError::SlotIndex, "slot index out of range");
+    let (mut raw, _) = Raw::base();
+    raw.index = 31;
+    assert!(decode(&raw.bytes()).is_ok(), "the highest index under the cap of 32");
     let (mut raw, _) = Raw::base();
     raw.label = vec![0xC3];
     raw.label_len = leb(1);

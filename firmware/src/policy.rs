@@ -847,7 +847,8 @@ impl PolicyEngine {
     }
 
     /// Create a new connection slot with the given label and secret.
-    /// Returns the new slot index, or None if all 16 slots are occupied.
+    /// Returns the new slot index, or None if all `MAX_CONNECT_SLOTS` are
+    /// occupied.
     /// New slots are granted CONNECT_SAFE_METHODS with auto_approve=true,
     /// signing_approved=false.
     pub fn create_slot(&mut self, master_slot: u8, label: String, secret: String) -> Option<u8> {

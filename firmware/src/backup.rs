@@ -153,6 +153,14 @@ pub fn handle_export(
     };
 
     match serde_json::to_vec(&payload) {
+        // `write_frame` only logs a payload over the frame limit, so the host
+        // would hear nothing at all; refuse it in words instead.
+        Ok(json) if !heartwood_common::backup::export_fits_one_frame(json.len()) => {
+            log::warn!("Backup export: {} bytes, over one frame; refused", json.len());
+            protocol::write_frame(usb, FRAME_TYPE_NACK, heartwood_common::backup::EXPORT_TOO_LARGE);
+            crate::oled::show_error(display, "Backup too large\nfor one frame");
+            esp_idf_hal::delay::FreeRtos::delay_ms(1500);
+        }
         Ok(json) => {
             log::info!("Backup export: {} masters, {} bytes", payload.masters.len(), json.len());
             protocol::write_frame(usb, FRAME_TYPE_BACKUP_EXPORT_RESPONSE, &json);
@@ -257,9 +265,10 @@ pub fn handle_import(
     let mut masters = backup.masters;
     let mut signing_stripped = 0usize;
     for bm in &mut masters {
-        if bm.connection_slots.len() > 16 {
+        let cap = heartwood_common::policy::MAX_CONNECT_SLOTS as usize;
+        if bm.connection_slots.len() > cap {
             log::warn!(
-                "Backup import refused: {} slots for one master exceeds the 16-slot capacity",
+                "Backup import refused: {} slots for one master exceeds the {cap}-slot capacity",
                 bm.connection_slots.len()
             );
             protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &ImportRefusal::TooManySlots.response());

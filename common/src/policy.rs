@@ -13,8 +13,14 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::method_set::MethodSet;
 
-/// Maximum connection slots per master.
-pub const MAX_CONNECT_SLOTS: u8 = 16;
+/// Maximum connection slots per master, and one more than the highest slot
+/// index. 16 until phase C of the compact pairing record (2026-12-04): a
+/// firmware with the old cap refuses a table holding more than 16 slots, or
+/// any slot index of 16 or more, and quarantines that identity (the record
+/// decoder's `TooManySlots` / `SlotIndex`, and `validate_slot_table` for a
+/// JSON table), so a downgrade fails closed. Whether a table fits is still
+/// decided by the NVS growth gate first (`nvs_budget::growth_allowed`).
+pub const MAX_CONNECT_SLOTS: u8 = 32;
 
 /// Maximum client pubkeys retained per slot. A slot's secret is a shared
 /// credential, so every device that pairs with it is remembered and stays
@@ -22,7 +28,7 @@ pub const MAX_CONNECT_SLOTS: u8 = 16;
 /// the current one, on both the legacy and the per-client-consent path
 /// (`authorize_pubkey_on_slot`; the consent path refused a ninth key from
 /// 2026-09-22 until 2026-10-09). Keep
-/// this modest: the persisted blob for all 16 slots must fit the NVS read
+/// this modest: the persisted blob for a full table must fit the NVS read
 /// buffer in the firmware's `load_from_nvs`.
 pub const MAX_AUTHORIZED_PUBKEYS: usize = 8;
 
@@ -43,7 +49,7 @@ pub const IDENTITY_TAG_BYTES: usize = 8;
 /// slot (e.g. signet-app on a phone plus a desktop) all sign without prompting.
 #[derive(Debug, Clone)]
 pub struct ConnectSlot {
-    /// Slot index (0-15).
+    /// Slot index (0 to `MAX_CONNECT_SLOTS` - 1).
     pub slot_index: u8,
     /// Human-readable label (e.g. "nostrudel desktop").
     pub label: String,
@@ -1599,7 +1605,8 @@ fn secret_match(slots: &[ConnectSlot], secret: &str) -> Option<usize> {
     matched
 }
 
-/// Find the next available slot index (0-15). Returns None if all 16 are occupied.
+/// The lowest free slot index below `MAX_CONNECT_SLOTS`; None when the table
+/// is full. Lowest first, so a new slot fills a hole a revoked one left.
 pub fn next_slot_index(slots: &[ConnectSlot]) -> Option<u8> {
     for i in 0..MAX_CONNECT_SLOTS {
         if !slots.iter().any(|s| s.slot_index == i) {
@@ -4188,8 +4195,10 @@ mod tests {
 
     #[test]
     fn next_slot_index_full() {
-        let slots: Vec<ConnectSlot> = (0..16).map(|i| sample_slot(i, "x")).collect();
+        let slots: Vec<ConnectSlot> = (0..MAX_CONNECT_SLOTS).map(|i| sample_slot(i, "x")).collect();
         assert_eq!(next_slot_index(&slots), None);
+        assert_eq!(next_slot_index(&slots[..31]), Some(31));
+        assert_eq!(next_slot_index(&slots[1..]), Some(0));
     }
 
     #[test]

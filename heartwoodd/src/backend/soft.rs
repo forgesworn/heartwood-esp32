@@ -2567,7 +2567,7 @@ mod tests {
             };
             out.insert(format!("list {m}"), Value::String(backend.list_slots(m).unwrap().to_string()));
             let slots = backend.state_read().as_ref().unwrap().keystore.masters[m as usize].connection_slots.clone();
-            if slots.len() < 16 {
+            if slots.len() < usize::from(policy::MAX_CONNECT_SLOTS) {
                 out.insert(format!("create {m}"), Value::String(reply(backend.create_slot(m, "new app"))));
             }
             if let Some(first) = slots.first() {

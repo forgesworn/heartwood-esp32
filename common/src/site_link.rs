@@ -92,7 +92,8 @@ pub enum LinkError {
     AnotherLink,
     /// Inside the minute after a decline or a timeout from this client.
     ShownRecently,
-    /// The identity's master has 16 slots, or NVS cannot hold the table.
+    /// The identity's master has `MAX_CONNECT_SLOTS` slots, or NVS cannot
+    /// hold the table.
     NoRoom,
     /// Rule 1: the asking connection is not an owner pairing.
     NotOwnerPairing,
@@ -1488,7 +1489,7 @@ mod tests {
     fn row_5_a_full_table_or_full_nvs_refuses_before_the_card() {
         let asking = owner(Style::Everyday);
         let mut table = vec![asking.clone()];
-        for i in 1..16 {
+        for i in 1..crate::policy::MAX_CONNECT_SLOTS {
             table.push(base_slot(i, "other"));
         }
         let ledger = LinkLedger::new();
@@ -2044,7 +2045,7 @@ mod tests {
         let mut link = planned_slot(&[asking.clone()], &req.label, &plan.policy).unwrap();
         link.secret = crate::policy::key_of(&"ab".repeat(32));
         let mut full = vec![asking.clone(), link.clone()];
-        for i in 2..16 {
+        for i in 2..crate::policy::MAX_CONNECT_SLOTS {
             full.push(base_slot(i, "other"));
         }
         let none = crate::nvs_room::NvsRoom { free_entries: 0, total_entries: 630, reclaimable_entries: 0 };

@@ -41,7 +41,7 @@ pub const MAX_METHODS: usize = 32;
 const MAX_METHOD_LEN: usize = 64;
 const MAX_KINDS: usize = 64;
 const MAX_MEMBERS: usize = 8;
-const MAX_SLOT_INDEX: u8 = 16;
+const MAX_SLOT_INDEX: u8 = crate::policy::MAX_CONNECT_SLOTS;
 const MAX_G4_LEN: usize = 1946;
 
 /// Historical legacy wire shape: current `ConnectSlot` fields except

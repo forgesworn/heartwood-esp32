@@ -52,6 +52,10 @@ ALLOW_HEX = {
     # Dummy identity and stand-in key in common/src/site_link.rs tests and its
     # placeholder constant: repeated digits, not a key, hash or secret.
     "3333333333333333333333333333333333333333333333333333333333333333",
+    # Dummy slot secret and client key in common/src/policy.rs JSON test
+    # fixtures: repeated letters, not a key, hash or secret.
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
     # BIP-32 published test vector 1 (the spec's own chain, seed 000102..0f).
     # Walked in common/src/cash.rs to prove the UNHARDENED step, which no other
@@ -124,6 +128,10 @@ ALLOW_PATHS = (
     # Gift-wrap interop fixtures: fixed-seed test keys (0x11.., 0x22..) and
     # the ciphertext they produce, shared with the notecase test suite.
     "common/tests/fixtures/",
+    # Soft-mode golden fixture: synthetic patterned keys (0x5a/0xa5 fill) and
+    # SHA-256 projection hashes of those test slots, nothing derived from a
+    # real key.
+    "heartwoodd/tests/fixtures/",
     "common/src/nip44.rs",
     "common/src/nip46.rs",
     "common/src/derive.rs",

@@ -191,8 +191,26 @@ fn legacy_connection_absent(nvs: &EspNvs<NvsDefault>, slot: u8) -> bool {
     matches!(nvs.blob_len(&format!("master_{slot}_conn")), Ok(None))
 }
 
-/// Maximum concurrent client sessions.
-pub const MAX_SESSIONS: usize = 32;
+/// Maximum concurrent client sessions (device-wide, RAM only). 64, twice
+/// the per-identity pairing cap, so three identities' worth of apps (about
+/// 50 on the family board) each keep their session; past it the table
+/// evicts by [`session_to_evict`].
+pub const MAX_SESSIONS: usize = 64;
+
+/// Which session a full table gives up for a new client: the least recently
+/// used of those with no persona switched in (`active_identity`, set by
+/// `heartwood_switch`), and only when every session has one, the least
+/// recently used of all. An evicted session's app is served as the master
+/// on its next request until it switches again (`resolve_active_context`
+/// finds no session), so a switched one goes last. Each item is a session's
+/// (`last_seen`, switched).
+pub fn session_to_evict(sessions: impl IntoIterator<Item = (u64, bool)>) -> Option<usize> {
+    sessions
+        .into_iter()
+        .enumerate()
+        .min_by_key(|(_, (last_seen, switched))| (*switched, *last_seen))
+        .map(|(idx, _)| idx)
+}
 
 /// Rate limit: requests per window.
 const RATE_LIMIT_MAX: u32 = 60;
@@ -699,18 +717,15 @@ impl PolicyEngine {
         }
 
         if self.sessions.len() >= MAX_SESSIONS {
-            // Evict the least-recently-used session instead of rejecting the
-            // new client. Sessions are per-boot request state (rate window,
-            // active identity) that rebuilds transparently on the evicted
-            // client's next request; rejecting here left a full table
-            // silently ignoring every new client until reboot.
-            if let Some(idx) = self
-                .sessions
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, s)| s.last_seen)
-                .map(|(idx, _)| idx)
-            {
+            // Evict a session instead of rejecting the new client: a full
+            // table used to ignore every new client until reboot. Sessions
+            // are per-boot request state (rate window, active identity); the
+            // rate window rebuilds on the evicted client's next request, a
+            // switched persona does not, so `session_to_evict` keeps those
+            // while any session without one is left.
+            if let Some(idx) = session_to_evict(
+                self.sessions.iter().map(|s| (s.last_seen, s.active_identity.is_some())),
+            ) {
                 let evicted = self.sessions.swap_remove(idx);
                 log::info!(
                     "Session table full -- evicted least-recent client {}…",
@@ -2254,6 +2269,54 @@ mod tests {
         engine.restore_slot_state(snapshot);
         assert!(engine.list_slots(3).is_empty());
         assert!(!engine.slots_dirty);
+    }
+
+    #[test]
+    fn a_full_session_table_keeps_switched_personas_while_it_can() {
+        use super::session_to_evict;
+        assert_eq!(session_to_evict(core::iter::empty()), None);
+        // Least recent of the unswitched, whatever the switched ones' age.
+        assert_eq!(session_to_evict([(1, true), (9, false), (5, false), (2, true)]), Some(2));
+        // All switched: least recent of all.
+        assert_eq!(session_to_evict([(7, true), (3, true), (8, true)]), Some(1));
+        // None switched: least recent of all, as before.
+        assert_eq!(session_to_evict([(7, false), (3, false), (8, false)]), Some(1));
+
+        // Through the engine at 64: the oldest session has a persona
+        // switched in, so the oldest without one goes instead.
+        let mut engine = PolicyEngine::new();
+        for i in 0..super::MAX_SESSIONS {
+            let mut pk = [0u8; 32];
+            pk[0] = i as u8;
+            engine.get_or_create_session(pk, 0).unwrap().active_identity = (i % 2 == 0).then_some(0);
+        }
+        assert_eq!(super::MAX_SESSIONS, 64);
+        assert!(engine.get_or_create_session([0xFF; 32], 0).is_some());
+        assert_eq!(engine.sessions.len(), super::MAX_SESSIONS);
+        let present = |b: u8| engine.sessions.iter().any(|s| s.client_pubkey[0] == b && s.client_pubkey[1] == 0);
+        assert!(present(0), "the oldest, switched, is kept");
+        assert!(!present(1), "the oldest unswitched goes");
+        // Fill the table with switched sessions only: the oldest of all goes.
+        let mut engine = PolicyEngine::new();
+        for i in 0..super::MAX_SESSIONS {
+            let mut pk = [0u8; 32];
+            pk[0] = i as u8;
+            engine.get_or_create_session(pk, 0).unwrap().active_identity = Some(1);
+        }
+        assert!(engine.get_or_create_session([0xFF; 32], 0).is_some());
+        assert!(!engine.sessions.iter().any(|s| s.client_pubkey == [0u8; 32]));
+    }
+
+    #[test]
+    fn the_session_table_costs_what_it_says() {
+        // Host size of one session. On the ESP32 it is 72 B, aligned to 8
+        // (measured 2026-12-04 from a T-Display build, a const array of the
+        // wrong length naming the size): 4,608 B for a full table of 64, in
+        // one vector, which grows from 32 to 64 places once it passes 32
+        // sessions (2,304 B to 4,608 B, both held while it moves).
+        let size = core::mem::size_of::<super::ClientSession>();
+        println!("ClientSession: {size} B on this host; {} B for {} sessions", size * super::MAX_SESSIONS, super::MAX_SESSIONS);
+        assert!(size <= 96, "{size}");
     }
 
     #[test]

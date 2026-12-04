@@ -647,10 +647,9 @@ pub(crate) fn import_backup_file(
         let mut matched_payload = payload.clone();
         let mut match_report = Vec::new();
 
+        let held = device_master_keys(&device_masters);
         matched_payload.masters.retain(|bm| {
-            let matched = device_masters.iter().any(|dm| {
-                dm.get("pubkey").and_then(|v| v.as_str()) == Some(&bm.pubkey)
-            });
+            let matched = held.iter().any(|k| *k == bm.pubkey);
             match_report.push(serde_json::json!({
                 "slot": bm.slot,
                 "label": bm.label,
@@ -667,6 +666,25 @@ pub(crate) fn import_backup_file(
             "masters": match_report,
         }))
     }
+}
+
+/// The lowercase hex x-only keys of the masters `list_masters` names. Soft
+/// mode's rows carry `pubkey`; Hard mode's (PROVISION_LIST, the board's
+/// answer) carry only `npub`, and list personas too, which are never a
+/// backup's identity. Matching on `pubkey` alone matched nothing in Hard
+/// mode, so every import reached the board as "nothing to restore".
+fn device_master_keys(rows: &[serde_json::Value]) -> Vec<String> {
+    rows.iter()
+        .filter(|row| row.get("persona").and_then(|v| v.as_bool()) != Some(true))
+        .filter_map(|row| match row.get("pubkey").and_then(|v| v.as_str()) {
+            Some(hex) => Some(hex.to_ascii_lowercase()),
+            None => row
+                .get("npub")
+                .and_then(|v| v.as_str())
+                .and_then(heartwood_common::encoding::decode_npub)
+                .map(|k| heartwood_common::hex::hex_encode(&k)),
+        })
+        .collect()
 }
 
 /// Protected: return backup metadata without decrypting the envelope.
@@ -987,6 +1005,26 @@ pub fn router(state: AppState, sapwood_dir: Option<&str>, enable_cors: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backup_matches_hard_mode_rows_by_npub_and_never_a_persona() {
+        let master = [0x11u8; 32];
+        let persona = [0x22u8; 32];
+        let npub = |k: &[u8; 32]| heartwood_common::encoding::encode_npub(k);
+        // Hard mode: PROVISION_LIST rows, npub only, personas flagged.
+        let hard = vec![
+            serde_json::json!({"slot": 0, "label": "m", "mode": 1, "npub": npub(&master), "locked": false}),
+            serde_json::json!({"slot": 0, "label": "p", "npub": npub(&persona), "persona": true}),
+        ];
+        assert_eq!(device_master_keys(&hard), [heartwood_common::hex::hex_encode(&master)]);
+        // Soft mode: `pubkey` as well.
+        let soft = vec![serde_json::json!({
+            "index": 0, "npub": npub(&master), "pubkey": heartwood_common::hex::hex_encode(&master)
+        })];
+        assert_eq!(device_master_keys(&soft), [heartwood_common::hex::hex_encode(&master)]);
+        // A row naming no key is skipped, not matched.
+        assert!(device_master_keys(&[serde_json::json!({"slot": 3, "npub": "npub1nonsense"})]).is_empty());
+    }
 
     #[test]
     fn token_matches_accepts_identical_tokens() {

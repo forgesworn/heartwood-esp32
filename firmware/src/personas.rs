@@ -501,21 +501,36 @@ fn restore_base(nvs: &EspNvs<NvsDefault>) -> Result<(u8, bool), &'static str> {
 pub const RESTORE_NEEDS_REPAIR: &str = "the persona registry holds entries past its count and needs repair first";
 
 /// Whether any chunk wholly past `base` (the count, or 0 with no `pcnt`)
-/// holds data. A restore starts such a chunk afresh without reading it, so
-/// one that holds data is refused: it may be personas made the ordinary
-/// way under a count that an erase-first rewrite lost or `reconcile_count`
-/// lowered over a damaged chunk, and the bytes are kept for a raw-dump
-/// recovery. Looks only at which keys exist. (A cut restore's leftovers
-/// look the same and are refused too, until an ordinary `add` grows the
-/// count over them.)
+/// holds data: at least one entry, or bytes that do not decode
+/// ([`chunk_holds_data`]). A restore starts such a chunk afresh without
+/// reading it, so one that holds data is refused: it may be personas made
+/// the ordinary way under a count that an erase-first rewrite lost or
+/// `reconcile_count` lowered over a damaged chunk, and the bytes are kept
+/// for a raw-dump recovery. Reads only the chunks past the count and
+/// derives nothing. (A cut restore's leftovers look the same and are
+/// refused too, until an ordinary `add` grows the count over them.)
 fn data_past_count(nvs: &EspNvs<NvsDefault>, base: u8) -> Result<bool, &'static str> {
     let first_fresh = chunk_index(base) + u8::from(chunk_offset(base) > 0);
     for chunk in first_fresh..heartwood_common::persona_pack::MAX_CHUNKS {
-        if blob_present(nvs, &chunk_key(chunk))? {
+        if chunk_holds_data(nvs, chunk) {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Whether a chunk holds at least one entry. An absent chunk, or one that
+/// decodes to none, does not: an ordinary removal to a chunk boundary
+/// (`resume_pending_removal`'s truncate, 17 to 16, or the only persona 1 to
+/// 0) leaves the chunk as an empty blob, and starting that afresh loses
+/// nothing. A chunk that cannot be read or does not decode counts as data,
+/// so whatever it was is kept.
+fn chunk_holds_data(nvs: &EspNvs<NvsDefault>, chunk: u8) -> bool {
+    match read_blob_bounded(nvs, &chunk_key(chunk), MAX_CHUNK_LEN) {
+        Ok(None) => false,
+        Ok(Some(bytes)) => decode_chunk(&bytes).is_none_or(|entries| !entries.is_empty()),
+        Err(_) => true,
+    }
 }
 
 fn packed(master_slot: u8, p: &heartwood_common::backup::StagedPersona) -> PackedPersona {

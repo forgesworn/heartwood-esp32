@@ -877,9 +877,15 @@ top of the chunked backup's contract (chunked design 13.6):
     the card, code 13, when any chunk wholly past the count (every chunk,
     with no `pcnt`) holds data (`personas::data_past_count`,
     `RESTORE_NEEDS_REPAIR`), so the bytes stay for a raw-dump recovery;
-    it looks only at which keys exist. `restore_with` refuses the same
-    registry with nothing written, so `clear_restored` only ever removes
-    chunks the restore itself created. Code 13's words now read "board has
+    it reads only those chunks and derives nothing. `restore_with` refuses
+    the same registry with nothing written, so `clear_restored` only ever
+    removes chunks the restore itself created or that held no entry.
+    Correction (beta.46, fixed on `fix/persona-empty-chunk`): as released,
+    a chunk counted as data whenever its key existed, but an ordinary
+    removal to a chunk boundary (17 to 16, or the only persona) leaves an
+    empty chunk blob, so every persona restore on such a board was refused;
+    now a chunk is data only if it decodes to at least one entry or does
+    not decode at all. Code 13's words now read "board has
     no room for the backup's personas, or its persona storage needs repair;
     restore without personas". `add` is unchanged. The cost: a cut
     restore's chunk past the count looks the same, so persona restores are

@@ -663,6 +663,69 @@ fn a_quarantined_identity_raises_the_card_and_a_secret_that_does_not_decode_is_n
     }
 }
 
+/// The board's heap check has a largest block as well as a total: a record
+/// whose parse needs a block the heap cannot give is refused low memory
+/// before it is parsed, and a header naming more identities than a file is
+/// read with is malformed, as the one-frame file is.
+#[test]
+fn a_record_needs_its_block_and_a_header_its_identity_cap() {
+    struct NoBlock;
+    impl HeapRoom for NoBlock {
+        fn room_for(&self, _: usize) -> bool {
+            true
+        }
+        fn block_for(&self, bytes: usize) -> bool {
+            bytes < 4_000
+        }
+    }
+    let (stream, manifest) = stream_of(&[header(1), master(0, 1), slot_record(0, 0)]);
+    assert!(send(&stream, manifest, 10_000, &NoBlock).is_ok());
+    let json = serde_json::to_string(&slot(0, 0, "a")).unwrap();
+    let long = (TAG_SLOT, json.replacen(r#""label":"a""#, &format!(r#""label":"{}""#, "a".repeat(3_000)), 1));
+    let (stream, manifest) = stream_of(&[header(1), master(0, 1), long]);
+    assert_eq!(send(&stream, manifest, 10_000, &NoBlock).err(), Some(ImportRefusal::LowMemory));
+
+    let cap = crate::backup::MAX_BACKUP_IDENTITIES;
+    let mut recs = vec![header(cap)];
+    recs.extend((0..cap).map(|m| master(m as u8, 0)));
+    let (stream, manifest) = stream_of(&recs);
+    assert!(send(&stream, manifest, 100_000, &Plenty).is_ok());
+    let mut recs = vec![header(cap + 1)];
+    recs.extend((0..=cap).map(|m| master(m as u8, 0)));
+    let (stream, manifest) = stream_of(&recs);
+    assert_eq!(send(&stream, manifest, 100_000, &Plenty).err(), Some(ImportRefusal::Malformed));
+}
+
+/// A one-frame file's lists are read to their caps: an identity past a
+/// board's table is still code 3 (its pairings all read, so one that does
+/// not parse is code 1 as before), and a file past four times a board's
+/// identities is code 1.
+#[test]
+fn a_one_frame_file_is_read_to_its_caps_with_todays_codes() {
+    let key = hex_encode(&master_key(0));
+    let file = |slots: &[String]| {
+        format!(
+            r#"{{"created_at":0,"device_id":"","bridge_secret":"","masters":[{{"slot":0,"label":"","mode":1,"pubkey":"{key}","connection_slots":[{}]}}]}}"#,
+            slots.join(",")
+        )
+    };
+    let slots: Vec<String> = (0..40u8).map(|i| serde_json::to_string(&slot(0, i % 32, "a")).unwrap()).collect();
+    assert_eq!(stage_one_frame_import(file(&slots[..33]).as_bytes()).err(), Some(ImportRefusal::TooManySlots));
+    assert_eq!(stage_one_frame_import(file(&slots).as_bytes()).err(), Some(ImportRefusal::TooManySlots));
+    let mut broken = slots.clone();
+    broken[38] = "{}".to_string();
+    assert_eq!(stage_one_frame_import(file(&broken).as_bytes()).err(), Some(ImportRefusal::Malformed));
+    assert!(stage_one_frame_import(file(&slots[..1]).as_bytes()).is_ok());
+
+    let masters = |n: usize| {
+        let m = r#"{"slot":0,"label":"","mode":0,"pubkey":"","connection_slots":[]}"#;
+        format!(r#"{{"created_at":0,"device_id":"","bridge_secret":"","masters":[{}]}}"#, vec![m; n].join(","))
+    };
+    let cap = crate::backup::MAX_BACKUP_IDENTITIES;
+    assert_eq!(stage_one_frame_import(masters(cap).as_bytes()).err(), Some(ImportRefusal::NothingToRestore));
+    assert_eq!(stage_one_frame_import(masters(cap + 1).as_bytes()).err(), Some(ImportRefusal::Malformed));
+}
+
 #[test]
 fn an_inventory_record_is_read_leniently_and_dropped() {
     for hostile in ["42", "null", "\"x\"", "{\"a\":1}", "[1,2]", "[[[[1]]]]"] {

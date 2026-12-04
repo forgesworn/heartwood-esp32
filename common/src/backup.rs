@@ -571,7 +571,61 @@ pub struct BackupMaster {
     pub derivation_version: u8,
     /// Hex-encoded x-only public key (64 chars).
     pub pubkey: String,
+    /// Read by [`capped_slots`]: at most a board's table, however many the
+    /// file holds.
+    #[serde(deserialize_with = "capped_slots")]
     pub connection_slots: Vec<ConnectSlot>,
+}
+
+/// The error [`capped_slots`] raises for an identity with more pairings
+/// than a board holds. [`stage_one_frame_import`] answers it
+/// [`ImportRefusal::TooManySlots`], the code it had when the count was
+/// checked after the parse.
+pub(crate) const TOO_MANY_SLOTS: &str = "too many pairings for one identity";
+
+/// One identity's pairings as a file carries them, keeping no more than
+/// `MAX_CONNECT_SLOTS`. Every pairing is still read whole, so a file whose
+/// pairings do not parse is malformed as before; past the cap each is read
+/// and wiped rather than kept, and the list is refused [`TOO_MANY_SLOTS`]
+/// at its end. Kept in a [`StagedSlots`] while it is read, so a list
+/// refused part way has its secrets wiped. Until 2026-12 the whole list was
+/// kept and counted afterwards: a 32 KB file of 307 minimal pairings asked
+/// for 172 KB in one allocation (64-bit host).
+fn capped_slots<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ConnectSlot>, D::Error> {
+    struct Capped;
+    impl<'de> serde::de::Visitor<'de> for Capped {
+        type Value = Vec<ConnectSlot>;
+        fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("a list of pairings")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let cap = usize::from(crate::policy::MAX_CONNECT_SLOTS);
+            let mut kept = StagedSlots::default();
+            let mut over = false;
+            while let Some(mut slot) = seq.next_element::<ConnectSlot>()? {
+                if kept.len() < cap {
+                    kept.push(slot);
+                } else {
+                    zeroize::Zeroize::zeroize(&mut slot.secret);
+                    over = true;
+                }
+            }
+            if over {
+                return Err(serde::de::Error::custom(TOO_MANY_SLOTS));
+            }
+            Ok(kept.into_vec())
+        }
+    }
+    d.deserialize_seq(Capped)
+}
+
+/// Most identities a backup file is read with: four times a board's eight,
+/// the slack every bounded list here has. A board holds eight; past this a
+/// file is malformed.
+pub const MAX_BACKUP_IDENTITIES: usize = crate::slot_codec::READ_SLACK * 8;
+
+fn capped_masters<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<BackupMaster>, D::Error> {
+    crate::slot_codec::bounded(d, MAX_BACKUP_IDENTITIES, "too many identities")
 }
 
 /// The complete backup payload (plaintext, before encryption).
@@ -588,6 +642,7 @@ pub struct BackupPayload {
     pub created_at: u64,
     /// Hex-encoded SHA-256 of the bridge secret -- non-secret device fingerprint.
     pub device_id: String,
+    #[serde(deserialize_with = "capped_masters")]
     pub masters: Vec<BackupMaster>,
     /// Hex-encoded bridge secret (64 chars). Included so the Pi-ESP32 link
     /// can be restored without re-pairing. Encrypted at rest in the backup envelope.
@@ -1013,28 +1068,34 @@ pub fn admit_imported_slot(slot: &mut ConnectSlot) -> Result<bool, ImportRefusal
 /// sanitise every identity's pairings in file order. The checks and their
 /// order are the ones `handle_import` ran before the record stream.
 pub fn stage_one_frame_import(bytes: &[u8]) -> Result<StagedImport, ImportRefusal> {
-    let backup: BackupPayload = serde_json::from_slice(bytes).map_err(|_| ImportRefusal::Malformed)?;
+    let backup: BackupPayload = serde_json::from_slice(bytes).map_err(|e| {
+        if alloc::string::ToString::to_string(&e).starts_with(TOO_MANY_SLOTS) {
+            ImportRefusal::TooManySlots
+        } else {
+            ImportRefusal::Malformed
+        }
+    })?;
     let inventory = inspect_imported_inventory(&backup);
-    let total_slots: usize = backup.masters.iter().map(|m| m.connection_slots.len()).sum();
-    if total_slots == 0 && bridge_secret_bytes(&backup.bridge_secret).is_none() {
+    // Every secret goes under a wiping owner before the first check, so a
+    // refusal below drops nothing in the clear.
+    let BackupPayload { masters: file_masters, bridge_secret, .. } = backup;
+    let bridge_secret = zeroize::Zeroizing::new(bridge_secret);
+    let mut masters: Vec<StagedMaster> = file_masters
+        .into_iter()
+        .map(|bm| StagedMaster { slot: bm.slot, pubkey: bm.pubkey, connection_slots: StagedSlots::new(bm.connection_slots) })
+        .collect();
+    let total_slots: usize = masters.iter().map(|m| m.connection_slots.len()).sum();
+    if total_slots == 0 && bridge_secret_bytes(&bridge_secret).is_none() {
         return Err(ImportRefusal::NothingToRestore);
     }
-    let mut masters = Vec::with_capacity(backup.masters.len());
     let mut signing_stripped = 0usize;
-    for bm in backup.masters {
-        let mut connection_slots = StagedSlots::new(bm.connection_slots);
-        check_imported_slot_count(connection_slots.len())?;
-        for slot in connection_slots.iter_mut() {
+    for master in &mut masters {
+        check_imported_slot_count(master.connection_slots.len())?;
+        for slot in master.connection_slots.iter_mut() {
             signing_stripped += usize::from(admit_imported_slot(slot)?);
         }
-        masters.push(StagedMaster { slot: bm.slot, pubkey: bm.pubkey, connection_slots });
     }
-    Ok(StagedImport {
-        masters,
-        bridge_secret: zeroize::Zeroizing::new(backup.bridge_secret),
-        signing_stripped,
-        inventory,
-    })
+    Ok(StagedImport { masters, bridge_secret, signing_stripped, inventory })
 }
 
 /// A checked restore, ready for its card: the tables to install, each for

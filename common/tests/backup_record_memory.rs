@@ -19,13 +19,15 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
-use heartwood_common::backup::{stage_one_frame_import, ImportRefusal};
+use heartwood_common::backup::{stage_one_frame_import, BackupMaster, ImportRefusal, MAX_BACKUP_IDENTITIES};
+use heartwood_common::policy::{ConnectSlot, MAX_CONNECT_SLOTS};
 use heartwood_common::backup_stream::{push_record, records, HeapRoom, ImportStager, Manifest};
 use sha2::{Digest, Sha256};
 
 struct Counting;
 static LARGEST: AtomicUsize = AtomicUsize::new(0);
 static ASKED: AtomicUsize = AtomicUsize::new(0);
+static BLOCK: AtomicUsize = AtomicUsize::new(0);
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -51,6 +53,10 @@ impl HeapRoom for Room {
         ASKED.fetch_max(bytes, SeqCst);
         true
     }
+    fn block_for(&self, bytes: usize) -> bool {
+        BLOCK.fetch_max(bytes, SeqCst);
+        true
+    }
 }
 
 /// Above anything a refused record should cost: the largest allocation the
@@ -61,6 +67,12 @@ const CEILING: usize = 4 * 1024;
 /// Stage every record but the last, then measure the last one alone. Each
 /// hostile record is refused, which is the point: refused within its ask.
 fn streamed(label: &str, recs: &[(u8, String)]) {
+    streamed_within(label, recs, CEILING)
+}
+
+/// As [`streamed`], within `bound`, and never past the one block the
+/// board was asked for.
+fn streamed_within(label: &str, recs: &[(u8, String)], bound: usize) {
     let mut stream = Vec::new();
     for (tag, body) in recs {
         push_record(&mut stream, *tag, body.as_bytes());
@@ -82,13 +94,14 @@ fn streamed(label: &str, recs: &[(u8, String)]) {
     let mut chunk = Vec::new();
     push_record(&mut chunk, last.0, last.1.as_bytes());
     ASKED.store(0, SeqCst);
+    BLOCK.store(0, SeqCst);
     LARGEST.store(0, SeqCst);
     let outcome = stager.push_chunk(before.len() as u16, &chunk, &Room);
-    let (largest, asked) = (LARGEST.load(SeqCst), ASKED.load(SeqCst));
-    println!("{label}: record {} B, ask {asked} B, largest allocation {largest} B, {outcome:?}", last.1.len());
+    let (largest, asked, block) = (LARGEST.load(SeqCst), ASKED.load(SeqCst), BLOCK.load(SeqCst));
+    println!("{label}: record {} B, ask {asked} B, block {block} B, largest allocation {largest} B, {outcome:?}", last.1.len());
     assert!(last.1.len() > 25_000, "{label}: the record is the size the review used");
-    assert!(largest <= CEILING, "{label}: one allocation of {largest} B for a {} B record", last.1.len());
-    assert!(largest <= asked, "{label}: more than the room asked for");
+    assert!(largest <= bound, "{label}: one allocation of {largest} B for a {} B record", last.1.len());
+    assert!(largest <= asked && largest <= block, "{label}: more than the room asked for");
     drop(stager);
 }
 
@@ -131,6 +144,15 @@ fn a_hostile_record_costs_no_more_than_its_own_size() {
     streamed("I, empty objects", &[(b'H', no_masters.clone()), (b'I', format!("[{}]", many("{}", 12_000)))]);
     streamed("I, nested arrays", &[(b'H', no_masters), (b'I', format!("[{}]", many("[[0]]", 5_000)))]);
 
+    // One long string is one allocation of its length (serde's scratch
+    // buffer too, when it holds escapes): the board asks for a block of
+    // twice the record first, which these stay inside.
+    for (what, text) in [("plain", "a".repeat(30_000)), ("escaped", "\\u0001".repeat(5_000))] {
+        let record = format!(r#"{{"slot_index":0,"label":"{text}","secret":"{secret}"}}"#);
+        let recs = [(b'H', header.clone()), (b'M', master.clone()), (b'S', record)];
+        streamed_within(&format!("S, a 30 KB {what} label"), &recs, 64 * 1024);
+    }
+
     // The one-frame import shares the readers: the same lists in its file.
     let key = "aa".repeat(32);
     let file = |slot_field: &str, extra: &str| {
@@ -156,5 +178,32 @@ fn a_hostile_record_costs_no_more_than_its_own_size() {
         } else {
             assert_ne!(outcome, Err(ImportRefusal::Malformed), "{label}");
         }
+    }
+
+    // The one-frame file's own lists: an identity's pairings are kept to a
+    // board's table (the rest read, wiped and refused with code 3, as
+    // before), identities to four times a board's eight (past that, code 1).
+    let one = format!(r#"{{"slot_index":0,"label":"","secret":"{secret}"}}"#);
+    let n = 32_000 / (one.len() + 1);
+    let many_slots = format!(
+        r#"{{"created_at":0,"device_id":"","bridge_secret":"","masters":[{{"slot":0,"label":"","mode":1,"pubkey":"{key}","connection_slots":[{}]}}]}}"#,
+        many(&one, n)
+    );
+    let empty_master = r#"{"slot":0,"label":"","mode":0,"pubkey":"","connection_slots":[]}"#;
+    let k = 32_000 / (empty_master.len() + 1);
+    let many_masters = format!(r#"{{"created_at":0,"device_id":"","bridge_secret":"","masters":[{}]}}"#, many(empty_master, k));
+    let table = usize::from(MAX_CONNECT_SLOTS) * core::mem::size_of::<ConnectSlot>();
+    let identities = MAX_BACKUP_IDENTITIES * core::mem::size_of::<BackupMaster>();
+    for (label, json, bound, want) in [
+        (format!("one frame, {n} minimal pairings"), many_slots, table, ImportRefusal::TooManySlots),
+        (format!("one frame, {k} empty identities"), many_masters, identities, ImportRefusal::Malformed),
+    ] {
+        LARGEST.store(0, SeqCst);
+        let outcome = stage_one_frame_import(json.as_bytes()).map(|_| ());
+        let largest = LARGEST.load(SeqCst);
+        println!("{label}: file {} B, largest allocation {largest} B (a full table {table} B), {outcome:?}", json.len());
+        assert!(json.len() > 30_000, "{label}");
+        assert!(largest <= bound, "{label}: one allocation of {largest} B");
+        assert_eq!(outcome, Err(want), "{label}");
     }
 }

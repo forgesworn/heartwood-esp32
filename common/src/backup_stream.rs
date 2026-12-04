@@ -823,10 +823,20 @@ pub fn chunk_ranges(stream: &[u8], budget: usize) -> Vec<(u16, core::ops::Range<
 /// methods, kinds and client keys, `slot_codec`), and the lenient fields
 /// (the inventory, the header's unreadable count) are read without building
 /// a tree, so a record's parse allocates little beyond copies of its own
-/// strings, which the question's twice the record's length covers
-/// (`common/tests/backup_record_memory.rs` measures hostile records).
+/// strings (`common/tests/backup_record_memory.rs` measures hostile
+/// records). A string can be as long as the record, so the board also asks
+/// for one block of twice the record ([`HeapRoom::block_for`]).
 pub trait HeapRoom {
     fn room_for(&self, bytes: usize) -> bool;
+    /// Whether one contiguous block of `bytes` can be had now. A record's
+    /// parse asks for twice the record's length: a single string in it (a
+    /// label, say) is one allocation of up to its length, plus serde's
+    /// scratch buffer when it holds escapes, which grows by doubling. Only
+    /// the board has blocks to ask about; a host probe counts totals.
+    fn block_for(&self, bytes: usize) -> bool {
+        let _ = bytes;
+        true
+    }
 }
 
 /// Room the board wants before it accepts an import's BEGIN: about half the
@@ -929,7 +939,7 @@ impl ImportStager {
         self.bytes += len;
         // Room to parse it: the JSON's own size again for the parsed form,
         // with the same again for serde's transients.
-        if !room.room_for(2 * body.len()) {
+        if !room.room_for(2 * body.len()) || !room.block_for(2 * body.len()) {
             return Err(ImportRefusal::LowMemory);
         }
         match (tag, self.phase) {
@@ -940,7 +950,8 @@ impl ImportStager {
                 }
                 // Each identity is a record of its own, so a header naming
                 // more than the stream holds describes some other stream.
-                if h.masters >= u32::from(self.declared.records) {
+                // And no more identities than a file is read with.
+                if h.masters >= u32::from(self.declared.records) || h.masters as usize > crate::backup::MAX_BACKUP_IDENTITIES {
                     return Err(ImportRefusal::Malformed);
                 }
                 let masters = h.masters as usize;

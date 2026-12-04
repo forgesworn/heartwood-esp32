@@ -111,7 +111,7 @@ struct G4Policy(
 /// methods), and an imported pairing over a cap is refused as an invalid
 /// pairing, not as an unreadable file. Within these limits nothing a reader
 /// accepted before changes; past them a list is refused while it is read.
-fn bounded<'de, D, T>(deserializer: D, limit: usize, refusal: &'static str) -> Result<Vec<T>, D::Error>
+pub(crate) fn bounded<'de, D, T>(deserializer: D, limit: usize, refusal: &'static str) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
@@ -141,7 +141,7 @@ where
 }
 
 /// How far past its cap a list is read ([`bounded`]).
-const READ_SLACK: usize = 4;
+pub(crate) const READ_SLACK: usize = 4;
 
 fn methods<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
     bounded(deserializer, READ_SLACK * MAX_METHODS, "too many methods")

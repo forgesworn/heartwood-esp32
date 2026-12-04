@@ -523,6 +523,15 @@ impl stream::HeapRoom for BoardHeap {
         let largest = unsafe { esp_idf_svc::sys::heap_caps_get_largest_free_block(esp_idf_svc::sys::MALLOC_CAP_8BIT) };
         free >= bytes.saturating_add(IMPORT_HEAP_FLOOR) && largest >= bytes.min(16 * 1024)
     }
+
+    /// A record's parse: one block for its longest string, whatever its
+    /// size (an ordinary record is under 1 KB; a hostile 30 KB label is
+    /// refused here rather than failing an allocation mid-parse).
+    fn block_for(&self, bytes: usize) -> bool {
+        // SAFETY: read-only heap statistics.
+        let largest = unsafe { esp_idf_svc::sys::heap_caps_get_largest_free_block(esp_idf_svc::sys::MALLOC_CAP_8BIT) };
+        largest >= bytes
+    }
 }
 
 /// Handle BACKUP_IMPORT_BEGIN (0x6B): end anything open, then stage a new

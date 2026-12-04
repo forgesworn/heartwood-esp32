@@ -149,6 +149,14 @@ pub const DELEGATE_STATUS_KEYS: &[&str] = &[
     "board",
 ];
 
+/// Whether a per-identity delegate's `capabilities` carries `name`. The
+/// cable's backup (`backup_*`: `backup_stream_v1`, `backup_personas_v1`) is
+/// the owner's alone, over USB with the bridge secret; a delegate has no use
+/// for it, and the device operator's full list keeps it.
+pub fn delegate_capability(name: &str) -> bool {
+    !name.starts_with("backup_")
+}
+
 /// Keys in the same delegate's reply when the board is too low on heap to
 /// answer in full (`minimal_status_json`'s `!is_device_op` branch,
 /// `firmware/src/relay.rs`). `truncated` is the one key here that is not in
@@ -167,6 +175,15 @@ pub const DELEGATE_STATUS_FALLBACK_KEYS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_delegate_never_sees_the_cable_backup_capabilities() {
+        assert!(!delegate_capability(crate::backup_stream::BACKUP_STREAM_CAPABILITY));
+        assert!(!delegate_capability(crate::backup_stream::BACKUP_PERSONAS_CAPABILITY));
+        for kept in ["client_policy_v2", "pairing_identity_v1", "note_locker_v1", "phone_unlock_v1"] {
+            assert!(delegate_capability(kept), "{kept}");
+        }
+    }
     use crate::data_key::{DK_LEN, NONCE_LEN, SLOT_SECRET_LEN};
 
     #[test]

@@ -11772,7 +11772,19 @@ fn dispatch_mgmt(
                     let value = match *key {
                         "master_npub_hex" => serde_json::Value::String(master_hex.clone()),
                         "mode" => serde_json::Value::String("wifi-standalone".to_string()),
-                        "capabilities" => capabilities.clone(),
+                        // The operator's list less the cable's backup
+                        // (`at_rest_status::delegate_capability`).
+                        "capabilities" => serde_json::Value::Array(
+                            capabilities
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter(|c| {
+                                    c.as_str().is_some_and(heartwood_common::at_rest_status::delegate_capability)
+                                })
+                                .cloned()
+                                .collect(),
+                        ),
                         "slots" => serde_json::json!(ctx.policy_engine.list_slots(master_slot).len()),
                         "client_storage_ready" => {
                             serde_json::json!(ctx.policy_engine.storage_ready(master_slot))

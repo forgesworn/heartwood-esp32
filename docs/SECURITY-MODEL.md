@@ -1366,7 +1366,9 @@ is always a press on the board, whichever way the request arrives:
   cannot stage (code 11). Each record's parse is bounded as well as its heap
   check: a pairing's lists are read to at most four times their caps and the
   lenient inventory fields without building a JSON tree, so no record can
-  cost the parse more than about its own size. Staged pairings' secrets are
+  cost the parse more than about twice its own size, and the board asks for
+  one contiguous block of that before parsing it. A one-frame file keeps at
+  most 32 pairings per identity and 32 identities while it is read. Staged pairings' secrets are
   wiped when the staging is dropped unused. The import then runs the one
   frame's own code (`backup::plan_restore` and the apply with rollback across
   identities): every slot through `sanitise_imported_slot` as it arrives, the

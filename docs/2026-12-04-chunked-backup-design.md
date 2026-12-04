@@ -670,7 +670,18 @@ All recommendations accepted:
   kept (`NoteInventory::OverCap`, which heartwoodd re-serialises as no
   inventory). `common/tests/backup_record_memory.rs` measures the review's
   hostile records (about 30 KB each, once 131 KB to 1 MB in one allocation)
-  at 3 KB at most.
+  at 3 KB at most. A one-frame file's own lists are capped too: an
+  identity's pairings at 32 kept (the rest read whole, wiped, and refused
+  code 3 at the list's end, so the code is today's; a later part of the
+  file that would have been malformed is not reached), identities at 32
+  (`MAX_BACKUP_IDENTITIES`, four times a board's eight, past that code 1; a
+  Soft-mode keystore with more could not round-trip), and a streamed header
+  is held to the same identity cap. A file of 307 minimal pairings on one
+  identity, once 172 KB in one allocation, now costs a full table's. One
+  long string still costs its length (a 30 KB label is 30 KB, its escaped
+  form a scratch buffer up to twice that), so before each record's parse
+  the board asks for one block of twice the record
+  (`HeapRoom::block_for`), not only for the total.
 - **The RESTORE card is due whenever a restore changes a pairing** (review).
   `RestorePlan::prompt` counts the matched identities it empties: none of
   their pairings in the backup, and the board holds some or cannot read the
@@ -698,7 +709,9 @@ All recommendations accepted:
   physical" and has no cooldown.
 - **Staged pairings' secrets are wiped** when the staging is dropped unused
   (`backup::StagedSlots`: expiry, refusal, decline, a new transfer), as is
-  a pairing the sanitiser refuses while it is staged. Not covered: the copies serde makes while parsing (a slot's hex secret string,
+  a pairing the sanitiser refuses while it is staged. The one-frame path
+  puts every identity's pairings and the bridge secret under wiping owners
+  before its first check, so its early refusals wipe them too. Not covered: the copies serde makes while parsing (a slot's hex secret string,
   a one-frame file's `Vec` growth) and the slot codec's projection hash
   buffer, which predate this change and are dropped unwiped.
 - **Both transfer kinds hold off the secondary and home-return dials** in
@@ -713,7 +726,10 @@ All recommendations accepted:
   the panel is free. COMMIT is refused `approval on screen` before the
   session is consumed, and a refusal that names the open import keeps its
   staging for the next COMMIT (`StreamSessions::commit_deferred`), within
-  the 3-minute cap. heartwoodd and the bench driver offer COMMIT every 2 s
+  the 3-minute cap. The refusal is `poll_usb_frame`'s generic card gate,
+  which runs before the COMMIT arm (0x6E is a card frame), so the deferral
+  is there, for an authenticated bridge session only; ui-preview's
+  `a_commit_refused_under_a_relay_card_keeps_its_staging` pins it. heartwoodd and the bench driver offer COMMIT every 2 s
   for 90 s: a 45 s enrolment card and its 20 s result hold fit, as does a
   card already queued (queue TTL 90 s).
 - **heartwoodd's import answers** now keep the owner apart from the board,
@@ -772,11 +788,12 @@ remain estimates.
 - scripts: `scripts/lib/backup-stream.test.mjs` against
   `common/tests/fixtures/backup-stream.json`, which a Rust test writes from the
   codec and checks is current.
-- T-Display release image on the M4: 2,353,840 bytes, against 2,327,344 for
-  main at this branch's base (3ca3e20) built the same way (+26,496). The
-  branch before the review fixes (6af85ff) was 2,349,616 (+22,272); the
-  fixes (bounded readers, the lenient visitors, the card count, the session
-  cap) add 4,224. Heltec images not built (D9), though the stream code is
+- T-Display release image on the M4: 2,354,816 bytes, against 2,327,344 for
+  main (6ccd921, the same size as 3ca3e20) built the same way (+27,472).
+  The branch before the review fixes was 2,349,616 (+22,272); the first
+  round (bounded readers, the lenient visitors, the card count, the session
+  cap) added 4,224 and the second (the gate's deferral, the one-frame list
+  caps, the block ask) 976. Heltec images not built (D9), though the stream code is
   compiled into them: CI's Heltec V4 size decides whether it still fits.
 - `common/tests/backup_record_memory.rs`: the review's hostile records and
   the same shapes in a pairing's `g4` policy, its client keys and a one-frame
@@ -819,7 +836,7 @@ Sapwood follows the same contract as heartwoodd (`heartwoodd/src/backend/backup_
 ### 13.7 Open
 
 - Nothing is bench-run (checklist section 50).
-- The image grew 26.5 KB on the T-Display, above the 8 to 14 KB estimate.
+- The image grew 27.5 KB on the T-Display, above the 8 to 14 KB estimate.
 - The heap thresholds (4 KiB admission reserve, 12 KiB floor) are unbenched.
 - On a full partition, where a table is erased before it is rewritten, a
   power cut mid-restore can leave the identity being rewritten with no

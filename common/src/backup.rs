@@ -209,11 +209,18 @@ pub struct InventoryReport {
 
 /// Inspect (and thereby discard) the inventory on an imported backup.
 pub fn inspect_imported_inventory(payload: &BackupPayload) -> InventoryReport {
+    inspect_inventory(payload.note_inventory.as_ref(), payload.note_inventory_unreadable)
+}
+
+/// [`inspect_imported_inventory`] over the two fields themselves, as a
+/// streamed import carries them (`I` and the header's count), so both paths
+/// read an inventory through this one function.
+pub fn inspect_inventory(inventory: Option<&NoteInventory>, unreadable_notes: u32) -> InventoryReport {
     let mut report = InventoryReport {
-        unreadable_notes: payload.note_inventory_unreadable,
+        unreadable_notes,
         ..InventoryReport::default()
     };
-    match payload.note_inventory.as_ref() {
+    match inventory {
         None => report,
         Some(NoteInventory::Unreadable) => {
             report.unreadable_field = true;
@@ -359,26 +366,41 @@ impl Serialize for ExportTable<'_> {
         use serde::ser::SerializeSeq;
         let mut seq = s.serialize_seq(Some(self.table.len()))?;
         for slot in self.table {
-            let owner_names = slot
-                .allowed_methods
-                .iter()
-                .any(|m| m == crate::owner_pairing::OWNER_MARK || m == crate::owner_pairing::BUNDLE_METHOD);
-            if !owner_names && !self.redacted {
-                seq.serialize_element(slot)?;
-                continue;
-            }
-            // One slot's copy at a time, its secret zeroed when redacted and
-            // in any case before it is dropped.
-            let mut copy = slot.clone();
-            if self.redacted {
-                copy.secret = [0; 32];
-            }
-            crate::owner_pairing::strip_owner_names(&mut copy.allowed_methods);
-            let written = seq.serialize_element(&copy);
-            zeroize::Zeroize::zeroize(&mut copy.secret);
-            written?;
+            seq.serialize_element(&ExportSlot { slot, redacted: self.redacted })?;
         }
         seq.end()
+    }
+}
+
+/// One slot as an export writes it: owner names stripped, the secret zeroed
+/// when redacted. The one-frame export's table and the record stream's `S`
+/// records both write a slot through this, so a streamed slot is the same
+/// bytes as the slot in a v1 file.
+pub(crate) struct ExportSlot<'a> {
+    pub(crate) slot: &'a ConnectSlot,
+    pub(crate) redacted: bool,
+}
+
+impl Serialize for ExportSlot<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let slot = self.slot;
+        let owner_names = slot
+            .allowed_methods
+            .iter()
+            .any(|m| m == crate::owner_pairing::OWNER_MARK || m == crate::owner_pairing::BUNDLE_METHOD);
+        if !owner_names && !self.redacted {
+            return slot.serialize(s);
+        }
+        // One slot's copy at a time, its secret zeroed when redacted and
+        // in any case before it is dropped.
+        let mut copy = slot.clone();
+        if self.redacted {
+            copy.secret = [0; 32];
+        }
+        crate::owner_pairing::strip_owner_names(&mut copy.allowed_methods);
+        let written = copy.serialize(s);
+        zeroize::Zeroize::zeroize(&mut copy.secret);
+        written
     }
 }
 
@@ -442,7 +464,7 @@ impl Serialize for ExportView<'_> {
 /// is six bytes once escaped) is never written into the scratch buffer
 /// unless the export could still fit, and the buffer never outgrows the
 /// frame by more than a slot's bounded fields.
-#[cfg(feature = "std")]
+#[cfg(any(test, feature = "std"))]
 pub fn export_len(view: &ExportView<'_>) -> Result<usize, ExportEncodeError> {
     let empty: Vec<ExportMaster<'_>> = view
         .masters
@@ -483,7 +505,7 @@ pub fn export_len(view: &ExportView<'_>) -> Result<usize, ExportEncodeError> {
 }
 
 /// Why [`encode_export`] wrote nothing.
-#[cfg(feature = "std")]
+#[cfg(any(test, feature = "std"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportEncodeError {
     /// Over one frame with the margin ([`export_fits_one_frame`]).
@@ -498,7 +520,7 @@ pub enum ExportEncodeError {
 /// plus the frame's overhead, so `write_owned_frame` frames it in place: the
 /// only allocation of any size an export makes after the hold. `counted` is
 /// what [`export_len`] said of the redacted view before the card.
-#[cfg(feature = "std")]
+#[cfg(any(test, feature = "std"))]
 pub fn encode_export(view: &ExportView<'_>, counted: usize) -> Result<alloc::string::String, ExportEncodeError> {
     if !export_fits_one_frame(counted) {
         return Err(ExportEncodeError::TooLarge);
@@ -548,12 +570,159 @@ pub enum ImportRefusal {
     /// Writing failed and putting the old pairings back could not be
     /// verified either.
     StorageFault = 9,
+    /// A streamed restore (frames 0x6B to 0x6E) did not arrive whole: the
+    /// records, bytes or SHA-256 differ from what BEGIN declared, or COMMIT
+    /// came before the last record. Nothing was changed.
+    TransferIncomplete = 10,
+    /// The board could not hold the staged restore. Nothing was changed.
+    LowMemory = 11,
 }
 
 impl ImportRefusal {
     /// The whole BACKUP_IMPORT_RESPONSE payload for this refusal.
     pub fn response(self) -> [u8; 2] {
         [0x00, self as u8]
+    }
+}
+
+/// A restore as the board holds it between receiving it and the hold, from
+/// either path: the one-frame import (0x52, [`stage_one_frame_import`]) or
+/// the record stream (0x6B to 0x6E, `backup_stream::ImportStager`). Every
+/// slot in it has already passed [`admit_imported_slot`], and every master
+/// [`check_imported_slot_count`]; [`plan_restore`] runs the rest of today's
+/// checks on it, the same code for both paths. Nothing in it has touched
+/// storage.
+#[derive(Debug)]
+pub struct StagedImport {
+    pub masters: Vec<StagedMaster>,
+    /// Hex as the file carried it (empty when it carried none). Installed
+    /// only under its own card, after the restore.
+    pub bridge_secret: zeroize::Zeroizing<String>,
+    /// Slots whose signing grant or `sign_event` the sanitiser stripped.
+    pub signing_stripped: usize,
+    /// What the carried note inventory looked like. Never acted on.
+    pub inventory: InventoryReport,
+}
+
+/// One identity of a staged restore: the backup's master slot (for the log),
+/// its public key as the file wrote it, and its sanitised pairings.
+#[derive(Debug)]
+pub struct StagedMaster {
+    pub slot: u8,
+    pub pubkey: String,
+    pub connection_slots: Vec<ConnectSlot>,
+}
+
+/// More pairings for one identity than a board holds is refused whole
+/// ([`ImportRefusal::TooManySlots`]), before any of them is looked at.
+pub fn check_imported_slot_count(slots: usize) -> Result<(), ImportRefusal> {
+    if slots > crate::policy::MAX_CONNECT_SLOTS as usize {
+        Err(ImportRefusal::TooManySlots)
+    } else {
+        Ok(())
+    }
+}
+
+/// One restored pairing through the validator every signed-in path applies
+/// (`policy::sanitise_imported_slot`: signing and kind ceilings stripped,
+/// the method ceiling re-validated). True when it carried a signing grant.
+pub fn admit_imported_slot(slot: &mut ConnectSlot) -> Result<bool, ImportRefusal> {
+    crate::policy::sanitise_imported_slot(slot).map_err(|_| ImportRefusal::InvalidSlot)
+}
+
+/// The one-frame import (0x52) as far as the hold: parse the plaintext, read
+/// the inventory, refuse a backup with nothing in it, then check and
+/// sanitise every identity's pairings in file order. The checks and their
+/// order are the ones `handle_import` ran before the record stream.
+pub fn stage_one_frame_import(bytes: &[u8]) -> Result<StagedImport, ImportRefusal> {
+    let backup: BackupPayload = serde_json::from_slice(bytes).map_err(|_| ImportRefusal::Malformed)?;
+    let inventory = inspect_imported_inventory(&backup);
+    let total_slots: usize = backup.masters.iter().map(|m| m.connection_slots.len()).sum();
+    if total_slots == 0 && backup.bridge_secret.is_empty() {
+        return Err(ImportRefusal::NothingToRestore);
+    }
+    let mut masters = Vec::with_capacity(backup.masters.len());
+    let mut signing_stripped = 0usize;
+    for bm in backup.masters {
+        check_imported_slot_count(bm.connection_slots.len())?;
+        let mut connection_slots = bm.connection_slots;
+        for slot in &mut connection_slots {
+            signing_stripped += usize::from(admit_imported_slot(slot)?);
+        }
+        masters.push(StagedMaster { slot: bm.slot, pubkey: bm.pubkey, connection_slots });
+    }
+    Ok(StagedImport {
+        masters,
+        bridge_secret: zeroize::Zeroizing::new(backup.bridge_secret),
+        signing_stripped,
+        inventory,
+    })
+}
+
+/// A checked restore, ready for its card: the tables to install, each for
+/// the device's own master slot it matched, in the backup's order.
+#[derive(Debug)]
+pub struct RestorePlan {
+    pub restores: Vec<(u8, Vec<ConnectSlot>)>,
+    /// Pairings that will actually be written (matched identities only).
+    pub restore_slots: usize,
+    pub bridge_secret: zeroize::Zeroizing<String>,
+    pub signing_stripped: usize,
+    pub inventory: InventoryReport,
+}
+
+/// The rest of a restore's checks, after staging and before the card, for
+/// both paths: nothing to restore, ambiguous client keys removed and grants
+/// migrated per identity (`policy::migrate_client_grants`), the same identity
+/// twice, and none of the backup's identities on this board. Unmatched
+/// identities are validated like the rest, then dropped. `device_masters` is
+/// each provisioned master's slot and x-only key.
+pub fn plan_restore(staged: StagedImport, device_masters: &[(u8, [u8; 32])]) -> Result<RestorePlan, ImportRefusal> {
+    let StagedImport { mut masters, bridge_secret, signing_stripped, inventory } = staged;
+    let total_slots: usize = masters.iter().map(|m| m.connection_slots.len()).sum();
+    if total_slots == 0 && bridge_secret.is_empty() {
+        return Err(ImportRefusal::NothingToRestore);
+    }
+    for master in &mut masters {
+        crate::policy::remove_ambiguous_pubkeys(&mut master.connection_slots);
+        if crate::policy::migrate_client_grants(&mut master.connection_slots).is_err() {
+            return Err(ImportRefusal::InvalidSlot);
+        }
+    }
+    if masters.iter().enumerate().any(|(i, m)| masters[..i].iter().any(|previous| previous.pubkey == m.pubkey)) {
+        return Err(ImportRefusal::DuplicateIdentity);
+    }
+    // The device slot, not the backup's slot number, is where a restore lands.
+    let device: Vec<(u8, String)> =
+        device_masters.iter().map(|(slot, key)| (*slot, crate::hex::hex_encode(key))).collect();
+    let mut restores = Vec::new();
+    let mut restore_slots = 0usize;
+    for master in masters {
+        if let Some((device_slot, _)) = device.iter().find(|(_, key)| *key == master.pubkey) {
+            restore_slots += master.connection_slots.len();
+            restores.push((*device_slot, master.connection_slots));
+        }
+    }
+    if restores.is_empty() && total_slots > 0 {
+        return Err(ImportRefusal::NoMatchingIdentity);
+    }
+    Ok(RestorePlan { restores, restore_slots, bridge_secret, signing_stripped, inventory })
+}
+
+impl RestorePlan {
+    /// The RESTORE card's two lines, or `None` when there is nothing to hold
+    /// for: no pairing to write and none to replace (`has_existing`: a
+    /// matched identity already holds pairings). A matched identity with no
+    /// slots in the backup has its pairings wiped by the restore, so that
+    /// needs the card too.
+    pub fn prompt(&self, has_existing: bool) -> Option<String> {
+        if self.restore_slots > 0 {
+            Some(format!("Restore {} slots?\nRenew app consent", self.restore_slots))
+        } else if has_existing {
+            Some("Replace pairings?\nbackup holds no slots".to_string())
+        } else {
+            None
+        }
     }
 }
 
@@ -567,7 +736,7 @@ pub const BACKUP_NACK_DECLINED: &[u8] = b"declined on the board";
 /// anything that is not a valid u32 is treated as absent (0), never as an
 /// error, so a garbage count cannot block the restore of identities and
 /// slots.
-fn lenient_count<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+pub(crate) fn lenient_count<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     let raw = serde_json::Value::deserialize(d)?;
     Ok(raw.as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0))
 }
@@ -1089,6 +1258,8 @@ mod tests {
             (ImportRefusal::Declined, 7),
             (ImportRefusal::StorageFailed, 8),
             (ImportRefusal::StorageFault, 9),
+            (ImportRefusal::TransferIncomplete, 10),
+            (ImportRefusal::LowMemory, 11),
         ];
         for (reason, code) in pinned {
             assert_eq!(reason.response(), [0x00, code]);

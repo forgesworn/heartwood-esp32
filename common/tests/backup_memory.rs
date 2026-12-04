@@ -12,15 +12,19 @@
 //! * the import as `handle_import` runs it: the frame payload, the parsed
 //!   payload, the sanitised tables, a rollback snapshot cloned per master and
 //!   the new table cloned into the engine, one record encoded per save;
-//! * the record stream of `docs/2026-12-04-chunked-backup-design.md`, as a
-//!   model: one chunk buffer for the export, and for the import one chunk
-//!   frame at a time plus the staged tables, applied by move. The model is
-//!   here, not in `src`, because the design is not decided; when it is built,
-//!   point this file at the real codec and keep the ceilings.
+//! * the record stream as built (`backup_stream.rs`, frames 0x68 to 0x6E):
+//!   the export's BEGIN (the manifest of the redacted view before the card
+//!   and of the real one after it) and every chunk as a request asks for it
+//!   (`serve_export_chunk`: the stream counted and hashed again, then one
+//!   chunk buffer); the import's BEGIN, each chunk as its own frame payload,
+//!   COMMIT, the shared checks (`plan_restore`) and the apply by move; and
+//!   the import refused part way, by a short transfer (code 10) and by the
+//!   board running out of room on its last ask (code 11).
 //!
-//! The model is also checked for what it promises: an export walked chunk by
-//! chunk reassembles into the same v1 JSON value the one-frame export makes,
-//! and its SHA-256 manifest matches the bytes sent.
+//! The stream is also checked for what it promises: an export walked chunk by
+//! chunk reassembles (`assemble_export`, which checks the SHA-256 manifest
+//! first) into the same v1 JSON value the one-frame export makes, a streamed
+//! import leaves the same tables as today's, and a refused one none at all.
 //!
 //! Its own test binary, with one test, so the counting allocator sees only the
 //! code under measurement. Host figures are 64-bit; on the ESP32 pointers and
@@ -29,14 +33,17 @@
 #![cfg(all(feature = "nip46", feature = "std"))]
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use heartwood_common::backup::{
-    inspect_imported_inventory, BackupMaster, BackupPayload, NoteInventory, NoteInventoryEntry,
+    inspect_imported_inventory, plan_restore, BackupMaster, BackupPayload, ExportMaster,
+    ExportView, ImportRefusal, NoteInventory, NoteInventoryEntry,
+};
+use heartwood_common::backup_stream::{
+    assemble_export, chunk_ranges, decode_export_chunk, encode_import_begin, encode_import_chunk, export_manifest,
+    import_stream, records, serve_export_chunk, CommitReply, HeapRoom, ImportReply, ImportStager, Manifest, SessionId,
+    StreamSessions, END_OF_STREAM, EXPORT_BUDGET, EXPORT_CHUNK_HEADER, IMPORT_BUDGET, IMPORT_CHUNK_HEADER,
 };
 use heartwood_common::client_grants::GrantSnapshot;
 use heartwood_common::hex::hex_encode;
@@ -47,7 +54,7 @@ use heartwood_common::policy::{
     record_client_identity, remove_ambiguous_pubkeys, sanitise_imported_slot, ConnectSlot,
     CONNECT_SAFE_METHODS, EXACT_POLICY_METHODS,
 };
-use heartwood_common::types::{FRAME_OVERHEAD, MAX_PAYLOAD_SIZE};
+use heartwood_common::types::FRAME_OVERHEAD;
 
 struct Counting;
 
@@ -350,84 +357,7 @@ fn import_json(tables: &[Vec<ConnectSlot>]) -> Vec<u8> {
     serde_json::to_vec(&v).unwrap()
 }
 
-// ---- the design's record stream (a model) ----
-//
-// A record is `[tag u8][len u16 BE][len bytes of JSON]`. An export is
-// `H`, then per master `M` followed by its `S` records, then `I`; an import
-// is the same without `I`. A chunk is whole records, filled to a budget; the
-// first record of a chunk may pass the budget, never the frame limit.
-
-const TAG_HEADER: u8 = b'H';
-const TAG_MASTER: u8 = b'M';
-const TAG_SLOT: u8 = b'S';
-const TAG_INVENTORY: u8 = b'I';
-/// Session id (8), from (2), next (2) ahead of a chunk's records.
-const CHUNK_HEADER: usize = 12;
-
-#[derive(Serialize)]
-struct HeaderRecord<'a> {
-    v: u8,
-    created_at: u64,
-    device_id: &'a str,
-    bridge_secret: &'a str,
-    masters: u8,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    note_inventory_unreadable: u32,
-}
-
-#[derive(Serialize)]
-struct MasterRecord<'a> {
-    slot: u8,
-    label: &'a str,
-    mode: u8,
-    derivation_version: u8,
-    pubkey: &'a str,
-    slots: u8,
-}
-
-/// The owned form the board stages on import.
-#[derive(Deserialize)]
-struct MasterIn {
-    #[allow(dead_code)]
-    slot: u8,
-    pubkey: String,
-    slots: u8,
-}
-
-#[derive(Deserialize)]
-struct HeaderIn {
-    v: u8,
-    bridge_secret: String,
-    masters: u8,
-}
-
-fn is_zero(n: &u32) -> bool {
-    *n == 0
-}
-
-struct Counter(usize);
-
-impl Write for Counter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 += buf.len();
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-struct Hashing<'a>(&'a mut Sha256);
-
-impl Write for Hashing<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.update(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
+// ---- the record stream, as built (`backup_stream.rs`) ----
 
 /// What the board exports, as it holds it: its tables, its inventory.
 struct Board<'a> {
@@ -435,13 +365,6 @@ struct Board<'a> {
     labels: Vec<String>,
     pubkeys: Vec<String>,
     inventory: Vec<NoteInventoryEntry>,
-}
-
-enum Item {
-    Header,
-    Master(usize),
-    Slot(usize, usize),
-    Inventory,
 }
 
 impl Board<'_> {
@@ -454,279 +377,168 @@ impl Board<'_> {
         }
     }
 
-    fn records(&self) -> usize {
-        2 + self.tables.iter().map(|t| 1 + t.len()).sum::<usize>()
-    }
-
-    /// Record `n`, found by walking the table lengths: no index is kept.
-    fn item(&self, mut n: usize) -> Option<Item> {
-        if n == 0 {
-            return Some(Item::Header);
-        }
-        n -= 1;
-        for (m, t) in self.tables.iter().enumerate() {
-            if n == 0 {
-                return Some(Item::Master(m));
-            }
-            if n <= t.len() {
-                return Some(Item::Slot(m, n - 1));
-            }
-            n -= 1 + t.len();
-        }
-        (n == 0).then_some(Item::Inventory)
-    }
-
-    fn write_body<W: Write>(&self, item: &Item, w: W) -> (u8, serde_json::Result<()>) {
-        match *item {
-            Item::Header => (
-                TAG_HEADER,
-                serde_json::to_writer(
-                    w,
-                    &HeaderRecord {
-                        v: 1,
-                        created_at: 0,
-                        device_id: DEVICE_ID,
-                        bridge_secret: BRIDGE,
-                        masters: self.tables.len() as u8,
-                        note_inventory_unreadable: 0,
-                    },
-                ),
-            ),
-            Item::Master(m) => (
-                TAG_MASTER,
-                serde_json::to_writer(
-                    w,
-                    &MasterRecord {
-                        slot: m as u8,
-                        label: &self.labels[m],
-                        mode: 1,
-                        derivation_version: 1,
-                        pubkey: &self.pubkeys[m],
-                        slots: self.tables[m].len() as u8,
-                    },
-                ),
-            ),
-            Item::Slot(m, s) => {
-                // One slot at a time, as `exported_slots` treats them all.
-                let mut slot = self.tables[m][s].clone();
-                strip_owner_names(&mut slot.allowed_methods);
-                (TAG_SLOT, serde_json::to_writer(w, &slot))
-            }
-            Item::Inventory => (TAG_INVENTORY, serde_json::to_writer(w, &self.inventory)),
-        }
-    }
-
-    fn body_len(&self, item: &Item) -> usize {
-        let mut c = Counter(0);
-        self.write_body(item, &mut c).1.unwrap();
-        c.0
-    }
-
-    /// BEGIN's manifest: records, bytes, SHA-256, from a counting pass and a
-    /// hashing pass per record and no buffer.
-    fn manifest(&self) -> (usize, usize, [u8; 32]) {
-        let mut hasher = Sha256::new();
-        let mut total = 0;
-        for n in 0..self.records() {
-            let item = self.item(n).unwrap();
-            let len = self.body_len(&item);
-            let (tag, _) = self.write_body(&item, Counter(0));
-            hasher.update([tag]);
-            hasher.update((len as u16).to_be_bytes());
-            self.write_body(&item, Hashing(&mut hasher)).1.unwrap();
-            total += 3 + len;
-        }
-        (self.records(), total, hasher.finalize().into())
-    }
-
-    /// One chunk from record `from`, in one buffer reserved up front at the
-    /// budget (more only for a first record past it). Returns the chunk and
-    /// the next record, `None` at the end.
-    fn chunk(&self, from: usize, budget: usize) -> (Vec<u8>, Option<usize>) {
-        let first_len = self.item(from).map(|i| self.body_len(&i)).unwrap_or(0);
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(CHUNK_HEADER + budget.max(3 + first_len) + FRAME_OVERHEAD)
-            .expect("one buffer");
-        buf.extend_from_slice(&[0u8; CHUNK_HEADER]);
-        let mut n = from;
-        while let Some(item) = self.item(n) {
-            let len = self.body_len(&item);
-            if n != from && buf.len() - CHUNK_HEADER + 3 + len > budget {
-                break;
-            }
-            assert!(3 + len + CHUNK_HEADER <= MAX_PAYLOAD_SIZE, "a record fits one frame");
-            let (tag, _) = self.write_body(&item, Counter(0));
-            buf.push(tag);
-            buf.extend_from_slice(&(len as u16).to_be_bytes());
-            self.write_body(&item, &mut buf).1.unwrap();
-            n += 1;
-        }
-        let next = (n < self.records()).then_some(n);
-        (buf, next)
+    fn masters(&self) -> Vec<ExportMaster<'_>> {
+        self.tables
+            .iter()
+            .enumerate()
+            .map(|(m, t)| ExportMaster {
+                slot: m as u8,
+                label: &self.labels[m],
+                mode: 1,
+                derivation_version: 1,
+                pubkey: &self.pubkeys[m],
+                table: t,
+            })
+            .collect()
     }
 }
 
-fn records_of(chunk: &[u8]) -> Vec<(u8, &[u8])> {
-    let mut out = Vec::new();
-    let mut p = &chunk[CHUNK_HEADER..];
-    while !p.is_empty() {
-        let len = u16::from_be_bytes([p[1], p[2]]) as usize;
-        out.push((p[0], &p[3..3 + len]));
-        p = &p[3 + len..];
+fn view<'a>(masters: &'a [ExportMaster<'a>], inventory: &'a [NoteInventoryEntry], redacted: bool) -> ExportView<'a> {
+    ExportView {
+        device_id: DEVICE_ID,
+        masters,
+        bridge_secret: BRIDGE,
+        note_inventory: inventory,
+        note_inventory_unreadable: 0,
+        redacted,
     }
-    out
 }
 
-/// The host's side of an export: walk the chunks, check the manifest, and
-/// build the v1 payload JSON a file is sealed over. Returns the largest chunk.
-fn walk_export(board: &Board<'_>, budget: usize) -> (serde_json::Value, usize, usize) {
-    let (records, total, digest) = board.manifest();
+const SESSION: SessionId = [0x5a; 8];
+
+/// The board's export from the hold on: the manifest of the redacted view
+/// (before the card) and the real one (after it), then every chunk served
+/// as a request asks for it (the stream counted and hashed again, then the
+/// chunk written), each dropped once sent. Peaks of the BEGIN and of the
+/// worst chunk, the chunk count, and the stream the host received.
+fn board_export(board: &Board<'_>) -> (Cost, Cost, usize, Vec<u8>, Manifest) {
+    let masters = board.masters();
+    let ((manifest, _), begin) = measure(|| {
+        let _ = export_manifest(&view(&masters, &board.inventory, true)).unwrap();
+        export_manifest(&view(&masters, &board.inventory, false)).unwrap()
+    });
+    let mut worst = Cost { peak: 0, largest: 0 };
     let mut stream = Vec::new();
-    let mut largest = 0;
+    let mut from = 0u16;
     let mut chunks = 0;
-    let mut from = Some(0);
-    while let Some(f) = from {
-        let (chunk, next) = board.chunk(f, budget);
-        largest = largest.max(chunk.len());
+    loop {
+        let v = view(&masters, &board.inventory, false);
+        let (chunk, cost) = measure(|| serve_export_chunk(&v, &SESSION, &manifest, from).unwrap());
+        worst.peak = worst.peak.max(cost.peak);
+        worst.largest = worst.largest.max(cost.largest);
         chunks += 1;
-        assert!(next.map_or(true, |n| n > f), "the walk advances");
-        stream.extend_from_slice(&chunk[CHUNK_HEADER..]);
+        let (_, _, next, recs) = decode_export_chunk(&chunk).unwrap();
+        stream.extend_from_slice(recs);
+        if next == END_OF_STREAM {
+            break;
+        }
         from = next;
     }
-    assert_eq!(stream.len(), total);
-    assert_eq!(<[u8; 32]>::from(Sha256::digest(&stream)), digest);
-    let parsed = records_of(&[&[0u8; CHUNK_HEADER][..], &stream].concat())
-        .into_iter()
-        .map(|(t, b)| (t, serde_json::from_slice::<serde_json::Value>(b).unwrap()))
-        .collect::<Vec<_>>();
-    assert_eq!(parsed.len(), records);
-    let mut v = serde_json::Map::new();
-    let mut masters: Vec<serde_json::Value> = Vec::new();
-    let mut header = serde_json::Value::Null;
-    let mut inventory = serde_json::Value::Null;
-    for (tag, body) in parsed {
-        match tag {
-            TAG_HEADER => header = body,
-            TAG_MASTER => {
-                let mut m = body.as_object().unwrap().clone();
-                m.remove("slots");
-                m.insert("connection_slots".into(), serde_json::Value::Array(Vec::new()));
-                masters.push(serde_json::Value::Object(m));
-            }
-            TAG_SLOT => masters.last_mut().unwrap()["connection_slots"].as_array_mut().unwrap().push(body),
-            TAG_INVENTORY => inventory = body,
-            _ => panic!("unknown record"),
-        }
-    }
-    v.insert("created_at".into(), header["created_at"].clone());
-    v.insert("device_id".into(), header["device_id"].clone());
-    v.insert("masters".into(), serde_json::Value::Array(masters));
-    v.insert("bridge_secret".into(), header["bridge_secret"].clone());
-    v.insert("note_inventory".into(), inventory);
-    (serde_json::Value::Object(v), largest, chunks)
+    (begin, worst, chunks, stream, manifest)
 }
 
-/// The host's side of an import: the v1 payload it decrypted, as chunks of
-/// records (no inventory), and the manifest it declares at BEGIN.
-fn import_chunks(json: &[u8], budget: usize) -> (Vec<Vec<u8>>, usize, [u8; 32]) {
-    let payload: BackupPayload = serde_json::from_slice(json).unwrap();
-    let mut records: Vec<(u8, Vec<u8>)> = Vec::new();
-    records.push((
-        TAG_HEADER,
-        serde_json::to_vec(&serde_json::json!({
-            "v": 1, "bridge_secret": payload.bridge_secret, "masters": payload.masters.len(),
-        }))
-        .unwrap(),
-    ));
-    for m in &payload.masters {
-        records.push((
-            TAG_MASTER,
-            serde_json::to_vec(&MasterRecord {
-                slot: m.slot,
-                label: &m.label,
-                mode: m.mode,
-                derivation_version: m.derivation_version,
-                pubkey: &m.pubkey,
-                slots: m.connection_slots.len() as u8,
-            })
-            .unwrap(),
-        ));
-        for s in &m.connection_slots {
-            records.push((TAG_SLOT, serde_json::to_vec(s).unwrap()));
-        }
+struct Plenty;
+impl HeapRoom for Plenty {
+    fn room_for(&self, _: usize) -> bool {
+        true
     }
-    let mut chunks = Vec::new();
-    let mut hasher = Sha256::new();
-    let mut current = vec![0u8; CHUNK_HEADER];
-    for (tag, body) in &records {
-        let mut rec = vec![*tag];
-        rec.extend_from_slice(&(body.len() as u16).to_be_bytes());
-        rec.extend_from_slice(body);
-        hasher.update(&rec);
-        if current.len() > CHUNK_HEADER && current.len() - CHUNK_HEADER + rec.len() > budget {
-            chunks.push(std::mem::replace(&mut current, vec![0u8; CHUNK_HEADER]));
-        }
-        current.extend_from_slice(&rec);
-    }
-    chunks.push(current);
-    (chunks, records.len(), hasher.finalize().into())
 }
 
-/// The board's side of an import: each chunk arrives as its own frame
-/// payload (read_frame's allocation), its records are parsed one at a time
-/// and staged; at COMMIT the manifest is checked, every staged table
-/// sanitised and migrated, and the tables applied by move, the old ones kept
-/// for rollback until the last save.
-fn staged_import(engine: &mut [Vec<ConnectSlot>], chunks: &[Vec<u8>], records: usize, digest: [u8; 32]) {
-    let mut staged: Vec<(String, Vec<ConnectSlot>)> = Vec::new();
-    let mut bridge = String::new();
-    let mut hasher = Sha256::new();
-    let mut seen = 0;
-    for chunk in chunks {
-        let frame = chunk.clone();
-        for (tag, body) in records_of(&frame) {
-            hasher.update([tag]);
-            hasher.update((body.len() as u16).to_be_bytes());
-            hasher.update(body);
-            seen += 1;
-            match tag {
-                TAG_HEADER => {
-                    let h: HeaderIn = serde_json::from_slice(body).unwrap();
-                    assert_eq!(h.v, 1);
-                    staged.reserve_exact(h.masters as usize);
-                    bridge = h.bridge_secret;
-                }
-                TAG_MASTER => {
-                    let m: MasterIn = serde_json::from_slice(body).unwrap();
-                    let mut slots = Vec::new();
-                    slots.try_reserve_exact(m.slots as usize).expect("staging room");
-                    staged.push((m.pubkey, slots));
-                }
-                TAG_SLOT => {
-                    let mut slot: ConnectSlot = serde_json::from_slice(body).unwrap();
-                    sanitise_imported_slot(&mut slot).unwrap();
-                    staged.last_mut().unwrap().1.push(slot);
-                }
-                _ => panic!("unknown record"),
-            }
+/// Room for the first `n` asks only: the board running short part way.
+struct Until(std::cell::Cell<usize>);
+impl HeapRoom for Until {
+    fn room_for(&self, _: usize) -> bool {
+        let left = self.0.get();
+        self.0.set(left.saturating_sub(1));
+        left > 0
+    }
+}
+
+fn device_masters(n: usize) -> Vec<(u8, [u8; 32])> {
+    (0..n).map(|m| (m as u8, key(m as u8, 0xaa))).collect()
+}
+
+enum Ending {
+    /// Every chunk, then COMMIT, the shared checks, and the apply.
+    Apply,
+    /// Every chunk but the last, then COMMIT: refused 10.
+    Truncated,
+    /// The board runs out of room on its last ask: refused 11.
+    OutOfMemory(usize),
+}
+
+/// The board's side of an import: BEGIN, each chunk arriving as its own
+/// frame payload (read_frame's allocation, scrubbed and dropped once its
+/// records are staged), COMMIT, `plan_restore`, then the apply by move as
+/// `PolicyEngine::apply_backup_restore` does it, the old tables kept for
+/// rollback until the last save and each new one encoded as its record.
+fn board_import(engine: &mut [Vec<ConnectSlot>], stream: &[u8], manifest: Manifest, ending: &Ending) -> Option<ImportRefusal> {
+    let mut sessions: StreamSessions<()> = StreamSessions::new();
+    let out_of_memory;
+    let room: &dyn HeapRoom = match ending {
+        Ending::OutOfMemory(asks) => {
+            out_of_memory = Until(std::cell::Cell::new(*asks));
+            &out_of_memory
         }
+        _ => &Plenty,
+    };
+    let begin = encode_import_begin(&manifest).to_vec();
+    match sessions.begin_import(&begin, SESSION, room, 0) {
+        ImportReply::Ack(_) => {}
+        ImportReply::Refused(code) => return Some(code),
+        ImportReply::Unknown => panic!("BEGIN is never unknown"),
+    }
+    let chunks = chunk_ranges(stream, usize::from(IMPORT_BUDGET));
+    let send = if matches!(ending, Ending::Truncated) { chunks.len() - 1 } else { chunks.len() };
+    for (from, range) in &chunks[..send] {
+        let mut frame = encode_import_chunk(&SESSION, *from, &stream[range.clone()]);
+        let reply = sessions.import_chunk(&frame, room, 1);
+        frame.iter_mut().for_each(|b| *b = 0);
         drop(frame);
+        match reply {
+            ImportReply::Ack(_) => {}
+            ImportReply::Refused(code) => return Some(code),
+            ImportReply::Unknown => panic!("the session is live"),
+        }
     }
-    assert_eq!(seen, records);
-    assert_eq!(<[u8; 32]>::from(hasher.finalize()), digest, "COMMIT checks the manifest first");
-    for (_, slots) in &mut staged {
-        remove_ambiguous_pubkeys(slots);
-        migrate_client_grants(slots).unwrap();
-    }
+    let staged = match sessions.commit(&SESSION) {
+        CommitReply::Staged(staged) => staged,
+        CommitReply::Refused(code) => return Some(code),
+        CommitReply::Unknown => panic!("the session is live"),
+    };
+    let plan = match plan_restore(staged, &device_masters(engine.len())) {
+        Ok(plan) => plan,
+        Err(code) => return Some(code),
+    };
     // The hold would be here. Then apply by move.
     let mut rollback = Vec::new();
-    for (i, (_, slots)) in staged.into_iter().enumerate() {
-        rollback.push(std::mem::replace(&mut engine[i], slots));
+    for (device_slot, table) in plan.restores {
+        let i = usize::from(device_slot);
+        rollback.push(std::mem::replace(&mut engine[i], table));
         let record = pairing_record::encode(&engine[i], usize::MAX).ok().expect("encodes");
         drop(record);
     }
     drop(rollback);
-    drop(bridge);
+    None
+}
+
+/// How many times a whole import asks the board for room.
+fn room_asks(stream: &[u8], manifest: Manifest, tables: usize) -> usize {
+    struct Count(std::cell::Cell<usize>);
+    impl HeapRoom for Count {
+        fn room_for(&self, _: usize) -> bool {
+            self.0.set(self.0.get() + 1);
+            true
+        }
+    }
+    let count = Count(std::cell::Cell::new(0));
+    let mut sessions: StreamSessions<()> = StreamSessions::new();
+    let _ = sessions.begin_import(&encode_import_begin(&manifest), SESSION, &count, 0);
+    for (from, range) in chunk_ranges(stream, usize::from(IMPORT_BUDGET)) {
+        let _ = sessions.import_chunk(&encode_import_chunk(&SESSION, from, &stream[range]), &count, 1);
+    }
+    let _ = tables;
+    count.0.get()
 }
 
 // ---- the measurement ----
@@ -746,20 +558,15 @@ const CASES: &[Case] = &[
     Case { name: "max-cap 32 on one", per_master: &[32], make: max_slot },
 ];
 
-const BUDGETS: [usize; 2] = [4_096, 8_192];
-/// Import chunks: under the 4,096-byte UART receive ring (`board.rs`), and
-/// the export's budget for comparison.
-const IMPORT_BUDGETS: [usize; 2] = [3_072, 8_192];
-
 #[test]
 fn backup_heap_cost() {
     println!(
-        "{:<26} {:>4} {:>6} {:>6} {:>6} | {:>7} {:>7} | {:>7} {:>7} {:>7} | {:>5} {:>5} {:>3} | {:>6} {:>7} {:>7}",
+        "{:<26} {:>4} {:>6} {:>6} {:>6} | {:>7} {:>7} | {:>7} {:>7} {:>7} | {:>6} {:>6} {:>3} | {:>6} {:>7} {:>7} {:>7} {:>7}",
         "case", "apps", "held", "record", "v1JSON",
         "exp pk", "exp big",
         "imp emp", "imp ful", "imp big",
-        "4K pk", "8K pk", "chk",
-        "staged", "stg emp", "stg ful",
+        "begin", "chunk", "chk",
+        "staged", "stg emp", "stg ful", "refuse", "oom",
     );
     for case in CASES {
         let apps: usize = case.per_master.iter().map(|&n| n as usize).sum();
@@ -792,80 +599,64 @@ fn backup_heap_cost() {
         drop(empty);
         drop(full);
 
-        // The record stream: export, one chunk at a time.
+        // The record stream: the board's export, BEGIN then chunk by chunk.
         let board = Board::new(&live);
-        let mut export_peaks = Vec::new();
-        let mut chunk_count = 0;
-        for budget in BUDGETS {
-            let (chunks, cost) = measure(|| {
-                // The board's share only: the manifest pass, then one chunk
-                // at a time, each dropped once it is written.
-                let _ = board.manifest();
-                let mut from = Some(0);
-                let mut chunks = 0;
-                while let Some(f) = from {
-                    let (c, next) = board.chunk(f, budget);
-                    chunks += 1;
-                    drop(c);
-                    from = next;
-                }
-                chunks
-            });
-            export_peaks.push(cost.peak);
-            if budget == 8_192 {
-                chunk_count = chunks;
-            }
-        }
+        let (begin, chunk, chunk_count, stream, manifest) = board_export(&board);
         // And the host's reassembly is the v1 payload, value for value.
-        let (rebuilt, _, _) = walk_export(&board, 8_192);
-        assert_eq!(rebuilt, v1, "{}: the record stream rebuilds the v1 payload", case.name);
+        let rebuilt = assemble_export(&stream, &manifest).expect("the stream checks out");
+        assert_eq!(serde_json::to_value(&rebuilt).unwrap(), v1, "{}: the record stream rebuilds the v1 payload", case.name);
+        let largest_record = records(&stream).map(|r| r.unwrap().1.len() + 3).max().unwrap();
 
-        // The record stream: import, staged then applied.
-        let mut import_costs = Vec::new();
-        for budget in IMPORT_BUDGETS {
-            let (chunks, records, digest) = import_chunks(&wire, budget);
-            let mut empty: Vec<Vec<ConnectSlot>> = vec![Vec::new(); live.len()];
-            let ((), stage_empty) = measure(|| staged_import(&mut empty, &chunks, records, digest));
-            let mut today: Vec<Vec<ConnectSlot>> = vec![Vec::new(); live.len()];
-            current_import(&mut today, &wire);
-            for (a, b) in empty.iter().zip(&today) {
-                assert!(pairing_record::tables_identical(a, b), "{}: the same tables either way", case.name);
-            }
-            let mut full = live.clone();
-            let ((), stage_full) = measure(|| staged_import(&mut full, &chunks, records, digest));
-            import_costs.push((stage_empty, stage_full));
+        // The record stream: the board's import, staged then applied.
+        let payload: BackupPayload = serde_json::from_slice(&wire).unwrap();
+        let (import_records, import_manifest) = import_stream(&payload).unwrap();
+        let mut empty: Vec<Vec<ConnectSlot>> = vec![Vec::new(); live.len()];
+        let (refused, stage_empty) = measure(|| board_import(&mut empty, &import_records, import_manifest, &Ending::Apply));
+        assert_eq!(refused, None);
+        let mut today: Vec<Vec<ConnectSlot>> = vec![Vec::new(); live.len()];
+        current_import(&mut today, &wire);
+        for (a, b) in empty.iter().zip(&today) {
+            assert!(pairing_record::tables_identical(a, b), "{}: the same tables either way", case.name);
         }
-        let (stage_empty, stage_full) = import_costs[1];
-        let (small_empty, small_full) = import_costs[0];
+        let mut full = live.clone();
+        let (refused, stage_full) = measure(|| board_import(&mut full, &import_records, import_manifest, &Ending::Apply));
+        assert_eq!(refused, None);
 
-        // Staged tables alone: what COMMIT must find room for.
+        // A transfer cut short, and one the board runs out of room for on
+        // its last ask: refused, the tables untouched.
+        let mut untouched = live.clone();
+        let (refused, truncated) = measure(|| board_import(&mut untouched, &import_records, import_manifest, &Ending::Truncated));
+        assert_eq!(refused, Some(ImportRefusal::TransferIncomplete));
+        let asks = room_asks(&import_records, import_manifest, live.len());
+        let (refused, oom) = measure(|| board_import(&mut untouched, &import_records, import_manifest, &Ending::OutOfMemory(asks - 1)));
+        assert_eq!(refused, Some(ImportRefusal::LowMemory));
+        for (a, b) in untouched.iter().zip(&live) {
+            assert!(pairing_record::tables_identical(a, b), "{}: a refused import changed a table", case.name);
+        }
+
+        // Staged tables alone, as the stream stages them: what COMMIT must
+        // find room for.
         let (staged_only, staged_bytes) = held(|| {
-            let payload: BackupPayload = serde_json::from_slice(&wire).unwrap();
-            let mut out: Vec<Vec<ConnectSlot>> = Vec::new();
-            for m in payload.masters {
-                let mut t = Vec::with_capacity(m.connection_slots.len());
-                for mut s in m.connection_slots {
-                    sanitise_imported_slot(&mut s).unwrap();
-                    t.push(s);
-                }
-                out.push(t);
+            let mut stager = ImportStager::begin(import_manifest, &Plenty).unwrap();
+            for (from, range) in chunk_ranges(&import_records, usize::from(IMPORT_BUDGET)) {
+                stager.push_chunk(from, &import_records[range], &Plenty).unwrap();
             }
-            out
+            stager.finish().unwrap()
         });
         drop(staged_only);
 
         println!(
-            "{:<26} {:>4} {:>6} {:>6} {:>6} | {:>7} {:>7} | {:>7} {:>7} {:>7} | {:>5} {:>5} {:>3} | {:>6} {:>7} {:>7}",
+            "{:<26} {:>4} {:>6} {:>6} {:>6} | {:>7} {:>7} | {:>7} {:>7} {:>7} | {:>6} {:>6} {:>3} | {:>6} {:>7} {:>7} {:>7} {:>7}",
             case.name, apps, held_bytes, record_bytes, json.len(),
             export.peak, export.largest,
             import_empty.peak, import_full.peak, import_full.largest,
-            export_peaks[0], export_peaks[1], chunk_count,
-            staged_bytes, stage_empty.peak, stage_full.peak,
+            begin.peak, chunk.peak, chunk_count,
+            staged_bytes, stage_empty.peak, stage_full.peak, truncated.peak, oom.peak,
         );
         println!(
-            "{:<26} staged import, 8K chunks: largest single allocation {} B (onto empty) / {} B (over full); \
-             3K chunks: peak {} / {} B, largest {} B",
-            "", stage_empty.largest, stage_full.largest, small_empty.peak, small_full.peak, small_empty.largest,
+            "{:<26} streamed export: largest record {} B, chunk largest block {} B; \
+             streamed import largest block {} B (onto empty) / {} B (over full)",
+            "", largest_record, chunk.largest, stage_empty.largest, stage_full.largest,
         );
         println!(
             "{:<26} today's export up to the one-frame refusal (no frame copy): peak {} B, largest {} B",
@@ -875,23 +666,24 @@ fn backup_heap_cost() {
         // Ceilings. Today's export holds the JSON, its frame copy and a
         // clone of every table at once; the record stream holds one chunk.
         assert!(export.peak >= 2 * json.len(), "{}: export {} for {} B", case.name, export.peak, json.len());
-        for (i, budget) in BUDGETS.iter().enumerate() {
-            let largest_record = 3 + (0..board.records())
-                .map(|n| board.body_len(&board.item(n).unwrap()))
-                .max()
-                .unwrap();
-            // One chunk buffer, plus the record being written: its slot
-            // clone and the serialiser's transients, about twice its JSON.
-            let bound = CHUNK_HEADER + (*budget).max(largest_record) + FRAME_OVERHEAD + 2 * largest_record + 2048;
-            assert!(export_peaks[i] <= bound, "{}: chunked export {} over {bound}", case.name, export_peaks[i]);
-        }
+        // BEGIN: one scratch record, the redacted pass's copy of the slot
+        // being written, and the serialiser's transients.
+        assert!(begin.peak <= 4 * largest_record + 2048, "{}: BEGIN {} over its bound", case.name, begin.peak);
+        // A chunk: its buffer, plus the record being written (a slot clone
+        // and the serialiser's transients, about twice its JSON) in the
+        // scratch buffer, which the manifest pass before it also reused.
+        let budget = usize::from(EXPORT_BUDGET);
+        let bound = EXPORT_CHUNK_HEADER + budget.max(largest_record) + FRAME_OVERHEAD + 2 * largest_record + 2048;
+        assert!(chunk.peak <= bound, "{}: chunked export {} over {bound}", case.name, chunk.peak);
         // The staged import holds the new tables and one chunk at a time.
         // Over full tables the old ones move into the rollback list rather
         // than being cloned, so the peak is the same either way.
-        let bound = staged_bytes + 2 * (CHUNK_HEADER + 8_192 + FRAME_OVERHEAD) + record_bytes + 8 * 1024;
+        let bound = staged_bytes + 2 * (IMPORT_CHUNK_HEADER + usize::from(IMPORT_BUDGET) + FRAME_OVERHEAD) + record_bytes + 8 * 1024;
         assert!(stage_empty.peak <= bound, "{}: staged import {} over {bound}", case.name, stage_empty.peak);
         assert!(stage_full.peak <= bound, "{}: staged import over full {} over {bound}", case.name, stage_full.peak);
         assert!(stage_full.peak < import_full.peak, "{}: staging beats today's import", case.name);
-        assert!(small_full.peak <= stage_full.peak, "{}: smaller chunks never cost more", case.name);
+        // A refusal costs no more than the restore it refused.
+        assert!(truncated.peak <= stage_full.peak, "{}: refusal {} over the import", case.name, truncated.peak);
+        assert!(oom.peak <= stage_full.peak, "{}: low memory {} over the import", case.name, oom.peak);
     }
 }

@@ -30,6 +30,10 @@ pub mod validate;
 #[cfg(feature = "nip46")]
 pub mod backup;
 
+/// A backup as a stream of whole records over USB (frames 0x68 to 0x6E).
+#[cfg(feature = "nip46")]
+pub mod backup_stream;
+
 #[cfg(feature = "nip46")]
 pub mod nip46;
 

@@ -631,7 +631,12 @@ record (no snapshot, or a key listed twice) is still saved as JSON. No record
 is written while the pre-migration `master_N_conn` credential is on flash
 (`encode_for_storage`'s `record_allowed`): beside a present table the save
 removes it first, beside none it keeps it and writes JSON, and backup
-recovery writes `[]` rather than the empty record while it stays. Saves
+recovery writes `[]` rather than the empty record while it stays, and
+writes it in place only (`replace_blob_in_place`, #316): an erase-first write
+with the credential still on flash would leave a cut with no table beside it,
+and the next boot would rebuild its auto-approving default pairing. With no
+room beside the old table recovery returns false, the table is untouched and
+the restore refuses and rolls back. Saves
 encode straight from the slots: the output buffer is the encoder's only
 allocation, sized by a counting pass and reserved fallibly
 (`try_reserve_exact`); `validate_slot_table`'s working lists, the decoded

@@ -1590,6 +1590,18 @@ impl PolicyEngine {
     /// its key (absence could resurrect a pre-migration connection secret).
     /// If later backup replacement fails, this empty baseline remains safe.
     /// Only the USB backup path, after its physical hold, may call this method.
+    ///
+    /// The empty table is written in place only (`replace_blob_in_place`),
+    /// never erased first, whatever the key's own policy says: the credential
+    /// may still be on flash (its removal can fail), and a cut between an
+    /// erase and the write would leave the table absent beside it, so the
+    /// next boot would rebuild the credential's auto-approving default
+    /// pairing for a restore the owner was replacing. An empty table is a
+    /// few entries, so it fits beside the old one on any board that still
+    /// has room to run; where it does not, this returns false with the old
+    /// table untouched and the restore refuses (`backup.rs`, which rolls back
+    /// the masters already restored and answers a storage failure). In place
+    /// whether or not the credential went, to keep one path.
     pub fn recover_pairings_for_backup_restore(&mut self, nvs: &mut EspNvs<NvsDefault>, master_slot: u8) -> bool {
         if self.storage_ready(master_slot) { return true; }
         let key = slots_key(master_slot);
@@ -1597,7 +1609,7 @@ impl PolicyEngine {
         // `legacy_connection_absent`); `[]` beside it, as before the record.
         let record = pairing_record::empty_table();
         let empty: &[u8] = if clear_legacy_connection(nvs, master_slot) { &record } else { b"[]" };
-        let _ = nvs.replace_blob(&key, empty);
+        let _ = nvs.replace_blob_in_place(&key, empty);
         let mut verify = [0u8; 7];
         let verified = matches!(nvs.blob_len(&key), Ok(Some(len)) if len == empty.len())
             && matches!(nvs.get_blob(&key, &mut verify), Ok(Some(bytes)) if bytes == empty);

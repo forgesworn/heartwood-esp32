@@ -909,11 +909,13 @@ verified by the frozen test vector in `common/src/derive.rs`.
   Rust 1.88's `slice_as_chunks`). esp 1.95 drops the build-std feature the
   lx106 build needs, so the toolchain stays put.
 - Heavy builds and full test suites run on the M4 (workspace CLAUDE.md). Host
-  crates there need `--target aarch64-apple-darwin`; for firmware there,
-  esp-idf-sys's arm64 esp-clang libclang clashes with the x86_64 cargo, so move
-  `firmware/.embuild/espressif/tools/esp-clang/*/esp-clang/lib/libclang.*` aside
-  in the scratch copy. rsync keeps old mtimes: touch the sources after a branch
-  switch or cargo reuses stale binaries.
+  crates there need `--target aarch64-apple-darwin`. For firmware there, leave
+  `firmware/.embuild/espressif/tools/esp-clang/*/esp-clang/lib/libclang.*` in
+  place: on 2026-12-04 the M4's esp toolchain was arm64 and a fresh build
+  failed with it moved aside. Move it aside only if esp-idf-sys reports an
+  architecture clash with the cargo it runs under (an x86_64 esp toolchain
+  did). rsync keeps old mtimes: touch the sources after a branch switch or
+  cargo reuses stale binaries.
 
 ## Dependencies
 

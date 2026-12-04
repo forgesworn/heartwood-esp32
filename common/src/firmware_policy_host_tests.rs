@@ -2531,6 +2531,10 @@ fn engine_fill(room: usize, masters: u8) -> (Vec<usize>, Option<engine::SlotSave
 /// The backup export's JSON (frame 0x51) for typical pairings, `per_master`
 /// on each master, built from `exported_slots` as the firmware builds it.
 fn backup_export_len(per_master: &[usize]) -> usize {
+    backup_export_json(per_master).len()
+}
+
+fn backup_export_json(per_master: &[usize]) -> Vec<u8> {
     use heartwood_common::backup::{BackupMaster, BackupPayload, NoteInventory};
     let mut engine = PolicyEngine::new();
     for (m, &n) in per_master.iter().enumerate() {
@@ -2556,7 +2560,25 @@ fn backup_export_len(per_master: &[usize]) -> usize {
         note_inventory: Some(NoteInventory::Entries(Vec::new())),
         note_inventory_unreadable: 0,
     };
-    serde_json::to_vec(&payload).unwrap().len()
+    serde_json::to_vec(&payload).unwrap()
+}
+
+#[test]
+fn a_backup_past_sixteen_is_unreadable_to_the_cap_16_firmware() {
+    // Every exported slot carries its grant snapshot, so it is written in
+    // the extended (`g4`) shape, whose reader refuses an index at or past
+    // the cap while it parses. Firmware with the cap of 16 therefore fails
+    // to parse a backup holding any pairing at index 16 or more and answers
+    // refusal code 1 (`Malformed`), before its count check (code 3) is
+    // reached; this firmware reads it.
+    let json = backup_export_json(&[17]);
+    let v: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    let slots = v["masters"][0]["connection_slots"].as_array().unwrap();
+    assert_eq!(slots.len(), 17);
+    assert!(slots.iter().all(|s| s.get("g4").is_some()), "every exported slot is extended");
+    let read: heartwood_common::backup::BackupPayload = serde_json::from_slice(&json).unwrap();
+    assert!(!cap_16_reads(&read.masters[0].connection_slots));
+    assert!(read.masters[0].connection_slots.iter().any(|s| s.slot_index == 16));
 }
 
 #[test]

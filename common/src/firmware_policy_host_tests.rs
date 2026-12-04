@@ -3906,20 +3906,38 @@ enum Base {
     Entries(u8),
 }
 
-fn seed_registry(nvs: &mut EspNvs<NvsDefault>, base: Base) -> Vec<[u8; 32]> {
-    match base {
-        Base::NoCount => Vec::new(),
-        Base::Empty => {
-            nvs.backend.seed("pcnt", &[0]);
-            Vec::new()
-        }
-        Base::Entries(n) => {
-            for i in 0..n {
-                personas::add(nvs, 0, "nostr:persona:held", u32::from(i), Some("held"), &persona_key(i + 1), Drop).unwrap();
-            }
-            (0..n).map(|i| persona_key(i + 1)).collect()
-        }
+/// One registry entry in full, as `load_all` gives it back.
+type Entry = (u8, String, u32, Option<String>, [u8; 32]);
+
+fn full(loaded: &[personas::LoadedPersona]) -> Vec<Entry> {
+    loaded.iter().map(|p| (p.master_slot, p.purpose.clone(), p.index, p.name.clone(), p.pubkey)).collect()
+}
+
+/// The entries `seed_registry` makes for `base`: registered the ordinary
+/// way, varied in identity, purpose, index and label.
+fn held_entries(base: Base) -> Vec<Entry> {
+    let n = match base {
+        Base::NoCount | Base::Empty => 0,
+        Base::Entries(n) => n,
+    };
+    (0..n)
+        .map(|i| (i % 2, format!("nostr:persona:held-{i}"), u32::from(i) * 3, (i % 3 != 0).then(|| format!("held {i}")), persona_key(i + 1)))
+        .collect()
+}
+
+fn added_entries(additions: &[(u8, StagedPersona)]) -> Vec<Entry> {
+    additions.iter().map(|(m, p)| (*m, p.purpose.clone(), p.index, p.name.clone(), p.pubkey)).collect()
+}
+
+fn seed_registry(nvs: &mut EspNvs<NvsDefault>, base: Base) -> Vec<Entry> {
+    if let Base::Empty = base {
+        nvs.backend.seed("pcnt", &[0]);
     }
+    let held = held_entries(base);
+    for (m, purpose, index, name, key) in &held {
+        personas::add(nvs, *m, purpose, *index, name.as_deref(), key, Drop).unwrap();
+    }
+    held
 }
 
 /// A boot: power back, the write blocks cleared, the registry's boot chain
@@ -3934,8 +3952,36 @@ fn boot_registry(nvs: &mut EspNvs<NvsDefault>) -> Vec<personas::LoadedPersona> {
     personas::load_all(nvs)
 }
 
-/// Nothing stored past the count: no chunk key wholly past it, and the
-/// chunk the count ends inside holds no more than its share.
+/// A boot as the firmware runs it over a damaged registry: every step that
+/// fails is logged and the boot goes on (main.rs: the recovery steps' own
+/// failures, then the best-effort trim).
+fn boot_tolerant(nvs: &mut EspNvs<NvsDefault>) -> Vec<personas::LoadedPersona> {
+    nvs.backend.restore_power();
+    restart();
+    let _ = personas::migrate_if_needed(nvs);
+    let _ = personas::resume_pending_removal(nvs);
+    let _ = personas::reconcile_count(nvs);
+    let _ = personas::trim_past_count(nvs);
+    personas::load_all(nvs)
+}
+
+/// The chunk the count ends inside holds no more than its share. Chunks
+/// wholly past the count may stay (a cut restore's): they are never loaded,
+/// and `add` or a restore starts them afresh.
+fn count_chunk_clean(nvs: &EspNvs<NvsDefault>, count: usize) -> bool {
+    use heartwood_common::persona_pack::CHUNK_CAPACITY;
+    let kept = count % CHUNK_CAPACITY;
+    if kept == 0 {
+        return true;
+    }
+    match nvs.backend.get(&format!("pc{}", count / CHUNK_CAPACITY)) {
+        None => true,
+        Some(bytes) => heartwood_common::persona_pack::decode_chunk(&bytes).is_some_and(|e| e.len() <= kept),
+    }
+}
+
+/// Nothing stored past the count at all: what a rollback that ran whole
+/// leaves (it clears the chunks it wrote).
 fn nothing_past_the_count(nvs: &EspNvs<NvsDefault>, count: usize) -> bool {
     (0..heartwood_common::persona_pack::MAX_CHUNKS).all(|c| {
         let start = usize::from(c) * heartwood_common::persona_pack::CHUNK_CAPACITY;
@@ -3958,13 +4004,23 @@ fn apply_tables(
     }
 }
 
+/// After the boots a test ran, the registry still takes an ordinary add and
+/// loads it after what it held: a chunk left wholly past the count is never
+/// in the way.
+fn adds_after(nvs: &mut EspNvs<NvsDefault>, expected: &[Entry], why: &str) {
+    personas::add(nvs, 1, "nostr:persona:later", 7, Some("later"), &persona_key(0xf0), Drop).unwrap();
+    let mut want = expected.to_vec();
+    want.push((1, "nostr:persona:later".into(), 7, Some("later".into()), persona_key(0xf0)));
+    assert_eq!(full(&boot_registry(nvs)), want, "{why}: an add after it");
+}
+
 /// The owner's decision 2, swept: a cut after every write of a restore that
 /// adds personas across three identities and replaces their tables, from
 /// each starting registry (none, empty, and one whose additions cross into
 /// the next chunk), then a boot. Each identity's registry is wholly old or
-/// wholly new (they commit together), each table old or new, nothing is
-/// left past the count, and an outcome that says the count went back means
-/// the registry is old.
+/// wholly new (they commit together, compared entry by entry in full), each
+/// table old or new, the count's chunk clean, and an outcome that says the
+/// count went back means the registry is old.
 #[test]
 fn a_cut_anywhere_in_a_persona_restore_leaves_the_registry_and_tables_old_or_new() {
     let order = [2u8, 0, 1, 0, 2];
@@ -3982,20 +4038,15 @@ fn a_cut_anywhere_in_a_persona_restore_leaves_the_registry_and_tables_old_or_new
             }
             nvs.backend.cut_after_writes(cut);
             let outcome = personas::restore_with(&mut nvs, &additions, apply_tables(&mut engine, plan));
-            let loaded = boot_registry(&mut nvs);
-            let keys: Vec<[u8; 32]> = loaded.iter().map(|p| p.pubkey).collect();
-            let mut new_keys = held.clone();
-            new_keys.extend(additions.iter().map(|(_, p)| p.pubkey));
-            let is_old = keys == held;
-            let is_new = keys == new_keys;
-            assert!(is_old || is_new, "{base:?} cut {cut}: registry neither old nor new: {} entries", keys.len());
-            assert!(nothing_past_the_count(&nvs, keys.len()), "{base:?} cut {cut}: leftovers past the count");
+            let got = full(&boot_registry(&mut nvs));
+            let mut new_entries = held.clone();
+            new_entries.extend(added_entries(&additions));
+            let is_old = got == held;
+            let is_new = got == new_entries;
+            assert!(is_old || is_new, "{base:?} cut {cut}: registry neither old nor new: {got:?}");
+            assert!(count_chunk_clean(&nvs, got.len()), "{base:?} cut {cut}: entries past the count in its chunk");
             if is_new {
                 committed_at.get_or_insert(cut);
-                // Every restored entry as the backup carried it, on its identity.
-                for ((m, want), got) in additions.iter().zip(&loaded[held.len()..]) {
-                    assert_eq!((got.master_slot, &got.purpose, got.index, &got.name), (*m, &want.purpose, want.index, &want.name));
-                }
             }
             match &outcome {
                 RegistryRestore::Applied(_) => {
@@ -4021,6 +4072,8 @@ fn a_cut_anywhere_in_a_persona_restore_leaves_the_registry_and_tables_old_or_new
                     assert!(is_new, "{base:?} cut {cut}, master {m}: a table landed before the registry");
                 }
             }
+            let now = if is_new { new_entries } else { held };
+            adds_after(&mut nvs, &now, &format!("{base:?} cut {cut}"));
         }
         assert!(committed_at.is_some() && applied_at.is_some(), "{base:?}: the sweep never reached the end");
         assert!(committed_at <= applied_at);
@@ -4028,8 +4081,8 @@ fn a_cut_anywhere_in_a_persona_restore_leaves_the_registry_and_tables_old_or_new
 }
 
 /// The slot apply fails (a table that will not save): the registry count is
-/// put back and the unused entries trimmed, the tables are rolled back, and
-/// the answer is the table's StorageFailed with the registry clean.
+/// put back and what the restore wrote cleared, the tables are rolled back,
+/// and the answer is the table's StorageFailed with the registry clean.
 #[test]
 fn a_failed_slot_apply_puts_the_registry_back() {
     for base in [Base::NoCount, Base::Entries(14)] {
@@ -4040,10 +4093,9 @@ fn a_failed_slot_apply_puts_the_registry_back() {
         nvs.backend.fail_once(NvsOp::SetBlob, "connslots_1", FaultKind::WriteFailBeforeCommit);
         let outcome = personas::restore_with(&mut nvs, &additions, apply_tables(&mut engine, plan));
         assert_eq!(outcome, RegistryRestore::ThenFailed { value: BackupApply::StorageFailed, clean: true }, "{base:?}");
-        // Already trimmed, before any boot.
+        // Cleared already, before any boot.
         assert!(nothing_past_the_count(&nvs, held.len()), "{base:?}");
-        let loaded = boot_registry(&mut nvs);
-        assert_eq!(loaded.iter().map(|p| p.pubkey).collect::<Vec<_>>(), held, "{base:?}");
+        assert_eq!(full(&boot_registry(&mut nvs)), held, "{base:?}");
         let reloaded = reload_three(&mut nvs);
         for m in 0..3u8 {
             assert!(tables_identical(reloaded.list_slots(m), &old_tables[usize::from(m)]), "{base:?} master {m}");
@@ -4051,12 +4103,56 @@ fn a_failed_slot_apply_puts_the_registry_back() {
     }
 }
 
+/// A double fault (review item 10): the slot apply fails and the tables'
+/// own rollback cannot be verified (`StorageFault`). A restored table may be
+/// the one on flash, bound to the restored personas, so the registry is
+/// kept new rather than reverted: an extra persona grants nothing, a
+/// pairing bound to a missing one is deaf. A plain failure still reverts.
+#[test]
+fn a_double_fault_keeps_the_restored_personas() {
+    for base in [Base::NoCount, Base::Entries(14)] {
+        let (mut nvs, _engine, _) = three_saved_tables(1);
+        let held = seed_registry(&mut nvs, base);
+        let additions = persona_additions(&[0, 1, 2]);
+        let outcome = personas::restore_with(&mut nvs, &additions, |_| Err::<(), _>(BackupApply::StorageFault));
+        assert_eq!(outcome, RegistryRestore::ThenFailed { value: BackupApply::StorageFault, clean: false }, "{base:?}");
+        let mut new_entries = held.clone();
+        new_entries.extend(added_entries(&additions));
+        assert_eq!(full(&boot_registry(&mut nvs)), new_entries, "{base:?}: kept");
+
+        let (mut nvs, _engine, _) = three_saved_tables(1);
+        let held = seed_registry(&mut nvs, base);
+        let outcome = personas::restore_with(&mut nvs, &additions, |_| Err::<(), _>(BackupApply::StorageFailed));
+        assert_eq!(outcome, RegistryRestore::ThenFailed { value: BackupApply::StorageFailed, clean: true }, "{base:?}");
+        assert_eq!(full(&boot_registry(&mut nvs)), held, "{base:?}: reverted");
+    }
+    // The real double fault, from the apply: a cut between master 0's new
+    // table and its rollback. Whenever the apply answers StorageFault the
+    // registry it committed is still there after power returns.
+    let mut saw_fault = false;
+    for cut in 1..=16 {
+        let (mut nvs, mut engine, _) = three_saved_tables(2);
+        let held = seed_registry(&mut nvs, Base::Entries(3));
+        let additions = persona_additions(&[0, 1]);
+        let plan = restore_plan(&[3, 3, 3], &[0, 1, 2]);
+        nvs.backend.cut_after_writes(cut);
+        let outcome = personas::restore_with(&mut nvs, &additions, apply_tables(&mut engine, plan));
+        if let RegistryRestore::ThenFailed { value: BackupApply::StorageFault, .. } = outcome {
+            saw_fault = true;
+            let mut new_entries = held.clone();
+            new_entries.extend(added_entries(&additions));
+            assert_eq!(full(&boot_registry(&mut nvs)), new_entries, "cut {cut}");
+        }
+    }
+    assert!(saw_fault, "some cut lands between a table's save and its rollback");
+}
+
 /// The rollback swept: the slot apply fails (a table that will not save),
 /// and the power goes after every write from there on, so cuts land inside
 /// the tables' rollback, the count's return (`put_count_back`) and its
-/// trim. After a boot the registry is wholly old or wholly new, nothing is
-/// left past the count, and an answer that says the count went back means
-/// it did.
+/// clear. After a boot the registry is wholly old or wholly new, compared in
+/// full, the count's chunk is clean, and an answer that says the count went
+/// back means it did.
 #[test]
 fn a_cut_anywhere_in_the_rollback_leaves_the_registry_old_or_new() {
     for base in [Base::NoCount, Base::Empty, Base::Entries(3), Base::Entries(14)] {
@@ -4069,13 +4165,12 @@ fn a_cut_anywhere_in_the_rollback_leaves_the_registry_old_or_new() {
             nvs.backend.fail_once(NvsOp::SetBlob, "connslots_1", FaultKind::WriteFailBeforeCommit);
             nvs.backend.cut_after_writes(cut);
             let outcome = personas::restore_with(&mut nvs, &additions, apply_tables(&mut engine, plan));
-            let loaded = boot_registry(&mut nvs);
-            let keys: Vec<[u8; 32]> = loaded.iter().map(|p| p.pubkey).collect();
-            let mut new_keys = held.clone();
-            new_keys.extend(additions.iter().map(|(_, p)| p.pubkey));
-            let (is_old, is_new) = (keys == held, keys == new_keys);
+            let got = full(&boot_registry(&mut nvs));
+            let mut new_entries = held.clone();
+            new_entries.extend(added_entries(&additions));
+            let (is_old, is_new) = (got == held, got == new_entries);
             assert!(is_old || is_new, "{base:?} cut {cut}: registry neither old nor new");
-            assert!(nothing_past_the_count(&nvs, keys.len()), "{base:?} cut {cut}: leftovers past the count");
+            assert!(count_chunk_clean(&nvs, got.len()), "{base:?} cut {cut}: entries past the count in its chunk");
             assert!(!matches!(outcome, RegistryRestore::Applied(_)), "{base:?} cut {cut}: a failed apply answered applied");
             if matches!(outcome, RegistryRestore::ThenFailed { clean: true, .. } | RegistryRestore::RegistryFailed { clean: true }) {
                 assert!(is_old, "{base:?} cut {cut}: said the count went back, but the registry is new");
@@ -4087,6 +4182,8 @@ fn a_cut_anywhere_in_the_rollback_leaves_the_registry_old_or_new() {
                     assert!(tables_identical(reloaded.list_slots(m), &old_tables[usize::from(m)]), "{base:?} cut {cut} master {m}");
                 }
             }
+            let now = if is_new { new_entries } else { held };
+            adds_after(&mut nvs, &now, &format!("{base:?} cut {cut}"));
         }
         assert!(clean_at.is_some(), "{base:?}: the sweep never reached a whole rollback");
     }
@@ -4094,11 +4191,13 @@ fn a_cut_anywhere_in_the_rollback_leaves_the_registry_old_or_new() {
 
 /// The boot trim swept: a restore cut after its chunks and before its count
 /// leaves entries past the count; the next boot's trim is itself cut after
-/// every write, then a second boot. The registry stays old throughout and
-/// the second boot leaves nothing past the count.
+/// every write, then a second boot. The registry stays old, in full,
+/// throughout, the count's chunk is clean after the second boot, and an
+/// ordinary add then lands after the held entries.
 #[test]
 fn a_cut_anywhere_in_the_boot_trim_leaves_the_registry_old() {
     for base in [Base::NoCount, Base::Empty, Base::Entries(3), Base::Entries(14)] {
+        let additions = persona_additions(&[0, 1, 2, 0, 1, 2, 0]);
         // The restore cut that leaves the most behind: every chunk written,
         // the count not.
         let mut leftovers = None;
@@ -4106,19 +4205,16 @@ fn a_cut_anywhere_in_the_boot_trim_leaves_the_registry_old() {
             let (mut nvs, _engine, _) = three_saved_tables(1);
             let held = seed_registry(&mut nvs, base);
             nvs.backend.cut_after_writes(cut);
-            let additions = persona_additions(&[0, 1, 2, 0, 1, 2, 0]);
             let outcome = personas::restore_with(&mut nvs, &additions, |_| Ok::<_, ()>(()));
             if matches!(outcome, RegistryRestore::RegistryFailed { .. }) && !nothing_past_the_count(&nvs, held.len()) {
                 leftovers = Some(cut);
             }
         }
         let leftovers = leftovers.unwrap_or_else(|| panic!("{base:?}: no cut leaves entries past the count"));
-        let mut trimmed_whole = false;
         for trim_cut in 0..=10 {
             let (mut nvs, _engine, _) = three_saved_tables(1);
             let held = seed_registry(&mut nvs, base);
             nvs.backend.cut_after_writes(leftovers);
-            let additions = persona_additions(&[0, 1, 2, 0, 1, 2, 0]);
             let _ = personas::restore_with(&mut nvs, &additions, |_| Ok::<_, ()>(()));
             // A boot whose trim loses power after `trim_cut` writes.
             nvs.backend.restore_power();
@@ -4127,18 +4223,63 @@ fn a_cut_anywhere_in_the_boot_trim_leaves_the_registry_old() {
             personas::migrate_if_needed(&mut nvs).unwrap();
             personas::resume_pending_removal(&mut nvs).unwrap();
             personas::reconcile_count(&mut nvs).unwrap();
-            let trim = personas::trim_past_count(&mut nvs);
-            let during: Vec<[u8; 32]> = personas::load_all(&mut nvs).iter().map(|p| p.pubkey).collect();
-            assert_eq!(during, held, "{base:?} trim cut {trim_cut}: the trim changed what loads");
-            if trim.is_ok() && nothing_past_the_count(&nvs, held.len()) {
-                trimmed_whole = true;
-            }
-            let after: Vec<[u8; 32]> = boot_registry(&mut nvs).iter().map(|p| p.pubkey).collect();
-            assert_eq!(after, held, "{base:?} trim cut {trim_cut}: registry not old after the second boot");
-            assert!(nothing_past_the_count(&nvs, held.len()), "{base:?} trim cut {trim_cut}: leftovers after the second boot");
+            let _ = personas::trim_past_count(&mut nvs);
+            assert_eq!(full(&personas::load_all(&nvs)), held, "{base:?} trim cut {trim_cut}: the trim changed what loads");
+            assert_eq!(full(&boot_registry(&mut nvs)), held, "{base:?} trim cut {trim_cut}: registry not old after the second boot");
+            assert!(count_chunk_clean(&nvs, held.len()), "{base:?} trim cut {trim_cut}: entries past the count in its chunk");
+            adds_after(&mut nvs, &held, &format!("{base:?} trim cut {trim_cut}"));
         }
-        assert!(trimmed_whole, "{base:?}: no trim ran whole");
     }
+}
+
+/// Review item 1, chain one: a cut inside an erase-first rewrite of `pcnt`
+/// (reconcile's or add's `write_packed_count`) leaves no count over entries
+/// registered the ordinary way. Boot after boot, the trim leaves every chunk
+/// exactly as it was, so a raw NVS dump can still recover them.
+#[test]
+fn the_boot_trim_leaves_chunks_alone_when_the_count_is_missing() {
+    let (mut nvs, _engine, _) = three_saved_tables(1);
+    seed_registry(&mut nvs, Base::Entries(personas::MAX_PERSONAS - 2));
+    let before: Vec<Option<Vec<u8>>> = (0..4).map(|c| nvs.backend.get(&format!("pc{c}"))).collect();
+    assert!(before.iter().take(2).all(Option::is_some), "more than one chunk");
+    // The count erased and never rewritten.
+    nvs.remove("pcnt").unwrap();
+    for boot in 0..3 {
+        let _ = boot_tolerant(&mut nvs);
+        personas::trim_past_count(&mut nvs).unwrap();
+        let now: Vec<Option<Vec<u8>>> = (0..4).map(|c| nvs.backend.get(&format!("pc{c}"))).collect();
+        assert_eq!(now, before, "boot {boot}: a chunk changed with no count");
+    }
+}
+
+/// Review item 1, chain two: a damaged `pc0` makes `reconcile_count` fall
+/// to 0; the chunks after it, registered the ordinary way, are left exactly
+/// as they were across repeated boots.
+#[test]
+fn the_boot_trim_leaves_intact_chunks_past_a_damaged_one() {
+    let (mut nvs, _engine, _) = three_saved_tables(1);
+    seed_registry(&mut nvs, Base::Entries(personas::MAX_PERSONAS));
+    let before: Vec<Option<Vec<u8>>> = (1..4).map(|c| nvs.backend.get(&format!("pc{c}"))).collect();
+    assert!(before[0].is_some(), "an intact chunk past pc0");
+    nvs.backend.seed("pc0", &[0xff, 0x00, 0x13]);
+    for boot in 0..3 {
+        let loaded = boot_tolerant(&mut nvs);
+        assert!(loaded.is_empty(), "boot {boot}: the count fell to 0");
+        let now: Vec<Option<Vec<u8>>> = (1..4).map(|c| nvs.backend.get(&format!("pc{c}"))).collect();
+        assert_eq!(now, before, "boot {boot}: an intact chunk past the damaged one changed");
+    }
+}
+
+/// Personas alone: the registry commits and `then` writes nothing.
+#[test]
+fn a_restore_of_personas_alone_writes_no_table() {
+    let (mut nvs, _engine, _) = three_saved_tables(1);
+    let additions = persona_additions(&[1, 1]);
+    nvs.backend.take_log();
+    let outcome = personas::restore_with(&mut nvs, &additions, |_| Ok::<_, ()>(()));
+    assert_eq!(outcome, RegistryRestore::Applied(()));
+    assert!(nvs.backend.take_log().iter().all(|(k, op)| *op != NvsOp::SetBlob || k.starts_with("pc")));
+    assert_eq!(full(&boot_registry(&mut nvs)), added_entries(&additions));
 }
 
 /// A chunk write that fails, or a count write that fails though its bytes
@@ -4163,28 +4304,13 @@ fn a_failed_registry_write_stops_before_the_tables() {
         });
         assert!(!ran, "{key}: the tables were written after a failed registry write");
         assert_eq!(outcome, RegistryRestore::RegistryFailed { clean: true }, "{key} {kind:?}");
-        let loaded = boot_registry(&mut nvs);
-        assert_eq!(loaded.iter().map(|p| p.pubkey).collect::<Vec<_>>(), held, "{key}");
+        assert_eq!(full(&boot_registry(&mut nvs)), held, "{key}");
         assert!(nothing_past_the_count(&nvs, held.len()), "{key}");
         let reloaded = reload_three(&mut nvs);
         for m in 0..3u8 {
             assert!(tables_identical(reloaded.list_slots(m), &old_tables[usize::from(m)]), "{key} master {m}");
         }
     }
-}
-
-/// Personas alone: the registry commits and `then` writes nothing.
-#[test]
-fn a_restore_of_personas_alone_writes_no_table() {
-    let (mut nvs, _engine, _) = three_saved_tables(1);
-    let additions = persona_additions(&[1, 1]);
-    nvs.backend.take_log();
-    let outcome = personas::restore_with(&mut nvs, &additions, |_| Ok::<_, ()>(()));
-    assert_eq!(outcome, RegistryRestore::Applied(()));
-    assert!(nvs.backend.take_log().iter().all(|(k, op)| *op != NvsOp::SetBlob || k.starts_with("pc")));
-    let loaded = boot_registry(&mut nvs);
-    assert_eq!(loaded.len(), 2);
-    assert!(loaded.iter().all(|p| p.master_slot == 1));
 }
 
 /// The pre-card check: the registry's cap, and the flash with the hot floor
@@ -4220,10 +4346,11 @@ fn the_restore_room_check_counts_the_cap_and_the_tables_floor() {
     assert!(personas::restore_room(&nvs, &additions, 0).is_err());
 }
 
-/// The boot-time trim: chunks with no count, entries past the count, and
-/// nothing under a journal or over a legacy registry.
+/// The boot-time trim: only the chunk the count ends inside is cut back;
+/// nothing with no count, nothing wholly past the count, nothing under a
+/// legacy registry.
 #[test]
-fn the_trim_clears_only_what_lies_past_the_count() {
+fn the_trim_cuts_back_only_the_chunk_the_count_ends_inside() {
     let stray = heartwood_common::persona_pack::encode_chunk(&[heartwood_common::persona_pack::PackedPersona {
         master_slot: 0,
         index: 0,
@@ -4232,22 +4359,30 @@ fn the_trim_clears_only_what_lies_past_the_count() {
         name: None,
     }])
     .unwrap();
-    // No count at all: every chunk goes.
+    // No count at all: nothing is touched.
     let mut nvs = EspNvs::new();
     nvs.backend.seed("pc0", &stray);
     nvs.backend.seed("pc2", &stray);
     personas::trim_past_count(&mut nvs).unwrap();
-    assert!(!nvs.backend.contains("pc0") && !nvs.backend.contains("pc2"));
+    assert!(nvs.backend.contains("pc0") && nvs.backend.contains("pc2"));
     // A count inside chunk 0 with more entries stored: cut to the count;
-    // chunk 1 wholly past it: removed.
+    // chunk 1, wholly past it, stays.
     let mut nvs = EspNvs::new();
-    seed_registry(&mut nvs, Base::Entries(5));
+    let held = seed_registry(&mut nvs, Base::Entries(5));
     nvs.backend.seed("pcnt", &[3]);
     nvs.backend.seed("pc1", &stray);
     personas::trim_past_count(&mut nvs).unwrap();
-    assert!(nothing_past_the_count(&nvs, 3));
-    assert_eq!(personas::load_all(&nvs).len(), 3);
+    assert!(count_chunk_clean(&nvs, 3));
+    assert_eq!(nvs.backend.get("pc1"), Some(stray.clone()));
+    assert_eq!(full(&personas::load_all(&nvs)), held[..3].to_vec());
     // Idempotent.
+    nvs.backend.take_log();
+    personas::trim_past_count(&mut nvs).unwrap();
+    assert!(nvs.backend.take_log().iter().all(|(_, op)| *op != NvsOp::SetBlob && *op != NvsOp::Remove));
+    // A count on a chunk boundary: nothing to cut.
+    let mut nvs = EspNvs::new();
+    seed_registry(&mut nvs, Base::Entries(16));
+    nvs.backend.seed("pc1", &stray);
     nvs.backend.take_log();
     personas::trim_past_count(&mut nvs).unwrap();
     assert!(nvs.backend.take_log().iter().all(|(_, op)| *op != NvsOp::SetBlob && *op != NvsOp::Remove));

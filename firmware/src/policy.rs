@@ -259,6 +259,14 @@ pub enum BackupApply {
     StorageFault,
 }
 
+/// A failed apply put every table back unless its rollback failed too
+/// (`StorageFault`): then a restore keeps the personas it registered.
+impl crate::personas::TableRollback for BackupApply {
+    fn rolled_back(&self) -> bool {
+        !matches!(self, BackupApply::StorageFault)
+    }
+}
+
 /// Per-client session state, RAM only: which persona the client has
 /// switched in (`heartwood_switch`), and how recently it was heard from.
 /// Nothing else: approvals live on the slot and in the engine's own tables,

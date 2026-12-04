@@ -806,16 +806,32 @@ fn restore_staged(
             }
             match policy_engine.apply_backup_restore(nvs, tables) {
                 BackupApply::Applied => Ok(()),
-                BackupApply::StorageFailed => Err(true),
-                BackupApply::StorageFault => Err(false),
+                failed => Err(failed),
             }
         });
-        // `verified`: the board is as it was before the hold.
-        let failed = match outcome {
-            crate::personas::RegistryRestore::Applied(()) => None,
-            crate::personas::RegistryRestore::RegistryFailed { clean } => Some(clean),
-            crate::personas::RegistryRestore::ThenFailed { value, clean } => Some(value && clean),
+        // `verified`: the board is as it was before the hold. A double fault
+        // (the tables' rollback failed too) keeps the registry new on flash
+        // (`personas::TableRollback`), so it is served now as well.
+        let (failed, registry_new) = match outcome {
+            crate::personas::RegistryRestore::Applied(()) => (None, true),
+            crate::personas::RegistryRestore::RegistryFailed { clean } => (Some(clean), false),
+            crate::personas::RegistryRestore::ThenFailed { value: BackupApply::StorageFault, .. } => (Some(false), true),
+            crate::personas::RegistryRestore::ThenFailed { value, clean } => {
+                (Some(value == BackupApply::StorageFailed && clean), false)
+            }
         };
+        if registry_new {
+            // Served from now on: into RAM only once flash holds them, so
+            // the relay loop's next re-subscribe adds them to its `#p` filter.
+            // The places were reserved before the card.
+            loaded_personas.extend(additions.into_iter().map(|(master_slot, p)| LoadedPersona {
+                master_slot,
+                purpose: p.purpose,
+                index: p.index,
+                name: p.name,
+                pubkey: p.pubkey,
+            }));
+        }
         if let Some(verified) = failed {
             crate::oled::show_error(display, if verified { "Restore failed\nStorage error" } else { "Storage fault\nUse USB recovery" });
             // Long enough to read: it flashed past before Sapwood repainted.
@@ -824,15 +840,6 @@ fn restore_staged(
             protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &code.response());
             return;
         }
-        // Served from now on: into RAM only once flash holds them, so the
-        // relay loop's next re-subscribe adds them to its `#p` filter.
-        loaded_personas.extend(additions.into_iter().map(|(master_slot, p)| LoadedPersona {
-            master_slot,
-            purpose: p.purpose,
-            index: p.index,
-            name: p.name,
-            pubkey: p.pubkey,
-        }));
     } else {
         drop(restores);
     }

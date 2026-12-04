@@ -994,8 +994,14 @@ credential is on flash. Beside a present table a save removes it first;
 beside no table (the first save of a pairing rebuilt from it) the save keeps
 it and writes JSON, as before the record, since removing it first would lose
 both the pairing and the credential if the write failed; backup recovery
-writes `[]` rather than the empty record while it stays. The boot migration
-does not run while it cannot be removed.
+writes `[]` rather than the empty record while it stays, and writes it in
+place only, never erased first: a power cut between an erase and the write
+would leave no table beside the credential, and the next boot would rebuild
+its auto-approving default pairing for a restore the owner was replacing.
+With no room for the empty table beside the old one, recovery fails with the
+old table untouched and the restore refuses, rolling back any identity
+already restored (#316). The boot migration does not run while it cannot be
+removed.
 
 Downgrade to 0.18.0-beta.13 or later (`ce6bf30` on): that firmware reads a
 record as a present table it cannot parse, so it quarantines that identity:

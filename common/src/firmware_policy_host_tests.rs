@@ -2786,6 +2786,115 @@ fn backup_recovery_writes_a_record_only_once_the_credential_is_gone() {
     }
 }
 
+/// A boot of master 0 must never rebuild the pre-migration credential's
+/// default pairing (label `default`, built from `master_0_conn`, auto-approving)
+/// for a table that was being emptied or rewritten.
+fn assert_no_default_pairing(engine: &PolicyEngine, when: &str) {
+    let legacy = crate::policy::key_of(&secret_hex(0x5E));
+    for slot in engine.list_slots(0) {
+        assert!(slot.label != "default", "{when}: a default pairing was synthesised");
+        assert!(!(slot.secret == legacy && slot.auto_approve), "{when}: the credential's pairing came back");
+    }
+}
+
+/// A table that does not decode, as large as a few pairings are, so erasing it
+/// frees room for the credential's default pairing to be saved again.
+fn damaged_table() -> Vec<u8> {
+    vec![0xAB; 3000]
+}
+
+/// A quarantined table beside the pre-migration credential, as backup
+/// recovery finds it, on a partition with `headroom` entries free (`None`:
+/// unlimited). `remove_fails` makes the credential's removal fail, the one
+/// way it is still on flash when the empty table is written.
+fn quarantined_beside_the_credential(headroom: Option<usize>, remove_fails: bool) -> (EspNvs<NvsDefault>, PolicyEngine) {
+    let mut nvs = EspNvs::new();
+    nvs.backend.seed(CONNSLOTS_0, &damaged_table());
+    nvs.backend.seed(MASTER_0_CONN, &legacy_secret_bytes(0x5E));
+    let engine = PolicyEngine::load_from_nvs(&mut nvs, 1);
+    assert!(!engine.storage_ready(0));
+    if let Some(headroom) = headroom {
+        nvs.backend.limit_headroom(headroom);
+    }
+    if remove_fails {
+        nvs.backend.fail_once(NvsOp::Remove, MASTER_0_CONN, FaultKind::RemoveFail);
+    }
+    (nvs, engine)
+}
+
+#[test]
+fn a_cut_anywhere_in_backup_recovery_never_brings_back_the_legacy_pairing() {
+    use heartwood_common::nvs_budget::blob_entries;
+    // Room for the empty table beside the old one, one entry short of it, and
+    // none at all (where an erase-first rewrite was the only way in).
+    let need = blob_entries(pairing_record::empty_table().len().max(2));
+    for headroom in [None, Some(0), Some(need - 1), Some(need), Some(need + 20)] {
+        for remove_fails in [true, false] {
+            for cut in 0..=6 {
+                let when = format!("headroom {headroom:?}, remove fails {remove_fails}, cut {cut}");
+                let (mut nvs, mut engine) = quarantined_beside_the_credential(headroom, remove_fails);
+                nvs.backend.cut_after_writes(cut);
+                let recovered = engine.recover_pairings_for_backup_restore(&mut nvs, 0);
+                nvs.backend.restore_power();
+                restart();
+                for boot in 0..2 {
+                    let reloaded = PolicyEngine::load_from_nvs(&mut nvs, 1);
+                    assert_no_default_pairing(&reloaded, &format!("{when}, boot {boot}"));
+                    if recovered && boot == 0 {
+                        assert!(reloaded.storage_ready(0), "{when}: recovered, so the empty table reads");
+                        assert!(reloaded.list_slots(0).is_empty(), "{when}");
+                    }
+                }
+                if !recovered {
+                    // A refused recovery leaves the table it found.
+                    assert!(nvs.backend.contains(CONNSLOTS_0), "{when}: the table was erased");
+                }
+                assert!(!engine.storage_ready(0) || recovered, "{when}");
+            }
+        }
+    }
+}
+
+#[test]
+fn backup_recovery_with_no_room_beside_the_old_table_fails_and_changes_nothing() {
+    for remove_fails in [false, true] {
+        let (mut nvs, mut engine) = quarantined_beside_the_credential(Some(0), remove_fails);
+        assert!(!engine.recover_pairings_for_backup_restore(&mut nvs, 0));
+        assert!(!engine.storage_ready(0), "still quarantined, so the restore refuses");
+        assert_eq!(stored_table(&nvs), damaged_table(), "remove fails {remove_fails}: the old table is untouched");
+        // Every retry in the same boot, and the next boot, find the same.
+        assert!(!engine.recover_pairings_for_backup_restore(&mut nvs, 0));
+        assert_eq!(stored_table(&nvs), damaged_table());
+        restart();
+        let reloaded = PolicyEngine::load_from_nvs(&mut nvs, 1);
+        assert!(!reloaded.storage_ready(0));
+        assert_no_default_pairing(&reloaded, "after the refusal");
+    }
+}
+
+#[test]
+fn a_save_beside_the_credential_on_a_full_partition_never_erases_the_table() {
+    // The other connslots rewrite that can meet the credential: when its
+    // removal fails the save goes in place only, so a cut or a refusal leaves
+    // the old table, never an absent one with the credential beside it.
+    for headroom in [0, BENCH_HEADROOM] {
+        for cut in 0..=6 {
+            let (mut nvs, mut engine) = full_table(8);
+            nvs.backend.limit_headroom(headroom);
+            nvs.backend.fail_once(NvsOp::Remove, MASTER_0_CONN, FaultKind::RemoveFail);
+            assert!(engine.revoke_slot(0, 3));
+            nvs.backend.cut_after_writes(cut);
+            let _ = engine.persist_revocation(&mut nvs, 0);
+            nvs.backend.restore_power();
+            restart();
+            assert!(nvs.backend.contains(CONNSLOTS_0), "headroom {headroom}, cut {cut}: the table was erased");
+            let reloaded = PolicyEngine::load_from_nvs(&mut nvs, 1);
+            assert!(reloaded.storage_ready(0), "headroom {headroom}, cut {cut}");
+            assert!(reloaded.list_slots(0).iter().all(|s| s.label != "default"), "headroom {headroom}, cut {cut}");
+        }
+    }
+}
+
 /// Run one boot cut after `cut` writes, then a clean boot; check that both
 /// serve `want` (or the first quarantined, where `first_may_quarantine`),
 /// that flash holds one readable table, never a resurrected legacy pairing,

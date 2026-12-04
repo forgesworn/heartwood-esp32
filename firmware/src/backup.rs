@@ -6,7 +6,7 @@ use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use zeroize::Zeroize;
 
 use heartwood_common::backup::{
-    ExportEncodeError, ExportMaster, ExportView, ImportRefusal, NoteInventoryEntry,
+    ExportEncodeError, ExportMaster, ExportPersona, ExportView, ImportRefusal, NoteInventoryEntry,
     BACKUP_NACK_DECLINED,
 };
 use heartwood_common::backup_stream::{self as stream, ChunkAsk, ExportBegin, ExportStreamError, ServeError};
@@ -17,6 +17,7 @@ use heartwood_common::types::{
 };
 
 use crate::masters::LoadedMaster;
+use crate::personas::LoadedPersona;
 use crate::policy::{BackupApply, PolicyEngine};
 use crate::protocol;
 use crate::serial::SerialPort;
@@ -29,6 +30,10 @@ pub struct ExportData {
     inventory: Vec<NoteInventoryEntry>,
     unreadable: u32,
     summary: String,
+    /// The stream version the request asked for (1, or 2 with the persona
+    /// registry), and the registry entries the card said it could not read.
+    version: u8,
+    personas_unreadable: u32,
 }
 
 /// The board's one backup transfer (an export or an import), RAM only.
@@ -41,11 +46,13 @@ pub fn now_ms() -> u64 {
 
 /// Handle BACKUP_EXPORT_REQUEST (0x50).
 ///
-/// An empty payload (or any but `[0x01]`) is the one-frame export, exactly
-/// as before: all master metadata, connection slots (with secrets), and the
-/// bridge secret as one BackupPayload JSON in 0x51. `[0x01]` asks for the
-/// record stream instead (`handle_stream_export`). Either way a new request
-/// ends any backup transfer still open.
+/// An empty payload (or any but `[0x01]` and `[0x02]`) is the one-frame
+/// export, exactly as before: all master metadata, connection slots (with
+/// secrets), and the bridge secret as one BackupPayload JSON in 0x51.
+/// `[0x01]` asks for the record stream instead (`handle_stream_export`),
+/// and `[0x02]` for stream version 2, which carries the persona registry
+/// as well (no private key: purpose, index, label and pubkey). Either way a
+/// new request ends any backup transfer still open.
 ///
 /// Bearer notes ride along as a non-spendable INVENTORY only (#86): the
 /// public commitment each mint already files a note under, plus amount,
@@ -57,6 +64,7 @@ pub fn handle_export(
     usb: &mut SerialPort<'_>,
     request: &[u8],
     loaded_masters: &[LoadedMaster],
+    loaded_personas: &[LoadedPersona],
     policy_engine: &PolicyEngine,
     nvs: &EspNvs<NvsDefault>,
     display: &mut crate::oled::Display<'_>,
@@ -64,17 +72,30 @@ pub fn handle_export(
     sessions: &mut BackupSessions,
 ) {
     sessions.end();
-    let (note_inventory, unreadable_notes, summary) = export_summary(loaded_masters, policy_engine);
-    if request == [stream::EXPORT_STREAM_REQUEST] {
+    let version = match request {
+        [v] if *v == stream::EXPORT_STREAM_REQUEST || *v == stream::EXPORT_PERSONAS_REQUEST => Some(*v),
+        _ => None,
+    };
+    let registry = (version == Some(stream::STREAM_VERSION_PERSONAS))
+        .then(|| registry_counts(nvs, loaded_masters, loaded_personas));
+    let (note_inventory, unreadable_notes, summary) = export_summary(loaded_masters, policy_engine, registry);
+    if let Some(version) = version {
         handle_stream_export(
             usb,
             loaded_masters,
+            loaded_personas,
             policy_engine,
             nvs,
             display,
             buttons,
             sessions,
-            ExportData { inventory: note_inventory, unreadable: unreadable_notes, summary },
+            ExportData {
+                inventory: note_inventory,
+                unreadable: unreadable_notes,
+                summary,
+                version,
+                personas_unreadable: registry.map_or(0, |(_, unread)| unread),
+            },
         );
         return;
     }
@@ -82,7 +103,7 @@ pub fn handle_export(
     // before anyone holds the button for it. A count, not a build: nothing
     // the size of the export is allocated to learn that it is too large.
     let metadata = export_metadata(loaded_masters);
-    let masters = export_masters(&metadata, policy_engine);
+    let masters = export_masters(&metadata, policy_engine, &[]);
     let placeholder = redacted_placeholder(nvs);
     let counted = heartwood_common::backup::export_len(&ExportView {
         device_id: &placeholder,
@@ -91,6 +112,8 @@ pub fn handle_export(
         note_inventory: &note_inventory,
         note_inventory_unreadable: unreadable_notes,
         redacted: true,
+        stream_version: stream::STREAM_VERSION,
+        personas_unreadable: 0,
     });
     let counted = match counted {
         Ok(len) if heartwood_common::backup::export_fits_one_frame(len) => len,
@@ -141,6 +164,9 @@ pub fn handle_export(
             // is a different statement from "there were none".
             note_inventory_unreadable: unreadable_notes,
             redacted: false,
+            // The one-frame JSON never carries the registry.
+            stream_version: stream::STREAM_VERSION,
+            personas_unreadable: 0,
         },
         counted,
     );
@@ -179,7 +205,11 @@ pub fn handle_export(
 /// The inventory an export carries and the card's summary of it: read
 /// BEFORE the card, so the operator is told what is actually about to
 /// leave, including that some notes could not be read.
-fn export_summary(loaded_masters: &[LoadedMaster], policy_engine: &PolicyEngine) -> (Vec<NoteInventoryEntry>, u32, String) {
+fn export_summary(
+    loaded_masters: &[LoadedMaster],
+    policy_engine: &PolicyEngine,
+    registry: Option<(usize, u32)>,
+) -> (Vec<NoteInventoryEntry>, u32, String) {
     let total_slots: usize = loaded_masters
         .iter()
         .map(|m| policy_engine.list_slots(m.slot).len())
@@ -192,41 +222,41 @@ fn export_summary(loaded_masters: &[LoadedMaster], policy_engine: &PolicyEngine)
              (sealed or unindexed); the exported inventory is incomplete"
         );
     }
-
     // The card is two lines and the narrowest panel fits 25 glyphs on the
     // second, so the clauses are built in priority order and the softest one
-    // is dropped rather than truncated (the same budgeting handle_import
-    // does for its label preview).
-    //
-    // Priority: the counts, then "N unreadable" because a file that is
-    // silently incomplete is the failure this feature exists to prevent,
-    // then "+amt/mint" because the inventory carries amounts and mint hosts
-    // as well as commitments and an operator approving an export should know
-    // that. docs/SECURITY-MODEL.md spells the full contents out.
-    const CARD_LINE: usize = 25;
-    let summary = if note_inventory.is_empty() && unreadable_notes == 0 {
-        format!("{} masters/{} slots", loaded_masters.len(), total_slots)
-    } else {
-        let counts = format!(
-            "{}m {}sl {}nt",
-            loaded_masters.len(),
-            total_slots,
-            note_inventory.len(),
-        );
-        let locked = if unreadable_notes > 0 {
-            format!(" {unreadable_notes} UNREAD")
-        } else {
-            String::new()
-        };
-        let detail = format!("{counts}{locked}+amt/mint");
-        if detail.len() <= CARD_LINE {
-            detail
-        } else {
-            format!("{counts}{locked}")
-        }
+    // is dropped rather than truncated (`backup::export_summary`, checked on
+    // every panel by ui-preview). A version 2 export counts the personas it
+    // carries, and its UNREAD counts registry entries it could not read as
+    // well as notes: a file that is silently incomplete is the failure this
+    // exists to prevent. docs/SECURITY-MODEL.md spells the contents out.
+    let (personas, unreadable) = match registry {
+        Some((exported, unread)) => (Some(exported), unreadable_notes.saturating_add(unread)),
+        None => (None, unreadable_notes),
     };
-
+    let summary = heartwood_common::backup::export_summary(
+        loaded_masters.len(),
+        total_slots,
+        personas,
+        note_inventory.len(),
+        unreadable,
+    );
     (note_inventory, unreadable_notes, summary)
+}
+
+/// The registry entries a version 2 export carries (those whose identity is
+/// loaded) and those it cannot (the stored count less those: a chunk that
+/// would not read, or an identity that is not loaded). Read-only.
+fn registry_counts(nvs: &EspNvs<NvsDefault>, loaded_masters: &[LoadedMaster], loaded_personas: &[LoadedPersona]) -> (usize, u32) {
+    let exported = loaded_personas
+        .iter()
+        .filter(|p| loaded_masters.iter().any(|m| m.slot == p.master_slot) && exportable(p))
+        .count();
+    let stored = usize::from(crate::personas::read_count(nvs));
+    let unreadable = stored.saturating_sub(exported);
+    if unreadable > 0 {
+        log::warn!("[backup] {unreadable} persona registry entr(ies) cannot be exported this boot");
+    }
+    (exported, u32::try_from(unreadable).unwrap_or(u32::MAX))
 }
 
 /// The device id and bridge secret a placeholder stands for in a redacted
@@ -263,6 +293,7 @@ fn bridge_fields(nvs: &EspNvs<NvsDefault>) -> (String, zeroize::Zeroizing<String
 fn handle_stream_export(
     usb: &mut SerialPort<'_>,
     loaded_masters: &[LoadedMaster],
+    loaded_personas: &[LoadedPersona],
     policy_engine: &PolicyEngine,
     nvs: &EspNvs<NvsDefault>,
     display: &mut crate::oled::Display<'_>,
@@ -271,7 +302,8 @@ fn handle_stream_export(
     data: ExportData,
 ) {
     let metadata = export_metadata(loaded_masters);
-    let masters = export_masters(&metadata, policy_engine);
+    let personas = export_personas(&metadata, loaded_personas, data.version);
+    let masters = export_masters(&metadata, policy_engine, &personas);
     let placeholder = redacted_placeholder(nvs);
     let before = stream::export_manifest(&ExportView {
         device_id: &placeholder,
@@ -280,6 +312,8 @@ fn handle_stream_export(
         note_inventory: &data.inventory,
         note_inventory_unreadable: data.unreadable,
         redacted: true,
+        stream_version: data.version,
+        personas_unreadable: data.personas_unreadable,
     });
     let before = match before {
         Ok((manifest, _)) => manifest,
@@ -307,6 +341,8 @@ fn handle_stream_export(
         note_inventory: &data.inventory,
         note_inventory_unreadable: data.unreadable,
         redacted: false,
+        stream_version: data.version,
+        personas_unreadable: data.personas_unreadable,
     });
     drop(bridge_hex);
     let manifest = match after {
@@ -327,8 +363,9 @@ fn handle_stream_export(
     crate::fill_random(&mut session);
     log::info!("Backup export: streaming {} records, {} bytes", manifest.records, manifest.bytes);
     crate::oled::show_change_done(display, "Sending backup", &data.summary);
+    let version = data.version;
     sessions.start_export(session, manifest, data, now_ms());
-    let begin = ExportBegin { session, manifest, budget: stream::EXPORT_BUDGET };
+    let begin = ExportBegin { version, session, manifest, budget: stream::EXPORT_BUDGET };
     protocol::write_frame(usb, FRAME_TYPE_BACKUP_STREAM_BEGIN, &begin.encode());
 }
 
@@ -346,7 +383,7 @@ fn refuse_stream(usb: &mut SerialPort<'_>, display: &mut crate::oled::Display<'_
             refuse(usb, display, b"backup too large", "Backup too large");
         }
         ExportStreamError::LowMemory => refuse(usb, display, b"low memory", "Backup export\nlow memory"),
-        ExportStreamError::BadCursor | ExportStreamError::Encode => {
+        ExportStreamError::BadCursor | ExportStreamError::Encode | ExportStreamError::TooManyPersonas => {
             log::error!("Backup export: the stream could not be written ({e:?})");
             refuse(usb, display, b"export failed on the board", "Backup export\nfailed");
         }
@@ -366,6 +403,7 @@ pub fn handle_chunk_request(
     usb: &mut SerialPort<'_>,
     payload: &[u8],
     loaded_masters: &[LoadedMaster],
+    loaded_personas: &[LoadedPersona],
     policy_engine: &PolicyEngine,
     nvs: &EspNvs<NvsDefault>,
     display: &mut crate::oled::Display<'_>,
@@ -388,7 +426,8 @@ pub fn handle_chunk_request(
         }
         ChunkAsk::Serve { from, session, manifest, data } => {
             let metadata = export_metadata(loaded_masters);
-            let masters = export_masters(&metadata, policy_engine);
+            let personas = export_personas(&metadata, loaded_personas, data.version);
+            let masters = export_masters(&metadata, policy_engine, &personas);
             let (device_id, bridge_hex) = bridge_fields(nvs);
             let view = ExportView {
                 device_id: &device_id,
@@ -397,6 +436,8 @@ pub fn handle_chunk_request(
                 note_inventory: &data.inventory,
                 note_inventory_unreadable: data.unreadable,
                 redacted: false,
+                stream_version: data.version,
+                personas_unreadable: data.personas_unreadable,
             };
             (from, stream::serve_export_chunk(&view, &session, &manifest, from))
         }
@@ -437,20 +478,55 @@ fn export_metadata(loaded_masters: &[LoadedMaster]) -> Vec<(&LoadedMaster, Strin
     loaded_masters.iter().map(|m| (m, hex_encode(&m.pubkey))).collect()
 }
 
-/// The export's masters, each borrowing its pairing table from the engine.
+/// Each loaded identity's registry entries, in registry order, for a
+/// version 2 export (none for any other): borrowed from the in-RAM
+/// registry, so nothing secret and no copy of a string.
+/// Whether an entry is written to an export: one a restore takes back
+/// (`backup::exportable_persona`). An entry registered before purposes were
+/// validated is counted unreadable instead, so it never makes the whole
+/// export refuse to import.
+fn exportable(p: &LoadedPersona) -> bool {
+    heartwood_common::backup::exportable_persona(&p.purpose, p.name.as_deref())
+}
+
+fn export_personas<'a>(
+    metadata: &[(&LoadedMaster, String)],
+    loaded_personas: &'a [LoadedPersona],
+    version: u8,
+) -> Vec<Vec<ExportPersona<'a>>> {
+    if version != stream::STREAM_VERSION_PERSONAS {
+        return Vec::new();
+    }
+    metadata
+        .iter()
+        .map(|(m, _)| {
+            loaded_personas
+                .iter()
+                .filter(|p| p.master_slot == m.slot && exportable(p))
+                .map(|p| ExportPersona { purpose: &p.purpose, index: p.index, name: p.name.as_deref(), pubkey: p.pubkey })
+                .collect()
+        })
+        .collect()
+}
+
+/// The export's masters, each borrowing its pairing table from the engine
+/// and its registry entries from `personas` (by position; none past its end).
 fn export_masters<'a>(
     metadata: &'a [(&'a LoadedMaster, String)],
     policy_engine: &'a PolicyEngine,
+    personas: &'a [Vec<ExportPersona<'a>>],
 ) -> Vec<ExportMaster<'a>> {
     metadata
         .iter()
-        .map(|(m, pubkey)| ExportMaster {
+        .enumerate()
+        .map(|(i, (m, pubkey))| ExportMaster {
             slot: m.slot,
             label: &m.label,
             mode: m.mode as u8,
             derivation_version: m.derivation_version,
             pubkey,
             table: policy_engine.list_slots(m.slot),
+            personas: personas.get(i).map_or(&[], Vec::as_slice),
         })
         .collect()
 }
@@ -488,17 +564,19 @@ fn refuse(usb: &mut SerialPort<'_>, display: &mut crate::oled::Display<'_>, reas
 /// what a board held, not a means of getting it back: restoring a bearer
 /// secret onto a second board is a double spend, so the locker is never read,
 /// written or consulted here, and no code path from this function reaches it.
+#[allow(clippy::too_many_arguments)]
 pub fn handle_import(
     usb: &mut SerialPort<'_>,
     payload_bytes: &[u8],
     loaded_masters: &[LoadedMaster],
+    loaded_personas: &mut Vec<LoadedPersona>,
     policy_engine: &mut PolicyEngine,
     nvs: &mut EspNvs<NvsDefault>,
     display: &mut crate::oled::Display<'_>,
     buttons: &crate::button::Buttons<'_>,
 ) {
     match heartwood_common::backup::stage_one_frame_import(payload_bytes) {
-        Ok(staged) => restore_staged(usb, staged, loaded_masters, policy_engine, nvs, display, buttons),
+        Ok(staged) => restore_staged(usb, staged, loaded_masters, loaded_personas, policy_engine, nvs, display, buttons),
         Err(code) => {
             log::warn!("Backup import refused before the card: {code:?}");
             protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &code.response());
@@ -574,6 +652,7 @@ pub fn handle_import_commit(
     usb: &mut SerialPort<'_>,
     payload: &[u8],
     loaded_masters: &[LoadedMaster],
+    loaded_personas: &mut Vec<LoadedPersona>,
     policy_engine: &mut PolicyEngine,
     nvs: &mut EspNvs<NvsDefault>,
     display: &mut crate::oled::Display<'_>,
@@ -582,7 +661,7 @@ pub fn handle_import_commit(
 ) {
     match sessions.commit(payload) {
         stream::CommitReply::Staged(staged) => {
-            restore_staged(usb, staged, loaded_masters, policy_engine, nvs, display, buttons)
+            restore_staged(usb, staged, loaded_masters, loaded_personas, policy_engine, nvs, display, buttons)
         }
         stream::CommitReply::Refused(code) => {
             log::warn!("Backup import stream refused at commit: {code:?}");
@@ -592,15 +671,55 @@ pub fn handle_import_commit(
     }
 }
 
+/// The check after the RESTORE card's hold (owner decision 3, moved after
+/// the hold on 2026-12-04): every carried persona re-derived under its
+/// identity in that identity's own mode, each identity's tree root derived
+/// once (`persona_root`) and zeroised when the check ends. A locked or
+/// missing identity derives nothing, so its personas refuse (code 12).
+fn verify_staged_personas(
+    plan: &heartwood_common::backup::RestorePlan,
+    loaded_masters: &[LoadedMaster],
+) -> Result<(), ImportRefusal> {
+    let root_of = |device_slot: u8| {
+        loaded_masters
+            .iter()
+            .find(|m| m.slot == device_slot && !m.locked)
+            .and_then(|m| heartwood_common::derive::persona_root(&m.secret, m.mode.is_tree()).ok())
+    };
+    let derives = |root: Option<&heartwood_common::types::TreeRoot>, persona: &heartwood_common::backup::StagedPersona| {
+        root.is_some_and(|root| heartwood_common::derive::derives_to(root, &persona.purpose, persona.index, &persona.pubkey))
+    };
+    // One root per identity, in a list sized once and never grown, so no
+    // reallocation leaves a copy of a root behind; each is zeroised when the
+    // list drops. A slot past its room (none: every carried identity is a
+    // loaded one) is derived for that persona alone.
+    let mut roots: Vec<(u8, Option<heartwood_common::types::TreeRoot>)> = Vec::with_capacity(loaded_masters.len());
+    plan.verify_personas(|device_slot, persona| {
+        if let Some((_, root)) = roots.iter().find(|(slot, _)| *slot == device_slot) {
+            return derives(root.as_ref(), persona);
+        }
+        if roots.len() < roots.capacity() {
+            roots.push((device_slot, root_of(device_slot)));
+            return derives(roots[roots.len() - 1].1.as_ref(), persona);
+        }
+        derives(root_of(device_slot).as_ref(), persona)
+    })
+}
+
 /// A staged restore, from either path, from the shared checks on: grants
 /// migrated, duplicates refused, identities matched (`plan_restore`), the
-/// RESTORE card, the apply with rollback across masters
-/// (`PolicyEngine::apply_backup_restore`), then the bridge secret under its
+/// carried personas re-derived and the registry's room checked (a version 2
+/// stream only; codes 12 and 13, before the card), the RESTORE card, the
+/// registry's additions committed then the tables applied with rollback
+/// across masters (`personas::restore_with` over
+/// `PolicyEngine::apply_backup_restore`), then the bridge secret under its
 /// own card. Answers 0x53.
+#[allow(clippy::too_many_arguments)]
 fn restore_staged(
     usb: &mut SerialPort<'_>,
     staged: heartwood_common::backup::StagedImport,
     loaded_masters: &[LoadedMaster],
+    loaded_personas: &mut Vec<LoadedPersona>,
     policy_engine: &mut PolicyEngine,
     nvs: &mut EspNvs<NvsDefault>,
     display: &mut crate::oled::Display<'_>,
@@ -636,8 +755,16 @@ fn restore_staged(
         staged.signing_stripped
     );
 
+    if staged.personas_unreadable > 0 {
+        log::info!(
+            "Backup import: the exporting board could not read {} of its persona registry entries; \
+             they are not in this backup",
+            staged.personas_unreadable
+        );
+    }
+
     let device: Vec<(u8, [u8; 32])> = loaded_masters.iter().map(|m| (m.slot, m.pubkey)).collect();
-    let plan = match heartwood_common::backup::plan_restore(staged, &device) {
+    let mut plan = match heartwood_common::backup::plan_restore(staged, &device) {
         Ok(plan) => plan,
         Err(code) => {
             log::warn!("Backup import refused: {code:?}");
@@ -645,6 +772,33 @@ fn restore_staged(
             return;
         }
     };
+
+    // The carried personas (stream version 2), before the card, by keys and
+    // counts only: what the board already serves keeps its own entry and
+    // label; the rest must fit the registry and the flash beside the tables
+    // the hold writes next (code 13). Nothing is derived here: whether a
+    // key is this identity's persona is checked only after the hold
+    // (`verify_staged_personas`), so no answer depends on it without a
+    // press. Nothing is written either way.
+    let room = usize::from(crate::personas::MAX_PERSONAS.saturating_sub(crate::personas::read_count(nvs)));
+    let checked = plan
+        .plan_personas(|key| crate::personas::contains_pubkey(loaded_personas, key), room)
+        .and_then(|()| {
+            let writes_tables = plan.writes_tables(|device_slot| policy_engine.restore_replaces(device_slot));
+            let floor = if writes_tables { plan.largest_table_record() } else { 0 };
+            crate::personas::restore_room(nvs, &plan.additions, floor).map_err(|e| {
+                log::warn!("Backup import: the registry cannot take the personas: {e}");
+                ImportRefusal::PersonaRoom
+            })
+        })
+        // Their places in RAM, reserved before the card: once the count is
+        // committed nothing may fail for want of heap.
+        .and_then(|()| loaded_personas.try_reserve(plan.additions.len()).map_err(|_| ImportRefusal::LowMemory));
+    if let Err(code) = checked {
+        log::warn!("Backup import refused before the card: {code:?}");
+        protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &code.response());
+        return;
+    }
 
     // Content summary on the OLED before the hold (FW-H2). The card renders
     // at most two ~25-glyph lines. An identity is emptied when the backup
@@ -664,14 +818,65 @@ fn restore_staged(
             protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &ImportRefusal::Declined.response());
             return;
         }
+        // After the hold, before any write: every carried persona must
+        // re-derive under this board's identity in its own mode (code 12,
+        // nothing written; a locked identity cannot derive and refuses too).
+        if let Err(code) = verify_staged_personas(&plan, loaded_masters) {
+            log::warn!("Backup import refused after the hold: {code:?}");
+            crate::oled::show_error(display, "Restore refused\nPersonas differ");
+            esp_idf_hal::delay::FreeRtos::delay_ms(2500);
+            protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &code.response());
+            return;
+        }
     }
 
-    let heartwood_common::backup::RestorePlan { restores, bridge_secret, .. } = plan;
+    // The registry first, then the tables (owner decision 2): the
+    // additions commit with one count write, and a table apply that fails
+    // puts the count back. A restore that only adds personas writes no
+    // table, as a restore with no card writes nothing.
+    let writes_tables = plan.writes_tables(|device_slot| policy_engine.restore_replaces(device_slot));
+    let heartwood_common::backup::RestorePlan { restores, bridge_secret, additions, .. } = plan;
+    let added = additions.len();
     if prompt.is_some() {
-        let tables = restores.into_iter().map(|(device_slot, table)| (device_slot, table.into_vec())).collect();
-        let outcome = policy_engine.apply_backup_restore(nvs, tables);
-        if outcome != BackupApply::Applied {
-            let verified = outcome == BackupApply::StorageFailed;
+        let tables: Vec<(u8, Vec<heartwood_common::policy::ConnectSlot>)> = if writes_tables {
+            restores.into_iter().map(|(device_slot, table)| (device_slot, table.into_vec())).collect()
+        } else {
+            drop(restores);
+            Vec::new()
+        };
+        let outcome = crate::personas::restore_with(nvs, &additions, |nvs| {
+            if !writes_tables {
+                return Ok(());
+            }
+            match policy_engine.apply_backup_restore(nvs, tables) {
+                BackupApply::Applied => Ok(()),
+                failed => Err(failed),
+            }
+        });
+        // `verified`: the board is as it was before the hold. A double fault
+        // (the tables' rollback failed too) keeps the registry new on flash
+        // (`personas::TableRollback`), so it is served now as well.
+        let (failed, registry_new) = match outcome {
+            crate::personas::RegistryRestore::Applied(()) => (None, true),
+            crate::personas::RegistryRestore::RegistryFailed { clean } => (Some(clean), false),
+            crate::personas::RegistryRestore::ThenFailed { value: BackupApply::StorageFault, .. } => (Some(false), true),
+            crate::personas::RegistryRestore::ThenFailed { value, clean } => {
+                (Some(value == BackupApply::StorageFailed && clean), false)
+            }
+        };
+        if registry_new {
+            // Served from now on: into RAM only once flash holds them, so
+            // the relay loop's next re-subscribe adds them to its `#p` filter.
+            // The places were reserved before the card.
+            loaded_personas.extend(additions.into_iter().map(|(master_slot, p)| LoadedPersona {
+                master_slot,
+                purpose: p.purpose,
+                index: p.index,
+                name: p.name,
+                pubkey: p.pubkey,
+            }));
+        }
+        if let Some(verified) = failed {
             crate::oled::show_error(display, if verified { "Restore failed\nStorage error" } else { "Storage fault\nUse USB recovery" });
             // Long enough to read: it flashed past before Sapwood repainted.
             esp_idf_hal::delay::FreeRtos::delay_ms(2500);
@@ -708,8 +913,13 @@ fn restore_staged(
     }
     drop(bridge_secret);
 
-    log::info!("Backup import complete");
-    crate::oled::show_change_done(display, "Restore complete", "App pairings imported");
+    log::info!("Backup import complete; {added} persona(s) added");
+    let done = match (writes_tables, added) {
+        (_, 0) => "App pairings imported",
+        (false, _) => "Personas added",
+        (true, _) => "Pairings, personas added",
+    };
+    crate::oled::show_change_done(display, "Restore complete", done);
     esp_idf_hal::delay::FreeRtos::delay_ms(1500);
     protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &[0x01]);
 }

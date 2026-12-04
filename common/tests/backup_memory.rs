@@ -40,7 +40,7 @@ use heartwood_common::backup::{
     inspect_imported_inventory, plan_restore, BackupMaster, BackupPayload, ExportMaster,
     ExportView, ImportRefusal, NoteInventory, NoteInventoryEntry,
 };
-use heartwood_common::backup_stream::{
+use heartwood_common::backup_stream::{ImportBegin, STREAM_VERSION, 
     assemble_export, chunk_ranges, decode_export_chunk, encode_import_begin, encode_import_chunk, export_manifest,
     import_stream, records, serve_export_chunk, CommitReply, HeapRoom, ImportReply, ImportStager, Manifest, SessionId,
     ExportStreamError, StreamSessions, END_OF_STREAM, EXPORT_BUDGET, EXPORT_CHUNK_HEADER, IMPORT_BUDGET, IMPORT_CHUNK_HEADER,
@@ -297,6 +297,7 @@ fn current_export_json(tables: &[Vec<ConnectSlot>]) -> Vec<u8> {
         .iter()
         .enumerate()
         .map(|(m, t)| BackupMaster {
+            personas: None,
             slot: m as u8,
             label: format!("Identity {m}"),
             mode: 1,
@@ -306,6 +307,7 @@ fn current_export_json(tables: &[Vec<ConnectSlot>]) -> Vec<u8> {
         })
         .collect();
     let payload = BackupPayload {
+        persona_registry_unreadable: 0,
         created_at: 0,
         device_id: DEVICE_ID.to_string(),
         masters,
@@ -382,6 +384,7 @@ impl Board<'_> {
             .iter()
             .enumerate()
             .map(|(m, t)| ExportMaster {
+                personas: &[],
                 slot: m as u8,
                 label: &self.labels[m],
                 mode: 1,
@@ -395,6 +398,8 @@ impl Board<'_> {
 
 fn view<'a>(masters: &'a [ExportMaster<'a>], inventory: &'a [NoteInventoryEntry], redacted: bool) -> ExportView<'a> {
     ExportView {
+        stream_version: heartwood_common::backup_stream::STREAM_VERSION,
+        personas_unreadable: 0,
         device_id: DEVICE_ID,
         masters,
         bridge_secret: BRIDGE,
@@ -603,7 +608,7 @@ fn backup_heap_cost() {
         let board = Board::new(&live);
         let (begin, chunk, chunk_count, stream, manifest) = board_export(&board);
         // And the host's reassembly is the v1 payload, value for value.
-        let rebuilt = assemble_export(&stream, &manifest).expect("the stream checks out");
+        let rebuilt = assemble_export(&stream, &manifest, STREAM_VERSION).expect("the stream checks out");
         assert_eq!(serde_json::to_value(&rebuilt).unwrap(), v1, "{}: the record stream rebuilds the v1 payload", case.name);
         let largest_record = records(&stream).map(|r| r.unwrap().1.len() + 3).max().unwrap();
 
@@ -637,7 +642,7 @@ fn backup_heap_cost() {
         // Staged tables alone, as the stream stages them: what COMMIT must
         // find room for.
         let (staged_only, staged_bytes) = held(|| {
-            let mut stager = ImportStager::begin(import_manifest, &Plenty).unwrap();
+            let mut stager = ImportStager::begin(ImportBegin::v1(import_manifest), &Plenty).unwrap();
             for (from, range) in chunk_ranges(&import_records, usize::from(IMPORT_BUDGET)) {
                 stager.push_chunk(from, &import_records[range], &Plenty).unwrap();
             }

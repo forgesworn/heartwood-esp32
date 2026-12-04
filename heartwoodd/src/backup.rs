@@ -434,12 +434,14 @@ mod tests {
 
     fn test_payload() -> BackupPayload {
         BackupPayload {
+            persona_registry_unreadable: 0,
             created_at: 1_700_000_000,
             device_id: "ab".repeat(32),
             bridge_secret: "cd".repeat(32),
             note_inventory: None,
             note_inventory_unreadable: 0,
             masters: vec![BackupMaster {
+                personas: None,
                 slot: 0,
                 label: "personal".to_string(),
                 mode: 1,

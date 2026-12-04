@@ -1,0 +1,445 @@
+{
+ "_comment": "One persona entry each, and whether backup::BackupPersona::well_formed (Rust, through the lenient list reader) and wellFormedPersona (scripts/lib/backup-stream.mjs) take it. Both suites read this file. pubkey_fill [s, n] sets pubkey to s repeated n times (no key-shaped literal in the file).",
+ "cases": [
+  {
+   "why": "a persona purpose",
+   "entry": {
+    "purpose": "nostr:persona:work",
+    "index": 0
+   },
+   "ok": true,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "a label",
+   "entry": {
+    "purpose": "nostr:persona:work",
+    "index": 0,
+    "name": "work"
+   },
+   "ok": true,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "name null is no label",
+   "entry": {
+    "purpose": "nostr:persona:work",
+    "index": 0,
+    "name": null
+   },
+   "ok": true,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "an empty label",
+   "entry": {
+    "purpose": "nostr:persona:work",
+    "index": 0,
+    "name": ""
+   },
+   "ok": false,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "a 64-byte label",
+   "entry": {
+    "purpose": "nostr:persona:work",
+    "index": 0,
+    "name": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn"
+   },
+   "ok": true,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "a 65-byte label",
+   "entry": {
+    "purpose": "nostr:persona:work",
+    "index": 0,
+    "name": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn"
+   },
+   "ok": false,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "a label of 32 two-byte characters",
+   "entry": {
+    "purpose": "nostr:persona:work",
+    "index": 0,
+    "name": "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9"
+   },
+   "ok": true,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "a label of 33 two-byte characters",
+   "entry": {
+    "purpose": "nostr:persona:work",
+    "index": 0,
+    "name": "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9"
+   },
+   "ok": false,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "a label that is a number",
+   "entry": {
+    "purpose": "nostr:persona:work",
+    "index": 0,
+    "name": 5
+   },
+   "ok": false,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "an empty purpose",
+   "entry": {
+    "purpose": "",
+    "index": 0
+   },
+   "ok": false,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "a purpose of 128 bytes",
+   "entry": {
+    "purpose": "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp",
+    "index": 0
+   },
+   "ok": true,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "a purpose of 129 bytes",
+   "entry": {
+    "purpose": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp",
+    "index": 0
+   },
+   "ok": false,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "a purpose of 64 two-byte characters",
+   "entry": {
+    "purpose": "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9",
+    "index": 0
+   },
+   "ok": true,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "a purpose of 65 two-byte characters",
+   "entry": {
+    "purpose": "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9",
+    "index": 0
+   },
+   "ok": false,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "a purpose with a bar",
+   "entry": {
+    "purpose": "nostr:persona:a|b",
+    "index": 0
+   },
+   "ok": false,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "a purpose with a NUL",
+   "entry": {
+    "purpose": "nostr:persona:a\u0000b",
+    "index": 0
+   },
+   "ok": false,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "a purpose of spaces",
+   "entry": {
+    "purpose": "   ",
+    "index": 0
+   },
+   "ok": false,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "a purpose of tab and newline",
+   "entry": {
+    "purpose": "\t\n",
+    "index": 0
+   },
+   "ok": false,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "a purpose of Unicode spaces",
+   "entry": {
+    "purpose": "\u3000\u2003\u00a0\u0085\u2028",
+    "index": 0
+   },
+   "ok": false,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "a zero-width space is not White_Space",
+   "entry": {
+    "purpose": "\u200b",
+    "index": 0
+   },
+   "ok": true,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "U+180E is not White_Space",
+   "entry": {
+    "purpose": "\u180e",
+    "index": 0
+   },
+   "ok": true,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "raw derive purposes outside nostr: are fine",
+   "entry": {
+    "purpose": "lnurlcash",
+    "index": 0
+   },
+   "ok": true,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "a purpose that is a number",
+   "entry": {
+    "purpose": 7,
+    "index": 0
+   },
+   "ok": false,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "no purpose",
+   "entry": {
+    "index": 0
+   },
+   "ok": false,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "index u32 max",
+   "entry": {
+    "purpose": "nostr:persona:work",
+    "index": 4294967295
+   },
+   "ok": true,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "index past u32",
+   "entry": {
+    "purpose": "nostr:persona:work",
+    "index": 4294967296
+   },
+   "ok": false,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "a negative index",
+   "entry": {
+    "purpose": "nostr:persona:work",
+    "index": -1
+   },
+   "ok": false,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "an index that is a string",
+   "entry": {
+    "purpose": "nostr:persona:work",
+    "index": "1"
+   },
+   "ok": false,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "a fractional index",
+   "entry": {
+    "purpose": "nostr:persona:work",
+    "index": 1.5
+   },
+   "ok": false,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "no index",
+   "entry": {
+    "purpose": "nostr:persona:work"
+   },
+   "ok": false,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "an extra key is ignored",
+   "entry": {
+    "purpose": "nostr:persona:work",
+    "index": 0,
+    "extra": true
+   },
+   "ok": true,
+   "pubkey_fill": [
+    "ab",
+    32
+   ]
+  },
+  {
+   "why": "no pubkey",
+   "entry": {
+    "purpose": "nostr:persona:work",
+    "index": 0
+   },
+   "ok": false
+  },
+  {
+   "why": "an upper-case pubkey",
+   "entry": {
+    "purpose": "nostr:persona:work",
+    "index": 0
+   },
+   "ok": false,
+   "pubkey_fill": [
+    "AB",
+    32
+   ]
+  },
+  {
+   "why": "a short pubkey",
+   "entry": {
+    "purpose": "nostr:persona:work",
+    "index": 0
+   },
+   "ok": false,
+   "pubkey_fill": [
+    "ab",
+    31
+   ]
+  },
+  {
+   "why": "a pubkey that is a number",
+   "entry": {
+    "purpose": "nostr:persona:work",
+    "index": 0,
+    "pubkey": 7
+   },
+   "ok": false
+  },
+  {
+   "why": "an entry that is a number",
+   "entry": 7,
+   "ok": false
+  },
+  {
+   "why": "an entry that is null",
+   "entry": null,
+   "ok": false
+  },
+  {
+   "why": "an entry that is a list",
+   "entry": [],
+   "ok": false
+  },
+  {
+   "why": "an entry that is a string",
+   "entry": "x",
+   "ok": false
+  }
+ ]
+}

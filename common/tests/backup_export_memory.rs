@@ -189,6 +189,7 @@ fn masters<'a>(meta: &'a [Meta], tables: &'a [Vec<ConnectSlot>]) -> Vec<ExportMa
         .zip(tables)
         .enumerate()
         .map(|(m, (meta, table))| ExportMaster {
+            personas: &[],
             slot: m as u8,
             label: &meta.label,
             mode: 1,
@@ -206,6 +207,8 @@ fn count_before_the_card(meta: &[Meta], tables: &[Vec<ConnectSlot>], inventory: 
     let masters = masters(meta, tables);
     let placeholder = "0".repeat(64);
     export_len(&ExportView {
+        stream_version: heartwood_common::backup_stream::STREAM_VERSION,
+        personas_unreadable: 0,
         device_id: &placeholder,
         masters: &masters,
         bridge_secret: &placeholder,
@@ -223,6 +226,7 @@ fn built_whole(meta: &[Meta], tables: &[Vec<ConnectSlot>], inventory: &[NoteInve
         .zip(tables)
         .enumerate()
         .map(|(m, (meta, t))| BackupMaster {
+            personas: None,
             slot: m as u8,
             label: meta.label.clone(),
             mode: 1,
@@ -238,6 +242,7 @@ fn built_whole(meta: &[Meta], tables: &[Vec<ConnectSlot>], inventory: &[NoteInve
         })
         .collect();
     let payload = BackupPayload {
+        persona_registry_unreadable: 0,
         created_at: 0,
         device_id: DEVICE_ID.to_string(),
         masters,
@@ -292,6 +297,8 @@ fn an_oversized_export_is_refused_for_a_few_kilobytes_and_a_fitting_one_sent_in_
     let counted = count_before_the_card(&meta, &fits, &inventory);
     let masters = masters(&meta, &fits);
     let view = ExportView {
+        stream_version: heartwood_common::backup_stream::STREAM_VERSION,
+        personas_unreadable: 0,
         device_id: DEVICE_ID,
         masters: &masters,
         bridge_secret: BRIDGE,

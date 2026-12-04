@@ -299,7 +299,7 @@ backstop.
 
 | Frame | Direction | Payload |
 | --- | --- | --- |
-| 0x6B BACKUP_IMPORT_BEGIN | host to board | `[ver=1][records u16][bytes u32][sha256 32]` (39 B) |
+| 0x6B BACKUP_IMPORT_BEGIN | host to board | `[ver=1][records u16][bytes u32][sha256 32]` (39 B); version 2, `[ver=2]...[personas u16]` (41 B), persona registry design 7.2 |
 | 0x6C BACKUP_IMPORT_ACK | board to host | `[session 8][next u16][budget u16]` |
 | 0x6D BACKUP_IMPORT_CHUNK | host to board | `[session 8][from u16][records...]` |
 | 0x6E BACKUP_IMPORT_COMMIT | host to board | `[session 8]` |
@@ -391,6 +391,10 @@ no second hold. This is decision D4.
   digest differ, or a COMMIT before the last record). Nothing was changed.
 - 11 `LowMemory`: the board could not stage the restore. Nothing was
   changed. (BEGIN refuses with it when the declared size will not fit.)
+- 12 `PersonaMismatch` and 13 `PersonaRoom` (stream version 2, from the
+  persona registry design, section 7): a carried persona that does not
+  re-derive under the board's identity, and additions the registry or
+  flash cannot take. Both before the card; nothing was changed.
 
 New NACK reasons: `backup session unknown` (a stale or wrong session id),
 `backup changed; export again`.

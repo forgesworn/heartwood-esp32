@@ -3182,9 +3182,11 @@ mod tests {
         assert!(grant_slot_method(&mut slot, "heartwood_list_identities"));
         assert!(record_approved_identity(&mut slot, &IDENTITY_A));
         let payload = crate::backup::BackupPayload {
+            persona_registry_unreadable: 0,
             created_at: 1,
             device_id: "00".repeat(32),
             masters: vec![crate::backup::BackupMaster {
+                personas: None,
                 slot: 0,
                 label: "m".into(),
                 mode: 0,

@@ -1383,6 +1383,37 @@ is always a press on the board, whichever way the request arrives:
   card writes no table at all. A `bridge_secret` that is not 64 hex digits is
   treated as none, so a file carrying only such a secret has nothing to
   restore; a good one still installs only under its own hold.
+- **A backup carries the persona registry (stream version 2, from
+  2026-12-04).** A board listing `backup_personas_v1` exports every
+  identity's personas, each with its purpose, index, label and pubkey: a
+  durable copy, under the file's passphrase, of which personas an identity
+  holds, whether paired or not. That linkage is not new to anyone who
+  sees the plaintext: PROVISION_LIST already answers any USB host, locked
+  or not, with every persona's npub, owning identity and label, and the
+  pairings already name bound personas' keys. The plaintext goes only where
+  the slot secrets and the bridge secret already go (the host doing the
+  backup, and the cable, under "USB is physical"); nothing is published,
+  and the board still never signs a persona in to a relay. The file never
+  holds a derived private key, nor the master secret the purposes need. A
+  restore never trusts the file's keys, and the check is not a free
+  oracle: before the card the board looks only at counts and at which keys
+  it already serves (PROVISION_LIST's answer anyway), raises the RESTORE
+  card on the declared additions, and only after the owner's hold
+  re-derives every carried persona under its own identity, in that
+  identity's mode (one tree root per identity, zeroised), refusing the
+  whole restore (code 12) with nothing written if one does not match or
+  the identity is locked. Run before the card, as first built, any USB
+  host could have learnt with no press whether an arbitrary key was a
+  persona of this board's identity, including a persona the registry no
+  longer lists; moved after the hold on 2026-12-04. The board adds only
+  the personas it does not already hold (its own labels stand). The
+  additions are written past the registry count and committed by one
+  count write before any pairing table; a failed table write puts the
+  count back, unless the tables' own rollback also failed (code 9), when
+  the personas stay so that a restored table on flash is not left deaf.
+  A restore with no card adds nothing and derives nothing. A per-identity
+  delegate's `get_status` does not list the backup capabilities. The
+  one-frame paths carry no personas, as before.
 - **Legacy NIP-04 is a decryption oracle for weak crypto.** Permitting the
   legacy `nip04_decrypt` method in a slot policy makes the device a decryption
   oracle for AES-256-CBC — unauthenticated legacy encryption — so prefer the

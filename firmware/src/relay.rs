@@ -4887,6 +4887,7 @@ fn poll_usb_frame(
                     usb,
                     &frame.payload,
                     ctx.masters,
+                    ctx.personas,
                     ctx.policy_engine,
                     ctx.nvs,
                     ctx.display,
@@ -4906,6 +4907,7 @@ fn poll_usb_frame(
                     usb,
                     &frame.payload,
                     ctx.masters,
+                    ctx.personas,
                     ctx.policy_engine,
                     ctx.nvs,
                     ctx.display,
@@ -4937,16 +4939,22 @@ fn poll_usb_frame(
             if !ctx.policy_engine.bridge_authenticated {
                 crate::protocol::write_frame(usb, FRAME_TYPE_NACK, heartwood_common::backup::BACKUP_NACK_AUTH);
             } else {
+                let personas_before = ctx.personas.len();
                 crate::backup::handle_import_commit(
                     usb,
                     &frame.payload,
                     ctx.masters,
+                    ctx.personas,
                     ctx.policy_engine,
                     ctx.nvs,
                     ctx.display,
                     ctx.buttons,
                     &mut ctx.backup_sessions,
                 );
+                // Restored personas join the live `#p` filters.
+                if ctx.personas.len() != personas_before {
+                    ctx.resubscribe_needed = true;
+                }
             }
         }
         FRAME_TYPE_BACKUP_IMPORT_REQUEST => {
@@ -4961,6 +4969,7 @@ fn poll_usb_frame(
                     usb,
                     &frame.payload,
                     ctx.masters,
+                    ctx.personas,
                     ctx.policy_engine,
                     ctx.nvs,
                     ctx.display,
@@ -11741,8 +11750,10 @@ fn dispatch_mgmt(
                     // asked (`params.from`), with `next` naming the next.
                     mgmt::LIST_CLIENTS_PAGED_CAPABILITY,
                     // The cable's backup as a record stream (frames 0x68 to
-                    // 0x6E), as FIRMWARE_INFO lists it.
-                    heartwood_common::backup_stream::BACKUP_STREAM_CAPABILITY
+                    // 0x6E), as FIRMWARE_INFO lists it, and its version 2,
+                    // which carries the persona registry.
+                    heartwood_common::backup_stream::BACKUP_STREAM_CAPABILITY,
+                    heartwood_common::backup_stream::BACKUP_PERSONAS_CAPABILITY
             ]);
             // A delegate (per-identity operator) sees only what it needs to
             // feature-detect and manage its own identity — never the
@@ -11761,7 +11772,19 @@ fn dispatch_mgmt(
                     let value = match *key {
                         "master_npub_hex" => serde_json::Value::String(master_hex.clone()),
                         "mode" => serde_json::Value::String("wifi-standalone".to_string()),
-                        "capabilities" => capabilities.clone(),
+                        // The operator's list less the cable's backup
+                        // (`at_rest_status::delegate_capability`).
+                        "capabilities" => serde_json::Value::Array(
+                            capabilities
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter(|c| {
+                                    c.as_str().is_some_and(heartwood_common::at_rest_status::delegate_capability)
+                                })
+                                .cloned()
+                                .collect(),
+                        ),
                         "slots" => serde_json::json!(ctx.policy_engine.list_slots(master_slot).len()),
                         "client_storage_ready" => {
                             serde_json::json!(ctx.policy_engine.storage_ready(master_slot))

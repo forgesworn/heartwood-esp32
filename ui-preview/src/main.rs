@@ -1343,16 +1343,44 @@ mod error_card_tests {
     /// The RESTORE card's words (`backup::restore_card`, the text
     /// `firmware/src/backup.rs::restore_staged` hands to
     /// `show_change_approval`) read whole on every panel at their widest:
-    /// 256 pairings, 8 identities emptied. The first line drops to the small
-    /// font when the body font is too wide, as `show_titled_approval` does;
-    /// the second is always small. Both inside the span clear of the tags.
+    /// 256 pairings, 8 identities emptied, 64 personas added (the
+    /// T-Display's registry), in every combination the design names. The
+    /// first line drops to the small font when the body font is too wide,
+    /// as `show_titled_approval` does; the second is always small. Both
+    /// inside the span clear of the tags. The export card's summary
+    /// (`backup::export_summary`, under "Export backup?") likewise, with and
+    /// without personas, at the widest counts a board can hold.
     #[test]
     fn the_restore_card_fits_every_panel_at_its_widest() {
-        use heartwood_common::backup::restore_card;
-        let cards: Vec<String> = [(256, 0), (256, 8), (0, 8), (1, 1), (0, 1)]
-            .into_iter()
-            .map(|(slots, emptied)| restore_card(slots, emptied).expect("a card"))
-            .collect();
+        use heartwood_common::backup::{export_summary, restore_card};
+        let mut cards: Vec<String> = [
+            (256, 0, 0),
+            (256, 8, 0),
+            (0, 8, 0),
+            (1, 1, 0),
+            (0, 1, 0),
+            (256, 8, 64),
+            (256, 0, 64),
+            (0, 8, 64),
+            (0, 0, 64),
+            (1, 1, 1),
+            (0, 0, 1),
+            (1, 0, 1),
+            (0, 1, 1),
+        ]
+        .into_iter()
+        .map(|(slots, emptied, added)| restore_card(slots, emptied, added).expect("a card"))
+        .collect();
+        for personas in [None, Some(0), Some(64)] {
+            for notes in [0, 16] {
+                for unread in [0, 9, 99, 100, u32::MAX] {
+                    if personas.is_none() && unread > 99 {
+                        continue; // version 1 never had more than the locker's 16 notes to miss
+                    }
+                    cards.push(format!("Export backup?\n{}", export_summary(8, 256, personas, notes, unread)));
+                }
+            }
+        }
         for (w, h) in [(128, 64), (240, 135), (172, 320), (320, 172)] {
             let l = Layout::new(w, h);
             let (left, right) = l.text_span(None);

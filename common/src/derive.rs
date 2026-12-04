@@ -483,9 +483,51 @@ pub fn derive(root: &TreeRoot, purpose: &str, index: u32) -> Result<Identity, &'
     }
 }
 
+/// The tree root a master's personas derive from: the stored secret itself
+/// in a tree mode, `nsec_to_tree_root(secret)` in bunker mode. The master's
+/// own pubkey is the stored secret's in every mode, so the same 32 bytes
+/// provisioned under another mode match by pubkey yet derive other personas.
+pub fn persona_root(stored_secret: &[u8; 32], tree_mode: bool) -> Result<TreeRoot, &'static str> {
+    if tree_mode {
+        create_tree_root(stored_secret)
+    } else {
+        let root = nsec_to_tree_root(stored_secret)?;
+        create_tree_root(&root)
+    }
+}
+
+/// Whether `(purpose, index)` under `root` derives to `pubkey`, at that very
+/// index (`derive` moves past an index whose scalar is invalid, and a
+/// registry entry records the index it landed on). The derived private key
+/// is zeroised when it drops, here.
+pub fn derives_to(root: &TreeRoot, purpose: &str, index: u32, pubkey: &[u8; 32]) -> bool {
+    match derive(root, purpose, index) {
+        Ok(identity) => identity.index == index && identity.public_key == *pubkey,
+        Err(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The check a restore runs before its card: a persona re-derives under
+    /// its master in the master's own mode, and the same secret provisioned
+    /// in the other mode (same master pubkey) derives something else.
+    #[test]
+    fn a_persona_derives_only_under_its_masters_mode() {
+        let secret = [0x5a; 32];
+        let tree = persona_root(&secret, true).unwrap();
+        let bunker = persona_root(&secret, false).unwrap();
+        let persona = derive(&tree, "nostr:persona:work", 0).unwrap();
+        assert!(derives_to(&tree, "nostr:persona:work", 0, &persona.public_key));
+        assert!(!derives_to(&bunker, "nostr:persona:work", 0, &persona.public_key));
+        assert!(!derives_to(&tree, "nostr:persona:work", 1, &persona.public_key));
+        assert!(!derives_to(&tree, "nostr:persona:play", 0, &persona.public_key));
+        assert!(!derives_to(&tree, "bad|purpose", 0, &persona.public_key));
+        let in_bunker = derive(&bunker, "nostr:persona:work", 0).unwrap();
+        assert!(derives_to(&bunker, "nostr:persona:work", 0, &in_bunker.public_key));
+    }
 
     /// Phase 1 test vector — must match heartwood-core byte-for-byte.
     #[test]

@@ -1104,6 +1104,7 @@ impl SigningBackend for SoftBackend {
             let pubkey_hex = hex_encode(&pubkey_bytes);
 
             masters.push(BackupMaster {
+                personas: None,
                 slot: m.slot,
                 label: m.label.clone(),
                 // Soft mode always uses mode=0 (Bunker equivalent) as the provisioning mode.
@@ -1115,6 +1116,7 @@ impl SigningBackend for SoftBackend {
         }
 
         Ok(BackupPayload {
+            persona_registry_unreadable: 0,
             created_at: 0,
             device_id: String::new(),
             bridge_secret: String::new(),
@@ -1129,7 +1131,10 @@ impl SigningBackend for SoftBackend {
     fn backup_import(
         &self,
         payload: &heartwood_common::backup::BackupPayload,
-    ) -> Result<(), BackendError> {
+    ) -> Result<super::BackupImportReport, BackendError> {
+        // Soft mode keeps no persona registry: a backup's personas are
+        // reported as left out, never written anywhere.
+        let (_, personas_left_out) = payload.without_personas();
         let path = self.keyfile_path();
         let mut guard = self.state_write();
         let state = guard.as_mut().ok_or(BackendError::Locked)?;
@@ -1153,7 +1158,8 @@ impl SigningBackend for SoftBackend {
             }
         }
 
-        Self::persist(state, &path)
+        Self::persist(state, &path)?;
+        Ok(super::BackupImportReport { personas_left_out })
     }
 }
 
@@ -1586,13 +1592,61 @@ mod tests {
         ] {
             let mut payload = export.clone();
             payload["masters"][0]["connection_slots"][0][field] = bad;
-            let result = crate::api::import_backup_file(&backend, &passphrase_path, "", &seal(&payload));
+            let result = crate::api::import_backup_file(&backend, &passphrase_path, "", &seal(&payload), false);
             assert!(result.is_err(), "{field}: refused");
             assert_eq!(std::fs::read(&keyfile).unwrap(), file_before, "{field}: keyfile untouched");
             assert_eq!(backend.list_slots(m).unwrap(), slots_before, "{field}: slots untouched");
         }
         // The same file with sound keys imports.
-        assert!(crate::api::import_backup_file(&backend, &passphrase_path, "", &seal(&export)).is_ok());
+        assert!(crate::api::import_backup_file(&backend, &passphrase_path, "", &seal(&export), false).is_ok());
+    }
+
+    /// Soft mode keeps no persona registry: a file carrying personas (a
+    /// hardware board's version 2 export) restores its pairings and says how
+    /// many personas it left out, and the API's `without_personas` says the
+    /// same of what it was asked to leave.
+    #[test]
+    fn a_soft_restore_reports_the_personas_it_cannot_keep() {
+        let dir = TempDir::new().unwrap();
+        let backend = make_cheap_backend(&dir);
+        let master = backend.create_master("restore", 12).unwrap();
+        let m = master["index"].as_u64().unwrap() as u8;
+        backend.create_slot(m, "app").unwrap();
+        let passphrase_path = dir.path().join("backup-passphrase.json");
+        crate::backup::write_passphrase(&passphrase_path, "backup-pass", "").unwrap();
+        let mut export = serde_json::to_value(backend.backup_export().unwrap()).unwrap();
+        export["masters"][0]["personas"] = serde_json::json!([
+            {"purpose": "nostr:persona:work", "index": 0, "name": "work", "pubkey": "ab".repeat(32)},
+            {"purpose": "nostr:persona:club", "index": 3, "pubkey": "cd".repeat(32)},
+        ]);
+        export["persona_registry_unreadable"] = serde_json::json!(1);
+        let plaintext = serde_json::to_vec(&export).unwrap();
+        let file =
+            serde_json::to_vec(&crate::backup::encrypt_backup_plaintext(&plaintext, "backup-pass", 256, 1, 1).unwrap())
+                .unwrap();
+        for without in [false, true] {
+            let report = crate::api::import_backup_file(&backend, &passphrase_path, "", &file, without).unwrap();
+            assert_eq!(report["personas_left_out"], 2, "without_personas {without}");
+            assert_eq!(report["persona_registry_unreadable"], 1);
+            assert_eq!(report["masters"][0]["persona_count"], 2);
+            assert_eq!(report["masters"][0]["matched"], true);
+            assert_eq!(report["persona_lists_unreadable"], 0);
+            assert!(report["masters"][0].get("personas_unreadable").is_none());
+        }
+        // A list that cannot be read is reported as unreadable, never as
+        // zero personas, and is not counted among those left out.
+        export["masters"][0]["personas"] = serde_json::json!({"not": "a list"});
+        let plaintext = serde_json::to_vec(&export).unwrap();
+        let file =
+            serde_json::to_vec(&crate::backup::encrypt_backup_plaintext(&plaintext, "backup-pass", 256, 1, 1).unwrap())
+                .unwrap();
+        for without in [false, true] {
+            let report = crate::api::import_backup_file(&backend, &passphrase_path, "", &file, without).unwrap();
+            assert_eq!(report["masters"][0]["persona_count"], serde_json::Value::Null, "without_personas {without}");
+            assert_eq!(report["masters"][0]["personas_unreadable"], true);
+            assert_eq!(report["persona_lists_unreadable"], 1);
+            assert_eq!(report["personas_left_out"], 0);
+        }
     }
 
     fn make_cheap_backend(dir: &TempDir) -> SoftBackend {

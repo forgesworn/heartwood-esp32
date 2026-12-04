@@ -605,15 +605,25 @@ async fn post_backup_export(State(state): State<AppState>) -> Response {
     }
 }
 
+/// `POST /api/backup/import?without_personas=true`: restore the pairings
+/// and leave every persona in the file out, the way on after a refusal
+/// ending in "restore without personas".
+#[derive(Debug, Default, Deserialize)]
+struct BackupImportQuery {
+    #[serde(default)]
+    without_personas: bool,
+}
+
 /// Protected: upload an encrypted backup, decrypt it, and import matching masters into the device.
 async fn post_backup_import(
     State(state): State<AppState>,
+    Query(query): Query<BackupImportQuery>,
     body: axum::body::Bytes,
 ) -> Response {
     let data = body.to_vec();
     let result = join_backend(tokio::task::spawn_blocking(move || {
         let token = state.api_token.as_deref().map(|s| s.as_str()).unwrap_or("");
-        import_backup_file(state.backend.as_ref(), &state.passphrase_path, token, &data)
+        import_backup_file(state.backend.as_ref(), &state.passphrase_path, token, &data, query.without_personas)
     })).await;
 
     match result {
@@ -626,11 +636,23 @@ async fn post_backup_import(
 /// the masters this backend holds to `backup_import`. A file that does not
 /// read whole (a slot whose secret or client key is not lowercase 64-hex
 /// included) is refused here, before the backend is touched.
+///
+/// The answer adds, beside `masters`: `personas_left_out`, the readable
+/// personas of the matched identities not restored (`without_personas`, or
+/// a board or tier that cannot take them); `persona_lists_unreadable`, how
+/// many matched identities' persona lists in the file could not be read
+/// (never restored, and never counted as zero personas); and
+/// `persona_registry_unreadable`, the registry entries the exporting board
+/// could not read and so never put in the file. All three are always
+/// present. Each row of `masters` carries `persona_count`, the readable
+/// personas the file holds for it, or `null` with `personas_unreadable:
+/// true` when its list could not be read.
 pub(crate) fn import_backup_file(
     backend: &dyn SigningBackend,
     passphrase_path: &std::path::Path,
     token: &str,
     data: &[u8],
+    without_personas: bool,
 ) -> Result<serde_json::Value, BackendError> {
     {
         let envelope: crate::backup::BackupEnvelope = serde_json::from_slice(data)
@@ -647,26 +669,68 @@ pub(crate) fn import_backup_file(
         let mut matched_payload = payload.clone();
         let mut match_report = Vec::new();
 
+        let held = device_master_keys(&device_masters);
+        let mut lists_unreadable = 0;
         matched_payload.masters.retain(|bm| {
-            let matched = device_masters.iter().any(|dm| {
-                dm.get("pubkey").and_then(|v| v.as_str()) == Some(&bm.pubkey)
-            });
-            match_report.push(serde_json::json!({
+            let matched = held.iter().any(|k| *k == bm.pubkey);
+            let unreadable = matches!(bm.personas, Some(heartwood_common::backup::PersonaList::Unreadable));
+            if matched && unreadable {
+                lists_unreadable += 1;
+            }
+            let mut row = serde_json::json!({
                 "slot": bm.slot,
                 "label": bm.label,
                 "matched": matched,
                 "slot_count": bm.connection_slots.len(),
-            }));
+                "persona_count": if unreadable {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!(bm.personas.as_ref().map_or(0, |list| list.entries().len()))
+                },
+            });
+            if unreadable {
+                row["personas_unreadable"] = serde_json::json!(true);
+            }
+            match_report.push(row);
             matched
         });
+        let unreadable = payload.persona_registry_unreadable;
+        let mut asked_without = 0;
+        if without_personas {
+            let (bare, dropped) = matched_payload.without_personas();
+            matched_payload = bare;
+            asked_without = dropped;
+        }
 
-        backend.backup_import(&matched_payload)?;
+        let report = backend.backup_import(&matched_payload)?;
 
         Ok::<_, BackendError>(serde_json::json!({
             "ok": true,
             "masters": match_report,
+            "personas_left_out": asked_without + report.personas_left_out,
+            "persona_lists_unreadable": lists_unreadable,
+            "persona_registry_unreadable": unreadable,
         }))
     }
+}
+
+/// The lowercase hex x-only keys of the masters `list_masters` names. Soft
+/// mode's rows carry `pubkey`; Hard mode's (PROVISION_LIST, the board's
+/// answer) carry only `npub`, and list personas too, which are never a
+/// backup's identity. Matching on `pubkey` alone matched nothing in Hard
+/// mode, so every import reached the board as "nothing to restore".
+fn device_master_keys(rows: &[serde_json::Value]) -> Vec<String> {
+    rows.iter()
+        .filter(|row| row.get("persona").and_then(|v| v.as_bool()) != Some(true))
+        .filter_map(|row| match row.get("pubkey").and_then(|v| v.as_str()) {
+            Some(hex) => Some(hex.to_ascii_lowercase()),
+            None => row
+                .get("npub")
+                .and_then(|v| v.as_str())
+                .and_then(heartwood_common::encoding::decode_npub)
+                .map(|k| heartwood_common::hex::hex_encode(&k)),
+        })
+        .collect()
 }
 
 /// Protected: return backup metadata without decrypting the envelope.
@@ -987,6 +1051,26 @@ pub fn router(state: AppState, sapwood_dir: Option<&str>, enable_cors: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backup_matches_hard_mode_rows_by_npub_and_never_a_persona() {
+        let master = [0x11u8; 32];
+        let persona = [0x22u8; 32];
+        let npub = |k: &[u8; 32]| heartwood_common::encoding::encode_npub(k);
+        // Hard mode: PROVISION_LIST rows, npub only, personas flagged.
+        let hard = vec![
+            serde_json::json!({"slot": 0, "label": "m", "mode": 1, "npub": npub(&master), "locked": false}),
+            serde_json::json!({"slot": 0, "label": "p", "npub": npub(&persona), "persona": true}),
+        ];
+        assert_eq!(device_master_keys(&hard), [heartwood_common::hex::hex_encode(&master)]);
+        // Soft mode: `pubkey` as well.
+        let soft = vec![serde_json::json!({
+            "index": 0, "npub": npub(&master), "pubkey": heartwood_common::hex::hex_encode(&master)
+        })];
+        assert_eq!(device_master_keys(&soft), [heartwood_common::hex::hex_encode(&master)]);
+        // A row naming no key is skipped, not matched.
+        assert!(device_master_keys(&[serde_json::json!({"slot": 3, "npub": "npub1nonsense"})]).is_empty());
+    }
 
     #[test]
     fn token_matches_accepts_identical_tokens() {

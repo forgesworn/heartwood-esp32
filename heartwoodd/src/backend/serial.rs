@@ -46,6 +46,15 @@ pub struct SerialBackend {
     serial: Arc<Mutex<RawSerial>>,
     log_tx: broadcast::Sender<String>,
     session_lost: AtomicBool,
+    /// The board's signing pubkeys (masters and personas) as PROVISION_LIST
+    /// last named them after a restore: the relay loop subscribes to any it
+    /// does not know (`signing_pubkeys`). Empty until a restore, since the
+    /// startup subscription covers what the board held then.
+    restored_pubkeys: Mutex<Vec<[u8; 32]>>,
+    /// Every key PROVISION_LIST named at its last read (`list_masters`,
+    /// which the import route calls just before a restore, or the read
+    /// after one): a restore whose personas are all here added none.
+    listed: Mutex<Vec<[u8; 32]>>,
 }
 
 impl SerialBackend {
@@ -55,6 +64,8 @@ impl SerialBackend {
             serial,
             log_tx,
             session_lost: AtomicBool::new(false),
+            restored_pubkeys: Mutex::new(Vec::new()),
+            listed: Mutex::new(Vec::new()),
         }
     }
 
@@ -616,7 +627,10 @@ impl SigningBackend for SerialBackend {
         let json: Value = serde_json::from_slice(&resp.payload)
             .map_err(|e| BackendError::Internal(format!("JSON parse failed: {e}")))?;
         match json {
-            Value::Array(arr) => Ok(arr),
+            Value::Array(arr) => {
+                *self.listed.lock().unwrap_or_else(|p| p.into_inner()) = super::backup_stream::listed_keys(&arr);
+                Ok(arr)
+            }
             _ => Err(BackendError::Internal("provision list was not a JSON array".into())),
         }
     }
@@ -847,18 +861,43 @@ impl SigningBackend for SerialBackend {
         // chunk of a streamed export (`backup_stream::export`), so nothing
         // else's frames can land between them.
         let mut port = self.acquire()?;
-        super::backup_stream::export(&mut PortExchange { backend: self, port: &mut port })
+        let mut exchange = PortExchange { backend: self, port: &mut port };
+        let board = super::backup_stream::board_backup(&mut exchange)?;
+        super::backup_stream::export(&mut exchange, board)
     }
 
     fn backup_import(
         &self,
         payload: &heartwood_common::backup::BackupPayload,
-    ) -> Result<(), BackendError> {
-        // Held for the capability check and the whole transfer.
+    ) -> Result<super::BackupImportReport, BackendError> {
+        // Held for the capability check, the whole transfer and the list
+        // read after it.
         let mut port = self.acquire()?;
         let mut exchange = PortExchange { backend: self, port: &mut port };
-        let streams = super::backup_stream::board_streams(&mut exchange)?;
-        super::backup_stream::import(&mut exchange, payload, streams)
+        let board = super::backup_stream::board_backup(&mut exchange)?;
+        let outcome = super::backup_stream::import(&mut exchange, payload, board)?;
+        // Restored personas are new signing keys: read the list again so
+        // the relay loop subscribes to them, but only when personas went to
+        // the board and one of them is not a key it already listed (not
+        // `without_personas`, not an older board, not a restore that added
+        // nothing): a timed-out read poisons the session, so it is not
+        // spent where nothing can have changed. The restore is done
+        // whatever this does, so a failure is logged, never answered as one.
+        let known = self.listed.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if super::backup_stream::restore_may_add_keys(payload, outcome, &known) {
+            match super::backup_stream::signing_pubkeys(&mut exchange) {
+                Ok(keys) => {
+                    *self.listed.lock().unwrap_or_else(|p| p.into_inner()) = keys.clone();
+                    *self.restored_pubkeys.lock().unwrap_or_else(|p| p.into_inner()) = keys;
+                }
+                Err(e) => log::warn!("identity list not re-read after the restore: {e}; restart heartwoodd to serve new personas"),
+            }
+        }
+        Ok(super::BackupImportReport { personas_left_out: outcome.personas_left_out })
+    }
+
+    fn signing_pubkeys(&self) -> Vec<[u8; 32]> {
+        self.restored_pubkeys.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     fn ota_upload(&self, firmware: &[u8], signature: Option<&[u8; 64]>) -> Result<(), BackendError> {

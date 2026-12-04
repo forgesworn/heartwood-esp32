@@ -15,12 +15,19 @@
 // Import: a board that lists `backup_stream_v1` in FIRMWARE_INFO always
 // gets the record stream (0x6B, 0x6D, 0x6E); any other gets the one frame
 // (0x52), and a backup too large for that is refused by name.
+//
+// Personas (stream version 2): only a board that also lists
+// `backup_personas_v1` is asked for `[0x02]` and sent a version 2 stream.
+// Any other board gets exactly what it got before personas existed: the
+// export request `[0x01]` (beta.45 answers anything else in one frame),
+// and an import with every persona list dropped, the count left out
+// reported to the caller (`ImportOutcome`).
 
-use heartwood_common::backup::{BackupPayload, ImportRefusal};
+use heartwood_common::backup::{BackupPayload, ImportRefusal, MAX_BACKUP_PERSONAS};
 use heartwood_common::backup_stream::{
     self as stream, assemble_export, chunk_ranges, decode_export_chunk, decode_import_ack, encode_chunk_request,
-    encode_import_begin, encode_import_chunk, import_stream, ExportBegin, ExportStreamError, END_OF_STREAM,
-    IMPORT_BUDGET,
+    encode_import_begin, encode_import_begin_v2, encode_import_chunk, import_stream_for, ExportBegin,
+    ExportStreamError, END_OF_STREAM, IMPORT_BUDGET, STREAM_VERSION, STREAM_VERSION_PERSONAS,
 };
 use heartwood_common::frame::Frame;
 use heartwood_common::types::*;
@@ -64,27 +71,65 @@ fn internal(why: impl Into<String>) -> BackendError {
     BackendError::Internal(why.into())
 }
 
-/// Whether the board lists `backup_stream_v1` in FIRMWARE_INFO. A board
-/// that NACKs FIRMWARE_INFO, or answers it without the list, does not.
-pub(crate) fn board_streams(e: &mut dyn Exchange) -> Result<bool, BackendError> {
+/// What the board's backup speaks, from FIRMWARE_INFO's capability list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BoardBackup {
+    /// `backup_stream_v1`: the record stream.
+    pub streams: bool,
+    /// `backup_personas_v1` as well: stream version 2, with the persona
+    /// registry. Never set without `streams`.
+    pub personas: bool,
+}
+
+/// What a restore did beyond the board's answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ImportOutcome {
+    /// Readable personas the backup held that were not sent, because the
+    /// board cannot restore the registry. Zero when they were sent.
+    pub personas_left_out: usize,
+    /// Readable personas sent to the board (stream version 2), which it
+    /// added unless it served them already. Zero when none were sent.
+    pub personas_sent: usize,
+}
+
+/// The refusal for a backup with more personas than one restore carries
+/// ([`MAX_BACKUP_PERSONAS`]). Ends in [`RESTORE_WITHOUT_PERSONAS`], as code
+/// 12's words do: the host's cue to offer the restore without them.
+pub(crate) const TOO_MANY_PERSONAS: &str =
+    "backup holds more personas than one restore carries; restore without personas";
+/// The ending of every refusal the restore without personas answers: the
+/// contract Sapwood matches, pinned by the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const RESTORE_WITHOUT_PERSONAS: &str = "restore without personas";
+
+/// The board's backup capabilities. A board that NACKs FIRMWARE_INFO, or
+/// answers it without the list, has neither.
+pub(crate) fn board_backup(e: &mut dyn Exchange) -> Result<BoardBackup, BackendError> {
     let info = match e.exchange(FRAME_TYPE_FIRMWARE_INFO, &[], &[FRAME_TYPE_FIRMWARE_INFO_RESPONSE], CHUNK_SECS) {
         Ok(info) => info,
-        Err(BackendError::Refused(_)) => return Ok(false),
-        Err(BackendError::Internal(m)) if m == "ESP32 sent NACK" => return Ok(false),
+        Err(BackendError::Refused(_)) => return Ok(BoardBackup::default()),
+        Err(BackendError::Internal(m)) if m == "ESP32 sent NACK" => return Ok(BoardBackup::default()),
         Err(other) => return Err(other),
     };
     let info: serde_json::Value =
         serde_json::from_slice(&info.payload).map_err(|e| internal(format!("firmware info JSON parse failed: {e}")))?;
-    Ok(info[stream::FIRMWARE_INFO_CAPABILITIES_KEY]
-        .as_array()
-        .is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some(stream::BACKUP_STREAM_CAPABILITY))))
+    let lists = |name: &str| {
+        info[stream::FIRMWARE_INFO_CAPABILITIES_KEY]
+            .as_array()
+            .is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some(name)))
+    };
+    let streams = lists(stream::BACKUP_STREAM_CAPABILITY);
+    Ok(BoardBackup { streams, personas: streams && lists(stream::BACKUP_PERSONAS_CAPABILITY) })
 }
 
-/// The whole export, streamed if the board streams, else its one frame.
-pub(crate) fn export(e: &mut dyn Exchange) -> Result<BackupPayload, BackendError> {
+/// The whole export: stream version 2 if the board carries personas,
+/// version 1 if it streams, else (a board from before the stream answers
+/// the version 1 request so) its one frame.
+pub(crate) fn export(e: &mut dyn Exchange, board: BoardBackup) -> Result<BackupPayload, BackendError> {
+    let request = if board.personas { stream::EXPORT_PERSONAS_REQUEST } else { stream::EXPORT_STREAM_REQUEST };
     let first = e.exchange(
         FRAME_TYPE_BACKUP_EXPORT_REQUEST,
-        &[stream::EXPORT_STREAM_REQUEST],
+        &[request],
         &[FRAME_TYPE_BACKUP_STREAM_BEGIN, FRAME_TYPE_BACKUP_EXPORT_RESPONSE],
         EXPORT_REQUEST_SECS,
     )?;
@@ -128,7 +173,7 @@ pub(crate) fn export(e: &mut dyn Exchange) -> Result<BackupPayload, BackendError
     }
     // The manifest first, then the parse: nothing is read from a stream
     // that is not the one the board declared.
-    assemble_export(&records, &manifest).map_err(|e| internal(format!("backup stream failed its check: {e:?}")))
+    assemble_export(&records, &manifest, begin.version).map_err(|e| internal(format!("backup stream failed its check: {e:?}")))
 }
 
 /// One chunk, asked again after "low memory" a few times.
@@ -150,22 +195,44 @@ fn request_chunk(e: &mut dyn Exchange, session: &stream::SessionId, from: u16) -
     }
 }
 
-/// Restore `payload` (the identities this board holds): the record stream
-/// when `streams`, else the one frame.
-pub(crate) fn import(e: &mut dyn Exchange, payload: &BackupPayload, streams: bool) -> Result<(), BackendError> {
-    if !streams {
-        return import_one_frame(e, payload);
+/// Restore `payload` (the identities this board holds): stream version 2
+/// with its personas when the board carries them, else without them, by
+/// the record stream when the board streams, else the one frame.
+pub(crate) fn import(e: &mut dyn Exchange, payload: &BackupPayload, board: BoardBackup) -> Result<ImportOutcome, BackendError> {
+    if !board.personas {
+        let (bare, left_out) = payload.without_personas();
+        if board.streams {
+            import_stream_walk(e, &bare, STREAM_VERSION)?;
+        } else {
+            import_one_frame(e, &bare)?;
+        }
+        return Ok(ImportOutcome { personas_left_out: left_out, personas_sent: 0 });
     }
-    let (records, manifest) = import_stream(payload).map_err(|e| match e {
+    import_stream_walk(e, payload, STREAM_VERSION_PERSONAS)?;
+    let personas_sent = payload.masters.iter().filter_map(|m| m.personas.as_ref()).map(|l| l.entries().len()).sum();
+    Ok(ImportOutcome { personas_left_out: 0, personas_sent })
+}
+
+/// The record stream walk in `version`: BEGIN (version 2 declaring its
+/// persona count), every chunk, COMMIT.
+fn import_stream_walk(e: &mut dyn Exchange, payload: &BackupPayload, version: u8) -> Result<(), BackendError> {
+    let (records, manifest, personas) = import_stream_for(payload, version).map_err(|e| match e {
         ExportStreamError::RecordTooLarge { master_slot, slot_index } => {
             BackendError::Refused(stream::record_too_large_reason(master_slot, slot_index))
         }
+        ExportStreamError::TooManyPersonas => BackendError::Refused(TOO_MANY_PERSONAS.into()),
         other => internal(format!("backup stream could not be built: {other:?}")),
     })?;
+    debug_assert!(usize::from(personas) <= MAX_BACKUP_PERSONAS);
     let records = Zeroizing::new(records);
+    let begin = if version == STREAM_VERSION_PERSONAS {
+        encode_import_begin_v2(&manifest, personas).to_vec()
+    } else {
+        encode_import_begin(&manifest).to_vec()
+    };
     let reply = e.exchange(
         FRAME_TYPE_BACKUP_IMPORT_BEGIN,
-        &encode_import_begin(&manifest),
+        &begin,
         &[FRAME_TYPE_BACKUP_IMPORT_ACK, FRAME_TYPE_BACKUP_IMPORT_RESPONSE],
         CHUNK_SECS,
     )?;
@@ -262,9 +329,61 @@ pub(crate) fn import_refusal_words(code: u8) -> String {
         c if c == ImportRefusal::StorageFault as u8 => "board storage fault; the restore could not be undone",
         c if c == ImportRefusal::TransferIncomplete as u8 => "backup transfer incomplete; nothing was changed",
         c if c == ImportRefusal::LowMemory as u8 => "board low on memory; nothing was changed",
+        // Sapwood's contract: these two words, and TOO_MANY_PERSONAS, end in
+        // RESTORE_WITHOUT_PERSONAS, the cue to offer the restore without
+        // them (code 13 too: a backup from a larger board must still
+        // restore its pairings onto a smaller one).
+        c if c == ImportRefusal::PersonaMismatch as u8 => {
+            "backup holds a persona this board's identity does not derive; restore without personas"
+        }
+        c if c == ImportRefusal::PersonaRoom as u8 => {
+            "board has no room for the backup's personas, or its persona storage needs repair; restore without personas"
+        }
         other => return format!("restore refused (code {other})"),
     };
     words.to_string()
+}
+
+/// How long the identity list read after a restore waits. A timeout
+/// disables the serial session until heartwoodd restarts, so this read,
+/// which the restore does not need, is given far longer than the board
+/// takes (it answers PROVISION_LIST at once once 0x53 is out).
+const LIST_SECS: u64 = 30;
+
+/// Every signing pubkey PROVISION_LIST names (masters and personas), for
+/// the relay loop's subscription after a restore has added personas. A row
+/// whose `npub` does not decode is skipped.
+pub(crate) fn signing_pubkeys(e: &mut dyn Exchange) -> Result<Vec<[u8; 32]>, BackendError> {
+    let reply = e.exchange(FRAME_TYPE_PROVISION_LIST, &[], &[FRAME_TYPE_PROVISION_LIST_RESPONSE], LIST_SECS)?;
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_slice(&reply.payload).map_err(|e| internal(format!("provision list JSON parse failed: {e}")))?;
+    Ok(listed_keys(&rows))
+}
+
+/// The keys a PROVISION_LIST answer names (each row's `npub`; a row whose
+/// `npub` does not decode is skipped).
+pub(crate) fn listed_keys(rows: &[serde_json::Value]) -> Vec<[u8; 32]> {
+    rows.iter()
+        .filter_map(|row| row.get("npub").and_then(|v| v.as_str()))
+        .filter_map(heartwood_common::encoding::decode_npub)
+        .collect()
+}
+
+/// Whether a restore that went through can have given the board a signing
+/// key it did not have, so that the identity list is worth reading again:
+/// personas were sent (not left out, `without_personas` or an older board),
+/// and at least one of them is not among the keys the board last listed
+/// (`known`; a merge only adds, so a carried key it named already is not
+/// new). A carried pubkey that is not 64 hex digits never reached the board.
+pub(crate) fn restore_may_add_keys(payload: &BackupPayload, outcome: ImportOutcome, known: &[[u8; 32]]) -> bool {
+    outcome.personas_sent > 0
+        && payload
+            .masters
+            .iter()
+            .filter_map(|m| m.personas.as_ref())
+            .flat_map(|l| l.entries())
+            .filter_map(|p| heartwood_common::hex::hex_decode(&p.pubkey).ok()?.try_into().ok())
+            .any(|key: [u8; 32]| !known.contains(&key))
 }
 
 #[cfg(test)]

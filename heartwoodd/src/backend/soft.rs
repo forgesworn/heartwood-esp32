@@ -2485,4 +2485,87 @@ mod tests {
         assert!(!rendered.contains('\n'), "raw newline leaked into log: {rendered}");
         assert!(rendered.len() <= 34, "not truncated: {rendered}");
     }
+
+    /// Soft mode's keystore and slot replies must not change by a byte when
+    /// `ConnectSlot`'s in-RAM layout does. Every readable table of common's
+    /// golden pairing corpus becomes one master's slots; the keystore JSON,
+    /// `list_slots` (the redacted slots), an `update_slot` patch carrying
+    /// duplicate and unknown method names (Soft mode validates none), and a
+    /// `create_slot` reply (redacted, so free of the random secret) are
+    /// compared with `tests/fixtures/soft-golden-v1.json`, written by this
+    /// test before that change (`PAIRING_GOLDEN_BLESS=1`).
+    #[test]
+    fn soft_keystore_and_slot_replies_match_the_golden_bytes() {
+        let corpus: Value = serde_json::from_str(
+            &std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../common/tests/fixtures/pairing-golden-v1.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        let masters: Vec<Value> = corpus["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["refused"] != true)
+            .enumerate()
+            .map(|(n, c)| {
+                serde_json::json!({
+                    "slot": n, "label": c["name"], "secret_key": "11".repeat(32), "mode": "soft",
+                    "connection_slots": serde_json::from_str::<Value>(c["input"].as_str().unwrap()).unwrap(),
+                })
+            })
+            .collect();
+        let keystore: Keystore = serde_json::from_value(serde_json::json!({ "masters": masters })).unwrap();
+        let count = keystore.masters.len() as u8;
+
+        let keystore_in = serde_json::to_string(&keystore).unwrap();
+        let mut out = serde_json::Map::new();
+        out.insert("keystore".into(), Value::String(keystore_in));
+        // One backend per master: a failed save leaves the keystore unable to
+        // save again, which would hide what every later master does.
+        for m in 0..count {
+            let dir = TempDir::new().unwrap();
+            let backend = make_cheap_backend(&dir);
+            backend.state.write().unwrap().as_mut().unwrap().keystore = keystore.clone();
+            let reply = |r: Result<Value, BackendError>| match r {
+                Ok(v) => v.to_string(),
+                Err(e) => format!("error: {e:?}"),
+            };
+            out.insert(format!("list {m}"), Value::String(backend.list_slots(m).unwrap().to_string()));
+            let slots = backend.state_read().as_ref().unwrap().keystore.masters[m as usize].connection_slots.clone();
+            if slots.len() < 16 {
+                out.insert(format!("create {m}"), Value::String(reply(backend.create_slot(m, "new app"))));
+            }
+            if let Some(first) = slots.first() {
+                // Soft mode validates no patch: an extended slot then refuses to
+                // serialise, so the save fails and RAM keeps the patch.
+                let patch = serde_json::json!({
+                    "label": "renamed",
+                    "allowed_methods": ["sign_event", "custom", "sign_event", "", "get_public_key", 7],
+                    "allowed_kinds": [1, 1, 30023],
+                });
+                out.insert(format!("update {m}"), Value::String(reply(backend.update_slot(m, first.slot_index, patch))));
+            }
+            // Created slots carry random secrets: compare redacted.
+            let after: Vec<Value> = backend.state_read().as_ref().unwrap().keystore.masters[m as usize]
+                .connection_slots
+                .iter()
+                .map(|s| serde_json::to_value(policy::redact_slot(s)).unwrap())
+                .collect();
+            out.insert(format!("after {m}"), Value::String(Value::Array(after).to_string()));
+        }
+        let now = Value::Object(out);
+
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/soft-golden-v1.json");
+        if std::env::var_os("PAIRING_GOLDEN_BLESS").is_some() {
+            std::fs::create_dir_all(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures")).unwrap();
+            std::fs::write(fixture, serde_json::to_string_pretty(&now).unwrap() + "\n").unwrap();
+            return;
+        }
+        let golden: Value = serde_json::from_str(&std::fs::read_to_string(fixture).unwrap()).unwrap();
+        let (now, golden) = (now.as_object().unwrap(), golden.as_object().unwrap());
+        assert_eq!(now.len(), golden.len());
+        for (k, want) in golden {
+            assert_eq!(&now[k], want, "{k}");
+        }
+    }
 }

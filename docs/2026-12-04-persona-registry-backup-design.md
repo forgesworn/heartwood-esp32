@@ -606,7 +606,8 @@ documentation.
 - **Unreadable count on export.** `H.personas_unreadable` is the stored
   `pcnt` less the entries exported, so entries in a chunk that does not
   load and entries whose master is not loaded both count.
-- **Trim scope** (narrowed by the review, 7.9). A rolled-back restore
+- **Trim scope** (narrowed by the review, 7.9; a registry with data past
+  its count is refused before the card, 7.9 item 12). A rolled-back restore
   clears exactly the chunks it wrote (`clear_restored`, from the count's
   chunk to the last one that holds what it wrote, none if it wrote none). The boot trim (after the fail-closed
   recovery loop, best-effort, logged) cuts back only the chunk the count
@@ -779,7 +780,8 @@ top of the chunked backup's contract (chunked design 13.6):
    them.
 5. Words for code 12, "backup holds a persona this board's identity does
    not derive; restore without personas", and code 13, "board has no room
-   for the backup's personas; restore without personas". A refusal whose
+   for the backup's personas, or its persona storage needs repair; restore
+   without personas". A refusal whose
    words end in "restore without personas" is the cue to offer that
    restore: the same file with every persona list dropped. Code 12 now
    arrives after the owner has held the RESTORE card, code 13 before any
@@ -799,7 +801,7 @@ top of the chunked backup's contract (chunked design 13.6):
 - Nothing is bench-run (checklist section 51), including the time to
   re-derive 64 personas after the hold on a T-Display.
 - Images (M4 release builds): T-Display, after the review fixes,
-  2,375,408 bytes against 2,354,704 at 6569060 (+20,704), 770,320 spare of
+  2,375,984 bytes against 2,354,704 at 6569060 (+21,280), 769,744 spare of
   3,145,728 (before them 2,372,384, +17,680). Measured before the review
   fixes only, so a few hundred bytes low now: C6 2,311,792 bytes, 833,936
   spare of its 3 MB slot (no baseline built); Heltec V3 2,140,256 bytes,
@@ -866,3 +868,22 @@ top of the chunked backup's contract (chunked design 13.6):
 11. **Sweeps compare every entry in full** (identity, purpose, index,
     label, key), seed varied entries, and end each case with an ordinary
     `add` after the boots.
+12. **A restore never starts afresh a chunk that holds data** (re-review of
+    `8e802b4`). With `pcnt` lost (an erase-first rewrite cut or failed) or
+    lowered by `reconcile_count` over a damaged chunk, the owner's personas
+    can sit in chunks wholly past the count; the batch cursor starts such a
+    chunk afresh without reading it, and a rollback removed it while
+    answering code 8. A restore that adds personas is now refused before
+    the card, code 13, when any chunk wholly past the count (every chunk,
+    with no `pcnt`) holds data (`personas::data_past_count`,
+    `RESTORE_NEEDS_REPAIR`), so the bytes stay for a raw-dump recovery;
+    it looks only at which keys exist. `restore_with` refuses the same
+    registry with nothing written, so `clear_restored` only ever removes
+    chunks the restore itself created. Code 13's words now read "board has
+    no room for the backup's personas, or its persona storage needs repair;
+    restore without personas". `add` is unchanged. The cost: a cut
+    restore's chunk past the count looks the same, so persona restores are
+    refused after such a cut until ordinary adds grow the count over it
+    (the pairings still restore without personas). `restore_room` now also
+    plans the `pcnt` = 0 write a board with no count gets first (it was
+    planned as one count write).

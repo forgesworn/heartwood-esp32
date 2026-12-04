@@ -4672,9 +4672,11 @@ and `largest_block` before and after each transfer.
    restore, no persona added.
 7. Room: on a board holding enough personas that the file's would pass the
    cap (64 on the T-Display), restore. Expected: code 13 before any card,
-   "board has no room for the backup's personas; restore without
-   personas", nothing changed; then `--without-personas` restores the
-   pairings.
+   "board has no room for the backup's personas, or its persona storage
+   needs repair; restore without personas", nothing changed; then
+   `--without-personas` restores the pairings. The same refusal answers a
+   board whose registry holds data past its count (step 9's power cut can
+   leave that); the log names which.
 8. Locked board: with a PIN or vault set and the board locked, try the
    restore. Expected: the locked loop does not serve the stream frames
    (no BEGIN ACK); unlock, and it restores as step 3. (An identity still

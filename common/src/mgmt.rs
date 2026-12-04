@@ -456,10 +456,11 @@ pub const LIST_CLIENTS_PAGED_CAPABILITY: &str = "list_clients_paged_v1";
 
 /// The most bytes a page of `list_clients` or of the USB slot list is
 /// filled to, the whole reply included (id, envelope and `next`), unless its
-/// one slot alone is larger. 8 KB: a page of typical pairings holds seven or
-/// eight, and through NIP-44 it needs no contiguous block above the 16 KB
-/// floor `relay.rs`'s `response_transportable` asks of any reply. The
-/// largest slot the caps allow with a 64-byte label is about 6.8 KB
+/// one slot alone is larger. 8 KB: 32 typical pairings take five pages (the
+/// largest 7,270 bytes, 19.3 KB peak through NIP-44 on the host), and a page
+/// needs no contiguous block above the 16 KB floor `relay.rs`'s
+/// `response_transportable` asks of any reply. The largest slot the caps
+/// allow with a 64-byte label is a 6,609-byte page
 /// (`tests/list_clients_memory.rs`), so it pages alone, within the budget.
 /// A label is not capped, so a slot with a label of tens of KB makes a page
 /// of its own over the budget, and one over NIP-44's limit is refused as
@@ -1624,6 +1625,25 @@ mod tests {
             let params = serde_json::json!({"from": 0, "master": 1, "identity": "b"});
             assert_eq!(list_clients_request(Some(&params)), Ok(ListClientsRequest::Page { from: 0 }));
         }
+
+        // The relay path, read from its source: in `handle_mgmt_event` the
+        // gate runs on the routed master before anything is decrypted, and
+        // the `list_clients` arm reads that master's table and nothing the
+        // params could name.
+        let relay = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../firmware/src/relay.rs")).unwrap();
+        let handler = &relay[relay.find("fn handle_mgmt_event(").unwrap()..];
+        let handler = &handler[..handler.find("\nfn ").unwrap()];
+        let gate = handler.find("mgmt::is_authorised_operator(&author, identity_op.as_ref(), device_op.as_ref())").unwrap();
+        let decrypt = handler.find("nip44::decrypt(").unwrap();
+        let arm_at = handler.find("if method == \"list_clients\" {").unwrap();
+        assert!(gate < decrypt && decrypt < arm_at);
+        assert!(handler[..gate].contains("let identity_op = ctx.masters[master_idx].operator;"));
+        let arm = &handler[arm_at..];
+        let arm = &arm[..arm.find("\n        }\n").unwrap()];
+        assert!(arm.contains("let master_slot = ctx.masters[master_idx].slot;"), "{arm}");
+        assert!(arm.contains("ctx.policy_engine.list_slots(master_slot)"), "{arm}");
+        assert_eq!(arm.matches("req.").count(), 1, "params are read once, for the cursor: {arm}");
+        assert!(arm.contains("mgmt::list_clients_request(req.get(\"params\"))"), "{arm}");
     }
 
     #[cfg(feature = "nip46")]

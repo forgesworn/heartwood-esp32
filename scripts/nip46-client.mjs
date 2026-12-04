@@ -15,6 +15,8 @@
 //     --method connect --params '["<targetHex>","<slotSecret>"]'
 //   node scripts/nip46-client.mjs --target <identityHex> --client-key-file k.key \
 //     --method sign_event --params-file template.json   (template → [json])
+//   node scripts/nip46-client.mjs ... --method connect --params-array-file p.json
+//     (p.json holds the whole params array, so a slot secret stays off argv)
 //   [--relay wss://...] [--timeout 30000]
 //   [--press now|never|<seconds>]   what the spoken prompt tells the owner:
 //     press now (default), do NOT press, or wait n seconds and then press
@@ -38,6 +40,7 @@ const METHOD = arg(argv, '--method')
 const TIMEOUT = Number(arg(argv, '--timeout', '30000'))
 const KEY_FILE = arg(argv, '--client-key-file')
 const PARAMS_FILE = arg(argv, '--params-file')
+const PARAMS_ARRAY_FILE = arg(argv, '--params-array-file')
 const PRESS = arg(argv, '--press', 'now')
 
 if (!TARGET || !METHOD || !KEY_FILE || !/^[0-9a-f]{64}$/.test(TARGET)) {
@@ -47,9 +50,11 @@ if (!TARGET || !METHOD || !KEY_FILE || !/^[0-9a-f]{64}$/.test(TARGET)) {
   )
   exit(2)
 }
-const params = PARAMS_FILE
-  ? [readFileSync(PARAMS_FILE, 'utf8').trim()]
-  : JSON.parse(arg(argv, '--params', '[]'))
+const params = PARAMS_ARRAY_FILE
+  ? JSON.parse(readFileSync(PARAMS_ARRAY_FILE, 'utf8'))
+  : PARAMS_FILE
+    ? [readFileSync(PARAMS_FILE, 'utf8').trim()]
+    : JSON.parse(arg(argv, '--params', '[]'))
 
 if (!existsSync(KEY_FILE)) {
   writeFileSync(KEY_FILE, `${randomBytes(32).toString('hex')}\n`, { mode: 0o600 })

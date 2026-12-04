@@ -15,6 +15,11 @@
 //   node scripts/backup-stream.mjs import --port <port> --secret-file <path> --in <file>
 //        [--stop-after <n>]   send n chunks, then stop without COMMIT
 //        [--corrupt]          flip one byte in the last chunk's records
+//        [--without-personas] send the file with every persona list dropped
+//
+// A board listing backup_personas_v1 is asked for, and sent, stream version
+// 2 with the persona registry; any other board version 1, and a file's
+// personas are then left out and counted (checklist section 51).
 //
 // A plaintext backup carries every pairing's secret and the bridge secret.
 // --out is for a bench board's dummy identities only; delete the file after.
@@ -28,25 +33,30 @@ import { openFramedPort, readPortArg } from './lib/port.mjs'
 import { authenticateSession } from './lib/session-auth.mjs'
 import {
   assembleExport,
-  boardStreams,
+  boardBackup,
   chunkRanges,
   decodeExportBegin,
   decodeExportChunk,
   decodeImportAck,
   encodeChunkRequest,
   encodeImportBegin,
+  encodeImportBeginV2,
   encodeImportChunk,
   END_OF_STREAM,
+  EXPORT_PERSONAS_REQUEST,
   EXPORT_STREAM_REQUEST,
   FRAME,
   importAnswer,
   importStream,
   IMPORT_BUDGET,
+  readablePersonas,
+  STREAM_VERSION_PERSONAS,
+  withoutPersonas,
 } from './lib/backup-stream.mjs'
 
 const SESSION_AUTH = 0x21
 const SESSION_ACK = 0x22
-const USAGE = 'usage: node scripts/backup-stream.mjs info|export|import --port <port> [--secret-file <path>] [--in <file>] [--out <file>] [--compare] [--stop-after <n>] [--corrupt]'
+const USAGE = 'usage: node scripts/backup-stream.mjs info|export|import --port <port> [--secret-file <path>] [--in <file>] [--out <file>] [--compare] [--stop-after <n>] [--corrupt] [--without-personas]'
 
 const arg = (name) => {
   const i = argv.indexOf(name)
@@ -70,10 +80,10 @@ const stopAfter = arg('--stop-after') === undefined ? Infinity : Number(arg('--s
 
 const session = await openFramedPort(PORT, { env }).catch((error) => fail(error.message))
 
-async function streams() {
+async function capabilities() {
   const info = await session.request(FRAME.FIRMWARE_INFO, [FRAME.FIRMWARE_INFO_RESPONSE], { deadlineMs: 20_000 })
   if (!info || info.type !== FRAME.FIRMWARE_INFO_RESPONSE) fail('No FIRMWARE_INFO reply.')
-  return boardStreams(info.payload.toString('utf8'))
+  return boardBackup(info.payload.toString('utf8'))
 }
 
 async function authenticate() {
@@ -100,13 +110,15 @@ async function once(type, want, payload) {
 function summary(payload) {
   const slots = payload.masters.reduce((n, m) => n + m.connection_slots.length, 0)
   const notes = Array.isArray(payload.note_inventory) ? payload.note_inventory.length : 0
-  return `${payload.masters.length} identities, ${slots} pairings, ${notes} inventory notes`
+  const personas = payload.masters.reduce((n, m) => n + readablePersonas(m).length, 0)
+  const unread = payload.persona_registry_unreadable ? `, ${payload.persona_registry_unreadable} unreadable` : ''
+  return `${payload.masters.length} identities, ${slots} pairings, ${personas} personas${unread}, ${notes} inventory notes`
 }
 
-async function exportStream() {
+async function exportStream(board) {
   console.log('Export requested: hold the button on the board.')
   const first = await session.requestApproval(FRAME.EXPORT_REQUEST, [FRAME.STREAM_BEGIN, FRAME.EXPORT_RESPONSE], {
-    payload: EXPORT_STREAM_REQUEST,
+    payload: board.personas ? EXPORT_PERSONAS_REQUEST : EXPORT_STREAM_REQUEST,
     timeoutMs: 45_000,
   })
   if (!first) fail('No answer to the export request.')
@@ -117,7 +129,7 @@ async function exportStream() {
   }
   const begin = decodeExportBegin(first.payload)
   if (!begin) fail('Unreadable BEGIN.')
-  console.log(`BEGIN: ${begin.manifest.records} records, ${begin.manifest.bytes} bytes, budget ${begin.budget}.`)
+  console.log(`BEGIN: version ${begin.version}, ${begin.manifest.records} records, ${begin.manifest.bytes} bytes, budget ${begin.budget}.`)
   const parts = []
   let from = 0
   let chunks = 0
@@ -137,7 +149,7 @@ async function exportStream() {
   }
   const closed = await once(FRAME.CHUNK_REQUEST, [ACK], encodeChunkRequest(begin.session, END_OF_STREAM))
   if (closed.type !== ACK) console.log(`Closing the session answered: ${nackWords(closed)}`)
-  const payload = assembleExport(Buffer.concat(parts), begin.manifest)
+  const payload = assembleExport(Buffer.concat(parts), begin.manifest, begin.version)
   console.log(`Stream checked against its SHA-256: ${chunks} chunks in ${Date.now() - started} ms; ${summary(payload)}.`)
   return { payload, streamed: true }
 }
@@ -153,13 +165,26 @@ async function exportOneFrame() {
   return JSON.parse(reply.payload.toString('utf8'))
 }
 
-async function importFile() {
+async function importFile(board) {
   const file = arg('--in')
   if (!file) fail(USAGE)
-  const payload = JSON.parse(readFileSync(file, 'utf8'))
-  const { stream, manifest } = importStream(payload)
-  console.log(`Import: ${summary(payload)}; ${manifest.records} records, ${manifest.bytes} bytes.`)
-  const begun = await once(FRAME.IMPORT_BEGIN, [FRAME.IMPORT_ACK, FRAME.IMPORT_RESPONSE], encodeImportBegin(manifest))
+  let payload = JSON.parse(readFileSync(file, 'utf8'))
+  if (!board.personas || argv.includes('--without-personas')) {
+    const { payload: bare, leftOut } = withoutPersonas(payload)
+    if (leftOut > 0) console.log(`${leftOut} personas left out (${board.personas ? '--without-personas' : 'the board does not list backup_personas_v1'}).`)
+    payload = bare
+  }
+  const v2 = board.personas && !argv.includes('--without-personas')
+  let built
+  try {
+    built = importStream(payload, v2 ? STREAM_VERSION_PERSONAS : undefined)
+  } catch (error) {
+    fail(error.message)
+  }
+  const { stream, manifest, personas } = built
+  console.log(`Import: ${summary(payload)}; ${manifest.records} records, ${manifest.bytes} bytes${v2 ? `, ${personas} personas (version 2)` : ''}.`)
+  const beginFrame = v2 ? encodeImportBeginV2(manifest, personas) : encodeImportBegin(manifest)
+  const begun = await once(FRAME.IMPORT_BEGIN, [FRAME.IMPORT_ACK, FRAME.IMPORT_RESPONSE], beginFrame)
   if (begun.type === NACK) fail(`BEGIN refused: ${nackWords(begun)}`)
   if (begun.type === FRAME.IMPORT_RESPONSE) fail(`BEGIN refused: ${importAnswer(begun.payload).words}`)
   const ack = decodeImportAck(begun.payload)
@@ -203,15 +228,18 @@ async function importFile() {
   console.log(result.ok ? 'Restored.' : `Refused (code ${result.code}): ${result.words}`)
 }
 
-const capable = await streams()
-console.log(capable ? 'The board streams (backup_stream_v1).' : 'The board does not list backup_stream_v1.')
+const board = await capabilities()
+console.log(board.streams ? 'The board streams (backup_stream_v1).' : 'The board does not list backup_stream_v1.')
+if (board.personas) console.log('It carries personas (backup_personas_v1): stream version 2.')
+const capable = board.streams
 if (command === 'export') {
   await authenticate()
-  const streamed = await exportStream()
+  const streamed = await exportStream(board)
   if (streamed && argv.includes('--compare')) {
     const whole = await exportOneFrame()
     if (whole) {
-      const same = isDeepStrictEqual(streamed.payload, whole)
+      // The one frame never carries personas: compare without them.
+      const same = isDeepStrictEqual(withoutPersonas(streamed.payload).payload, whole)
       console.log(same ? 'The streamed export equals the one-frame export.' : 'MISMATCH: the two exports differ.')
       if (!same) process.exitCode = 1
     }
@@ -224,6 +252,6 @@ if (command === 'export') {
 } else if (command === 'import') {
   if (!capable) fail('This board has no stream import; use Sapwood or heartwoodd.')
   await authenticate()
-  await importFile()
+  await importFile(board)
 }
 session.close()

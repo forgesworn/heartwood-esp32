@@ -70,6 +70,12 @@ pub enum BackendError {
     /// oversize request surfaced as a bare frame-build failure or, worse, as a
     /// silent timeout from the device.
     RequestTooLarge { bytes: usize, limit: usize },
+    /// The signer refused the request and said why: a Hard-mode NACK's text
+    /// (`slot list too large`, `backup too large for one frame`, `bad slot
+    /// list cursor`, a refused label), or Soft mode's own refusal of the same
+    /// request. Carried verbatim so the manager can show it or match on it;
+    /// a bare NACK carries no reason and keeps its old mapping.
+    Refused(String),
     /// An internal error with a human-readable description.
     Internal(String),
 }
@@ -92,6 +98,7 @@ impl fmt::Display for BackendError {
                 f,
                 "request is {bytes} bytes; this signer accepts at most {limit}"
             ),
+            BackendError::Refused(reason) => write!(f, "{reason}"),
             BackendError::Internal(msg)   => write!(f, "internal error: {msg}"),
         }
     }

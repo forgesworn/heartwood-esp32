@@ -165,7 +165,7 @@ impl SerialBackend {
                                 return Ok(f);
                             }
                             if f.frame_type == FRAME_TYPE_NACK {
-                                return Err(BackendError::Internal("ESP32 sent NACK".into()));
+                                return Err(nack_error(&f.payload));
                             }
                             // Unexpected frame type -- keep hunting.
                         }
@@ -366,6 +366,20 @@ impl SerialBackend {
     }
 }
 
+/// What an unexpected NACK means to the caller: its reason verbatim when the
+/// firmware gave one (`slot list too large`, `backup too large for one
+/// frame`, `bad slot list cursor`, `slots full`, ...), else the old generic
+/// error. The reason is the device's own ASCII text; anything else in the
+/// payload is replaced, never passed on as bytes.
+fn nack_error(payload: &[u8]) -> BackendError {
+    let reason = String::from_utf8_lossy(payload).trim().to_string();
+    if reason.is_empty() {
+        BackendError::Internal("ESP32 sent NACK".into())
+    } else {
+        BackendError::Refused(reason)
+    }
+}
+
 /// One answer to a paged CONNSLOT_LIST request for the page at `from`:
 /// appends its slots and returns the next page's `from`, `None` at the end.
 /// A bare array is an older firmware's whole list, the only answer it
@@ -413,6 +427,19 @@ mod timeout_tests {
         assert!(backend.acquire().is_ok());
         assert!(matches!(backend.poison_on_timeout(), BackendError::DeviceTimeout));
         assert!(matches!(backend.acquire(), Err(BackendError::DeviceSessionLost)));
+    }
+
+    #[test]
+    fn a_nack_reason_reaches_the_caller_and_a_bare_nack_keeps_its_old_error() {
+        for reason in ["slot list too large", "backup too large for one frame", "bad slot list cursor", "slots full"] {
+            let err = nack_error(reason.as_bytes());
+            assert!(matches!(&err, BackendError::Refused(r) if r == reason), "{err:?}");
+            assert_eq!(err.to_string(), reason);
+        }
+        assert!(matches!(nack_error(b" low memory \n"), BackendError::Refused(r) if r == "low memory"));
+        for bare in [&b""[..], b"  "] {
+            assert!(matches!(nack_error(bare), BackendError::Internal(m) if m == "ESP32 sent NACK"));
+        }
     }
 
     #[test]
@@ -667,7 +694,12 @@ impl SigningBackend for SerialBackend {
         )?;
 
         if resp.frame_type == FRAME_TYPE_NACK {
-            return Err(BackendError::Denied);
+            // A bare NACK is the owner declining the card; one with words is
+            // a refusal before it (a label over the cap, a bad flag).
+            return Err(match nack_error(&resp.payload) {
+                refused @ BackendError::Refused(_) => refused,
+                _ => BackendError::Denied,
+            });
         }
 
         // Firmware responds with "ok" or "not found" as plain text.

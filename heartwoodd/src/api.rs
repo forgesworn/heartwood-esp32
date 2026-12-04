@@ -195,6 +195,11 @@ fn backend_to_http(err: BackendError) -> Response {
             )
                 .into_response()
         }
+        // 422 rather than 500: the daemon and the signer are both fine, the
+        // signer refused this request and said why, word for word.
+        BackendError::Refused(reason) => {
+            api_err(StatusCode::UNPROCESSABLE_ENTITY, reason)
+        }
         BackendError::Internal(msg) => {
             api_err(StatusCode::INTERNAL_SERVER_ERROR, msg)
         }
@@ -994,5 +999,18 @@ mod tests {
         assert!(!token_matches("abc123", "abc12"));
         assert!(!token_matches("abc123", "abc1234"));
         assert!(!token_matches("abc123", ""));
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    #[test]
+    fn a_signer_refusal_is_a_422_not_a_daemon_fault() {
+        let refused = backend_to_http(BackendError::Refused("slot list too large".into()));
+        assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let internal = backend_to_http(BackendError::Internal("ESP32 sent NACK".into()));
+        assert_eq!(internal.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

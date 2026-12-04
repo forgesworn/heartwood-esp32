@@ -147,6 +147,12 @@ impl GrantSnapshot {
         self.explicit.len()
     }
 
+    /// Where `key` is in the member list (encoding order), without
+    /// allocating.
+    pub fn member_index(&self, key: &[u8; 32]) -> Option<usize> {
+        self.members.iter().position(|m| &m.key == key)
+    }
+
     /// Keys of all members, in encoding order.
     pub fn client_keys(&self) -> Vec<[u8; 32]> {
         self.members.iter().map(|m| m.key).collect()
@@ -240,29 +246,35 @@ impl GrantSnapshot {
     /// length, so a record can carry it with no length prefix
     /// ([`Self::decode_binary_prefix`]).
     pub fn encode_binary_into(&self, out: &mut Vec<u8>) {
-        out.push(VERSION);
-        out.push(self.members.len() as u8);
-        out.push(self.legacy_tags.len() as u8);
-        out.push(if self.legacy_bound.is_some() { 1 } else { 0 });
-        out.push(self.explicit.len() as u8);
+        self.encode_binary_with(|bytes| out.extend_from_slice(bytes));
+    }
+
+    /// The canonical binary form, handed to `put` piece by piece, so a caller
+    /// can count it or compare it with stored bytes without a buffer.
+    pub fn encode_binary_with(&self, mut put: impl FnMut(&[u8])) {
+        put(&[
+            VERSION,
+            self.members.len() as u8,
+            self.legacy_tags.len() as u8,
+            if self.legacy_bound.is_some() { 1 } else { 0 },
+            self.explicit.len() as u8,
+        ]);
 
         for tag in &self.legacy_tags {
-            out.extend_from_slice(tag);
+            put(tag);
         }
         if let Some(b) = &self.legacy_bound {
-            out.extend_from_slice(b);
+            put(b);
         }
 
         for m in &self.members {
-            out.extend_from_slice(&m.key);
-            out.push(m.flags);
-            out.push((m.revoked_mask & 0xff) as u8);
-            out.push(((m.revoked_mask >> 8) & 0xff) as u8);
+            put(&m.key);
+            put(&[m.flags, (m.revoked_mask & 0xff) as u8, ((m.revoked_mask >> 8) & 0xff) as u8]);
         }
 
         for (idx, id) in &self.explicit {
-            out.push(*idx);
-            out.extend_from_slice(id);
+            put(&[*idx]);
+            put(id);
         }
     }
 

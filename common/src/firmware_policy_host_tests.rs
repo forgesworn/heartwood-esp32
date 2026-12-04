@@ -2582,9 +2582,10 @@ fn a_table_the_record_cannot_hold_is_still_saved_as_json() {
     assert_eq!(stored_table(&nvs), stored, "and is not migrated");
 }
 
-/// Every firmware before the compact record loads `connslots_N` this way:
-/// its branch on the table and on `master_N_conn`, frozen here from
-/// `load_from_nvs` as it was, with the same JSON reader (`slot_codec`,
+/// Firmware from 0.18.0-beta.13 (`ce6bf30`) up to the compact record loads
+/// `connslots_N` this way: its branch on the table and on `master_N_conn`,
+/// copied here by hand from `load_from_nvs` at `fd790af` (a frozen copy, not
+/// the shipped binary), with the same JSON reader (`slot_codec`,
 /// unchanged). `None` is a quarantined identity; `Some` the slots it serves.
 fn pre_record_loader(nvs: &EspNvs<NvsDefault>) -> Option<Vec<ConnectSlot>> {
     match nvs.blob_len(CONNSLOTS_0) {
@@ -2630,10 +2631,13 @@ fn pre_record_loader(nvs: &EspNvs<NvsDefault>) -> Option<Vec<ConnectSlot>> {
 
 #[test]
 fn older_firmware_quarantines_a_record_and_the_pairings_return_on_upgrade() {
-    // A downgrade: the identity serves no pairing (fail closed), the legacy
-    // credential is not even read, and nothing is rewritten, since a
-    // quarantined identity's table is never written. Back on this firmware
-    // every pairing is there.
+    // A downgrade to beta.13 or later: the identity serves no pairing (fail
+    // closed), the legacy credential is not even read, and nothing is
+    // rewritten, since a quarantined identity's table is never written. The
+    // empty record is quarantined too, where `[]` loaded as no pairings.
+    // Back on this firmware every pairing is there. (Beta.12 and older read
+    // a record as no table: see `pre_quarantine_loader` and
+    // `a_record_is_never_written_beside_the_legacy_credential`.)
     let (nvs, engine) = the_migrated_board();
     let want = engine.list_slots(0).to_vec();
     let record = stored_table(&nvs);
@@ -2659,6 +2663,125 @@ fn older_firmware_quarantines_a_record_and_the_pairings_return_on_upgrade() {
     let bare = EspNvs::new();
     bare.backend.seed(MASTER_0_CONN, &legacy_secret_bytes(0x5E));
     assert_eq!(pre_record_loader(&bare).unwrap()[0].label, "default");
+    // Beta.12 and older: a record is no table, so the pairings are not
+    // served, and with no credential beside it (this firmware never writes
+    // one there) nothing is rebuilt either.
+    let (nvs, _) = the_migrated_board();
+    assert!(!nvs.backend.contains(MASTER_0_CONN));
+    assert!(pre_quarantine_loader(&nvs).is_empty());
+    assert_eq!(pre_quarantine_loader(&bare)[0].label, "default", "the frozen loader is the real one");
+}
+
+/// Firmware up to 0.18.0-beta.12, before the quarantine (`ce6bf30^`),
+/// copied by hand from its `load_from_nvs`: a table that does not parse
+/// falls through to the legacy path, which rebuilds an auto-approving
+/// default pairing from any `master_N_conn` (its read buffer is 128 bytes,
+/// so any length is accepted); with no credential it serves no pairings.
+/// Returns the slots it serves for master 0.
+fn pre_quarantine_loader(nvs: &EspNvs<NvsDefault>) -> Vec<ConnectSlot> {
+    let len = nvs.blob_len(CONNSLOTS_0).ok().flatten().map_or(8192, |len| len.min(64 * 1024));
+    let mut buf = vec![0u8; len];
+    if let Ok(Some(data)) = nvs.get_blob(CONNSLOTS_0, &mut buf) {
+        if let Ok(slots) = serde_json::from_slice::<Vec<ConnectSlot>>(data) {
+            return slots;
+        }
+    }
+    let mut secret = [0u8; 128];
+    match nvs.get_blob(MASTER_0_CONN, &mut secret) {
+        Ok(Some(bytes)) => vec![ConnectSlot {
+            slot_index: 0,
+            label: "default".into(),
+            secret: heartwood_common::hex::hex_encode(bytes),
+            current_pubkey: None,
+            allowed_methods: CONNECT_SAFE_METHODS.iter().map(|s| s.to_string()).collect(),
+            allowed_kinds: vec![],
+            auto_approve: true,
+            signing_approved: false,
+            strict_permissions: false,
+            authorized_pubkeys: vec![],
+            escalate: false,
+            petition_on_deny: false,
+            audit_child_wrap: false,
+            guardian_notice_wrap: false,
+            bound_identity: None,
+            approved_identities: String::new(),
+            was_bound: false,
+            client_grants: None,
+        }],
+        _ => Vec::new(),
+    }
+}
+
+/// What flash may hold once this firmware has written: a record only with
+/// `master_0_conn` proven gone, so even beta.12's loader, which reads a
+/// record as no table, can rebuild no pairing from the credential.
+fn assert_no_record_beside_the_credential(nvs: &EspNvs<NvsDefault>, when: &str) {
+    let record = nvs.backend.get(CONNSLOTS_0).is_some_and(|t| pairing_record::is_record(&t));
+    assert!(!(record && nvs.backend.contains(MASTER_0_CONN)), "{when}: a record beside master_0_conn");
+    if record {
+        assert!(pre_quarantine_loader(nvs).is_empty(), "{when}: beta.12 serves nothing from a record");
+    }
+}
+
+#[test]
+fn a_record_is_never_written_beside_the_legacy_credential() {
+    // A board that has `master_0_conn` and no table yet: the first boot
+    // rebuilds its default pairing and saves it as JSON, keeping the
+    // credential (removing it first would lose both on a failed write). The
+    // next save, beside a present table, removes the credential and writes a
+    // record; while removal fails, it stays JSON.
+    for remove_fails in [false, true] {
+        let mut nvs = EspNvs::new();
+        nvs.backend.seed(MASTER_0_CONN, &legacy_secret_bytes(0x5E));
+        let mut engine = PolicyEngine::load_from_nvs(&mut nvs, 1);
+        assert!(engine.storage_ready(0));
+        assert_eq!(engine.list_slots(0)[0].label, "default");
+        assert!(!pairing_record::is_record(&stored_table(&nvs)), "first save: JSON beside the credential");
+        assert!(nvs.backend.contains(MASTER_0_CONN));
+        assert_no_record_beside_the_credential(&nvs, "first boot");
+        // Beta.12 reads that JSON: the same pairing, nothing more.
+        assert_eq!(pre_quarantine_loader(&nvs).len(), 1);
+
+        if remove_fails {
+            nvs.backend.fail_once(NvsOp::Remove, MASTER_0_CONN, FaultKind::RemoveFail);
+        }
+        engine.create_slot(0, "second app".into(), secret_hex(0x21)).unwrap();
+        assert!(engine.persist_slots(&mut nvs, 0));
+        assert_no_record_beside_the_credential(&nvs, "a save");
+        assert_eq!(pairing_record::is_record(&stored_table(&nvs)), !remove_fails);
+        assert_eq!(nvs.backend.contains(MASTER_0_CONN), remove_fails);
+
+        // The next boot: a JSON table is migrated once the credential goes.
+        restart();
+        let reloaded = PolicyEngine::load_from_nvs(&mut nvs, 1);
+        assert!(reloaded.storage_ready(0));
+        assert!(tables_identical(reloaded.list_slots(0), engine.list_slots(0)));
+        assert!(pairing_record::is_record(&stored_table(&nvs)));
+        assert!(!nvs.backend.contains(MASTER_0_CONN));
+        assert_no_record_beside_the_credential(&nvs, "second boot");
+    }
+}
+
+#[test]
+fn backup_recovery_writes_a_record_only_once_the_credential_is_gone() {
+    for remove_fails in [false, true] {
+        let mut nvs = EspNvs::new();
+        nvs.backend.seed(CONNSLOTS_0, b"corrupt");
+        nvs.backend.seed(MASTER_0_CONN, &legacy_secret_bytes(9));
+        let mut engine = PolicyEngine::load_from_nvs(&mut nvs, 1);
+        assert!(!engine.storage_ready(0));
+        if remove_fails {
+            nvs.backend.fail_once(NvsOp::Remove, MASTER_0_CONN, FaultKind::RemoveFail);
+        }
+        assert!(engine.recover_pairings_for_backup_restore(&mut nvs, 0));
+        let stored = stored_table(&nvs);
+        if remove_fails {
+            assert_eq!(stored, b"[]");
+        } else {
+            assert_eq!(stored, pairing_record::empty_table());
+        }
+        assert_no_record_beside_the_credential(&nvs, "backup recovery");
+    }
 }
 
 /// Run one boot cut after `cut` writes, then a clean boot; check that both
@@ -2682,7 +2805,7 @@ fn cut_boot(seed: &dyn Fn(&EspNvs<NvsDefault>), want: &[ConnectSlot], cut: usize
     nvs.backend.restore_power();
     restart();
     let stored = stored_table(&nvs);
-    let (on_flash, _) = pairing_record::decode_stored(&stored).unwrap_or_else(|e| panic!("cut {cut}: {e}"));
+    let (on_flash, _) = pairing_record::decode_stored(&stored).unwrap_or_else(|e| panic!("cut {cut}: {e:?}"));
     let mut on_flash = on_flash;
     heartwood_common::policy::migrate_client_grants(&mut on_flash).unwrap();
     assert!(tables_identical(&on_flash, want), "cut {cut}: flash holds the old table or the new one");

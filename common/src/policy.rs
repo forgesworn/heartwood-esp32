@@ -1613,7 +1613,7 @@ pub fn narrows_only(before: &ConnectSlot, after: &ConnectSlot) -> bool {
 pub fn slot_table_unsaved(stored: Option<&[u8]>, ram: &[ConnectSlot]) -> bool {
     match stored {
         Some(bytes) if crate::pairing_record::is_record(bytes) => {
-            !crate::pairing_record::encode(ram, usize::MAX).is_ok_and(|encoded| encoded == bytes)
+            !crate::pairing_record::encodes_to(ram, bytes)
         }
         Some(bytes) => !serde_json::to_vec(ram).is_ok_and(|encoded| encoded == bytes),
         None => !ram.is_empty(),

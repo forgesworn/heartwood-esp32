@@ -40,9 +40,16 @@
 //! for each stored position, the index into that canonical list.
 //!
 //! The decoder is strict and canonical: every table has exactly one byte
-//! encoding, and anything else is refused, whole. A table that does not
-//! decode is treated by the loader as any unreadable table is: the identity
-//! is quarantined and no default pairing is synthesised.
+//! encoding, and anything else is refused, whole, with a [`DecodeError`]
+//! naming the rule. A table that does not decode is treated by the loader as
+//! any unreadable table is: the identity is quarantined and no default
+//! pairing is synthesised.
+//!
+//! Memory: encoding allocates only its output buffer, reserved fallibly;
+//! the decoder's canonical check streams the re-encoding against the input
+//! and allocates nothing. The decoded slots themselves, and
+//! `validate_slot_table`'s small working lists, are ordinary infallible
+//! allocations, as every table read always made.
 //!
 //! Only slots that carry a grant snapshot are representable. Since the
 //! client-grants migration every slot that reaches a save does (the boot
@@ -58,7 +65,14 @@ use crate::policy::ConnectSlot;
 
 /// First byte of a record. At or above 0x80 so it is never JSON's first
 /// byte, nor whitespace a JSON reader would skip: every older firmware's
-/// reader fails on it at byte 0 and quarantines the identity.
+/// reader fails on it at byte 0. From 0.18.0-beta.13 that firmware
+/// quarantines the identity (no pairing served, nothing rewritten, nothing
+/// rebuilt from `master_N_conn`), the empty record included, which those
+/// firmwares would have read as `[]`. Up to beta.12 it reads the table as
+/// absent: it serves no pairings, may write a new table over the record
+/// (losing the pairings), and would rebuild an auto-approving default
+/// pairing from `master_N_conn`, which is why no record is ever written
+/// while that credential is on flash ([`encode_for_storage`]).
 pub const MAGIC: u8 = 0xB5;
 /// The only record version this firmware reads or writes.
 pub const VERSION: u8 = 1;
@@ -72,6 +86,8 @@ const MAX_SLOTS: usize = crate::policy::MAX_CONNECT_SLOTS as usize;
 const MAX_METHODS: usize = crate::slot_codec::MAX_METHODS;
 const MAX_METHOD_LEN: usize = 64;
 const MAX_KINDS: usize = 64;
+/// Most client keys in a grant snapshot.
+const MAX_MEMBERS: usize = crate::client_grants::MAX_CLIENTS;
 
 /// The eight booleans, one bit each. Every bit is defined, so there is no
 /// spare bit to refuse; the bit positions are permanent format.
@@ -127,7 +143,8 @@ fn method_bit(name: &str) -> Option<usize> {
 }
 
 /// Which codec a stored table was read with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 pub enum StoredFormat {
     /// This record.
     Record,
@@ -135,8 +152,10 @@ pub enum StoredFormat {
     Json,
 }
 
-/// Why a table was not encoded as a record.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Why a table was not encoded as a record. No `Debug` outside tests: the
+/// firmware never formats it, and every derive is image bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 pub enum EncodeError {
     /// The table fails `policy::validate_slot_table`: no codec writes it.
     Invalid(&'static str),
@@ -146,8 +165,75 @@ pub enum EncodeError {
     Unrepresentable(&'static str),
     /// Longer than the caller's limit (the loader's read cap), in bytes.
     TooLarge(usize),
-    /// The buffer could not be reserved: the heap is short.
+    /// The output buffer could not be reserved: the heap is short.
     OutOfMemory(usize),
+}
+
+/// Why stored bytes were refused, one variant per rule, so a test can pin
+/// the rule that refused them. Carries no text of its own (the firmware
+/// only asks whether a table decoded); `Table` carries
+/// `policy::validate_slot_table`'s, which the firmware has anyway.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub enum DecodeError {
+    /// The bytes end before the record does.
+    Truncated,
+    /// The first byte is not [`MAGIC`].
+    NotRecord,
+    /// A version other than [`VERSION`].
+    Version,
+    /// The CRC-32 does not match the body.
+    Checksum,
+    /// A count over the 16-slot cap.
+    TooManySlots,
+    /// A slot index of 16 or more.
+    SlotIndex,
+    /// A presence bit this version does not define.
+    PresenceBits,
+    /// A label or method name that is not UTF-8.
+    NotUtf8,
+    /// A varint with a trailing zero group.
+    VarintNotMinimal,
+    /// A varint past 64 bits.
+    VarintOverflow,
+    /// A method bit past the end of [`METHODS_V1`].
+    MethodBits,
+    /// More than 32 methods.
+    TooManyMethods,
+    /// A method name stored as a string that is empty or over 64 bytes.
+    MethodLength,
+    /// A [`METHODS_V1`] name stored as a string rather than its bit.
+    TableNameAsString,
+    /// The same method name twice.
+    DuplicateMethod,
+    /// Order bytes that are not a permutation of the methods.
+    OrderNotPermutation,
+    /// Order bytes that reorder the names stored as strings.
+    OrderNotCanonical,
+    /// Order bytes for a list already in canonical order.
+    OrderPresentButCanonical,
+    /// More than 64 kinds.
+    TooManyKinds,
+    /// The same kind twice.
+    DuplicateKind,
+    /// The grant snapshot's own decoder refused it.
+    Snapshot,
+    /// A client-key index past the snapshot's members.
+    KeyIndex,
+    /// More client keys than the snapshot has members.
+    TooManyKeys,
+    /// A client-key index listed twice.
+    KeyListedTwice,
+    /// A snapshot member that is neither the current key nor listed.
+    MemberWithoutKey,
+    /// Bytes between the last slot and the CRC.
+    Trailing,
+    /// The slots decode but break a `policy::validate_slot_table` rule.
+    Table(&'static str),
+    /// The slots decode and validate but do not re-encode to these bytes.
+    NotCanonical,
+    /// Not a record, and not JSON this firmware reads either.
+    UnreadableJson,
 }
 
 /// Whether `bytes` claim to be a record (rather than JSON). The claim is
@@ -173,19 +259,42 @@ fn crc(bytes: &[u8]) -> u32 {
 
 // --- encoding ---------------------------------------------------------------
 
-/// Where [`emit`] writes: counting first, then into a buffer sized from the
-/// count, so the buffer is reserved once and never regrown.
-struct Out<'a> {
-    buf: Option<&'a mut Vec<u8>>,
-    len: usize,
+/// Where [`emit`] sends a table's bytes.
+enum Sink<'a> {
+    /// Nowhere: only their count, so the output buffer is sized before it
+    /// is reserved.
+    Count,
+    /// Into a buffer already reserved for them.
+    Write(&'a mut Vec<u8>),
+    /// Against stored bytes: the decoder's canonical check, with no buffer.
+    Compare(&'a [u8]),
 }
 
-impl Out<'_> {
+/// The emitter's cursor. Emitting allocates nothing: the output buffer, when
+/// there is one, is the caller's.
+struct Out<'a> {
+    sink: Sink<'a>,
+    len: usize,
+    /// For [`Sink::Compare`]: every byte so far matched.
+    same: bool,
+}
+
+impl<'a> Out<'a> {
+    fn new(sink: Sink<'a>) -> Self {
+        Out { sink, len: 0, same: true }
+    }
+
     fn put(&mut self, bytes: &[u8]) {
-        self.len += bytes.len();
-        if let Some(buf) = self.buf.as_deref_mut() {
-            buf.extend_from_slice(bytes);
+        match &mut self.sink {
+            Sink::Count => {}
+            Sink::Write(buf) => buf.extend_from_slice(bytes),
+            Sink::Compare(expected) => {
+                if self.same {
+                    self.same = expected.get(self.len..).is_some_and(|rest| rest.starts_with(bytes));
+                }
+            }
         }
+        self.len += bytes.len();
     }
 
     fn byte(&mut self, b: u8) {
@@ -224,25 +333,26 @@ fn flags_of(slot: &ConnectSlot) -> u8 {
     f
 }
 
-/// A lowercase 64-hex string as its 32 bytes. Callers have validated it.
+/// A lowercase 64-hex string as its 32 bytes, without allocating.
 fn key_bytes(hex: &str) -> Option<[u8; 32]> {
-    crate::policy::decode_client_key(hex)
+    let h = hex.as_bytes();
+    if h.len() != 64 {
+        return None;
+    }
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let mut key = [0u8; 32];
+    for (i, byte) in key.iter_mut().enumerate() {
+        *byte = (nibble(h[2 * i])? << 4) | nibble(h[2 * i + 1])?;
+    }
+    Some(key)
 }
 
-/// The canonical method list: known names in table order, then the others
-/// in the order stored.
-fn canonical_methods(methods: &[String]) -> Vec<&str> {
-    let mut known: Vec<(usize, &str)> = methods
-        .iter()
-        .filter_map(|m| method_bit(m).map(|bit| (bit, m.as_str())))
-        .collect();
-    known.sort_unstable_by_key(|(bit, _)| *bit);
-    known
-        .into_iter()
-        .map(|(_, m)| m)
-        .chain(methods.iter().map(String::as_str).filter(|m| method_bit(m).is_none()))
-        .collect()
-}
+/// No [`METHODS_V1`] bit: the name is stored as a string.
+const NO_BIT: u8 = u8::MAX;
 
 fn emit_slot(slot: &ConnectSlot, out: &mut Out<'_>) -> Result<(), EncodeError> {
     let Some(snapshot) = slot.client_grants.as_ref() else {
@@ -253,39 +363,56 @@ fn emit_slot(slot: &ConnectSlot, out: &mut Out<'_>) -> Result<(), EncodeError> {
     if !slot.approved_identities.is_empty() {
         return Err(EncodeError::Unrepresentable("slot keeps legacy identity tags"));
     }
-    let members = snapshot.client_keys();
+    let members = snapshot.member_count();
     let index_of = |hex: &str| -> Result<u8, EncodeError> {
         let key = key_bytes(hex).ok_or(EncodeError::Invalid("client key not lowercase 64-hex"))?;
-        members
-            .iter()
-            .position(|m| *m == key)
+        snapshot
+            .member_index(&key)
             .map(|i| i as u8)
             .ok_or(EncodeError::Unrepresentable("client key not in the grant snapshot"))
     };
     let current = slot.current_pubkey.as_deref().map(index_of).transpose()?;
-    let mut authorized: Vec<u8> = Vec::new();
-    authorized
-        .try_reserve_exact(slot.authorized_pubkeys.len())
-        .map_err(|_| EncodeError::OutOfMemory(slot.authorized_pubkeys.len()))?;
+    // Distinct indices below `members` (at most MAX_MEMBERS), so they fit.
+    let mut authorized = [0u8; MAX_MEMBERS];
+    let mut authorized_len = 0;
     for key in &slot.authorized_pubkeys {
         let i = index_of(key)?;
-        if authorized.contains(&i) {
+        if authorized[..authorized_len].contains(&i) {
             return Err(EncodeError::Unrepresentable("client key listed twice"));
         }
-        authorized.push(i);
+        *authorized.get_mut(authorized_len).ok_or(EncodeError::Invalid("too many members"))? = i;
+        authorized_len += 1;
     }
-    let covered = (0..members.len() as u8).all(|i| current == Some(i) || authorized.contains(&i));
+    let authorized = &authorized[..authorized_len];
+    let covered = (0..members as u8).all(|i| current == Some(i) || authorized.contains(&i));
     if !covered {
         return Err(EncodeError::Unrepresentable("grant snapshot member with no client key"));
     }
 
-    let canonical = canonical_methods(&slot.allowed_methods);
-    let order: Vec<u8> = slot
-        .allowed_methods
-        .iter()
-        .map(|m| canonical.iter().position(|c| *c == m.as_str()).unwrap_or(0) as u8)
-        .collect();
-    let in_order = order.iter().enumerate().all(|(i, &p)| usize::from(p) == i);
+    // Each stored method's bit, looked up once. Distinct names (validated).
+    let methods = &slot.allowed_methods;
+    if methods.len() > MAX_METHODS {
+        return Err(EncodeError::Invalid("too many methods"));
+    }
+    let mut bits = [NO_BIT; MAX_METHODS];
+    for (bit, m) in bits.iter_mut().zip(methods) {
+        if let Some(b) = method_bit(m) {
+            *bit = b as u8;
+        }
+    }
+    let bits = &bits[..methods.len()];
+    let known = bits.iter().filter(|&&b| b != NO_BIT).count();
+    // Where stored method `i` sits in the canonical list: known names in
+    // table order, then the others as stored.
+    let position = |i: usize| -> u8 {
+        let p = if bits[i] != NO_BIT {
+            bits.iter().filter(|&&b| b != NO_BIT && b < bits[i]).count()
+        } else {
+            known + bits[..i].iter().filter(|&&b| b == NO_BIT).count()
+        };
+        p as u8
+    };
+    let in_order = (0..methods.len()).all(|i| usize::from(position(i)) == i);
 
     let secret = key_bytes(&slot.secret).ok_or(EncodeError::Invalid("secret not lowercase 64-hex"))?;
     let bound = slot
@@ -312,22 +439,19 @@ fn emit_slot(slot: &ConnectSlot, out: &mut Out<'_>) -> Result<(), EncodeError> {
     out.put(slot.label.as_bytes());
     out.put(&secret);
 
-    let mut mask = 0u32;
-    let mut unknown: Vec<&str> = Vec::new();
-    for m in &slot.allowed_methods {
-        match method_bit(m) {
-            Some(bit) => mask |= 1 << bit,
-            None => unknown.push(m),
+    let mask = bits.iter().filter(|&&b| b != NO_BIT).fold(0u32, |mask, &b| mask | 1 << b);
+    out.put(&mask.to_le_bytes());
+    out.byte((methods.len() - known) as u8);
+    for (m, &b) in methods.iter().zip(bits) {
+        if b == NO_BIT {
+            out.byte(m.len() as u8);
+            out.put(m.as_bytes());
         }
     }
-    out.put(&mask.to_le_bytes());
-    out.byte(unknown.len() as u8);
-    for name in unknown {
-        out.byte(name.len() as u8);
-        out.put(name.as_bytes());
-    }
     if !in_order {
-        out.put(&order);
+        for i in 0..methods.len() {
+            out.byte(position(i));
+        }
     }
 
     out.byte(slot.allowed_kinds.len() as u8);
@@ -338,20 +462,13 @@ fn emit_slot(slot: &ConnectSlot, out: &mut Out<'_>) -> Result<(), EncodeError> {
         out.put(&bound);
     }
 
-    match out.buf.as_deref_mut() {
-        Some(buf) => {
-            let before = buf.len();
-            snapshot.encode_binary_into(buf);
-            out.len += buf.len() - before;
-        }
-        None => out.len += snapshot.binary_len(),
-    }
+    snapshot.encode_binary_with(|bytes| out.put(bytes));
 
     if let Some(i) = current {
         out.byte(i);
     }
     out.byte(authorized.len() as u8);
-    out.put(&authorized);
+    out.put(authorized);
     Ok(())
 }
 
@@ -363,12 +480,14 @@ fn emit(slots: &[ConnectSlot], out: &mut Out<'_>) -> Result<(), EncodeError> {
     Ok(())
 }
 
-/// Encode a valid table as a record, in one buffer sized exactly before it
-/// is reserved, fallibly, and never regrown. `limit` is the most bytes the
-/// caller will store (the loader's read cap).
+/// Encode a valid table as a record. The output buffer is the encoder's
+/// only allocation: sized by a counting pass, reserved fallibly
+/// (`try_reserve_exact`) and never regrown. (`validate_slot_table`, which
+/// runs first, makes small infallible allocations of its own.) `limit` is
+/// the most bytes the caller will store (the loader's read cap).
 pub fn encode(slots: &[ConnectSlot], limit: usize) -> Result<Vec<u8>, EncodeError> {
     crate::policy::validate_slot_table(slots).map_err(EncodeError::Invalid)?;
-    let mut count = Out { buf: None, len: 0 };
+    let mut count = Out::new(Sink::Count);
     emit(slots, &mut count)?;
     let len = count.len + CRC_LEN;
     if len > limit {
@@ -376,25 +495,57 @@ pub fn encode(slots: &[ConnectSlot], limit: usize) -> Result<Vec<u8>, EncodeErro
     }
     let mut buf: Vec<u8> = Vec::new();
     buf.try_reserve_exact(len).map_err(|_| EncodeError::OutOfMemory(len))?;
-    emit(slots, &mut Out { buf: Some(&mut buf), len: 0 })?;
+    emit(slots, &mut Out::new(Sink::Write(&mut buf)))?;
     let crc = crc(&buf);
     buf.extend_from_slice(&crc.to_le_bytes());
     debug_assert_eq!(buf.len(), len);
     Ok(buf)
 }
 
-/// What a save writes: the record, or for a valid table the record cannot
-/// hold ([`EncodeError::Unrepresentable`]) the JSON written before it.
-pub fn encode_for_storage(slots: &[ConnectSlot], limit: usize) -> Result<(Vec<u8>, StoredFormat), EncodeError> {
+/// Whether `bytes` are exactly the record of `slots`, which the caller has
+/// validated. Streams the encoding against them: no buffer, so a short heap
+/// can never make an intact table look non-canonical.
+fn matches_encoding(slots: &[ConnectSlot], bytes: &[u8]) -> bool {
+    let mut out = Out::new(Sink::Compare(bytes));
+    if emit(slots, &mut out).is_err() || !out.same {
+        return false;
+    }
+    let n = out.len;
+    bytes.len() == n + CRC_LEN && bytes[n..] == crc(&bytes[..n]).to_le_bytes()
+}
+
+/// Whether `bytes` are the record of the valid table `slots`, compared
+/// without building a copy of the record.
+pub fn encodes_to(slots: &[ConnectSlot], bytes: &[u8]) -> bool {
+    crate::policy::validate_slot_table(slots).is_ok() && matches_encoding(slots, bytes)
+}
+
+/// What a save writes: the record, or the JSON written before it for a valid
+/// table the record cannot hold ([`EncodeError::Unrepresentable`]) and
+/// whenever `record_allowed` is false. A caller passes false while the
+/// pre-migration `master_N_conn` credential is still on flash: firmware up
+/// to 0.18.0-beta.12 reads an unparseable table as absent and rebuilds an
+/// auto-approving default pairing from that credential, so a record must
+/// never sit beside it.
+pub fn encode_for_storage(
+    slots: &[ConnectSlot],
+    limit: usize,
+    record_allowed: bool,
+) -> Result<(Vec<u8>, StoredFormat), EncodeError> {
+    let as_json = || -> Result<(Vec<u8>, StoredFormat), EncodeError> {
+        crate::policy::validate_slot_table(slots).map_err(EncodeError::Invalid)?;
+        let json = serde_json::to_vec(slots).map_err(|_| EncodeError::Invalid("table does not serialise"))?;
+        if json.len() > limit {
+            return Err(EncodeError::TooLarge(json.len()));
+        }
+        Ok((json, StoredFormat::Json))
+    };
+    if !record_allowed {
+        return as_json();
+    }
     match encode(slots, limit) {
         Ok(record) => Ok((record, StoredFormat::Record)),
-        Err(EncodeError::Unrepresentable(_)) => {
-            let json = serde_json::to_vec(slots).map_err(|_| EncodeError::Invalid("table does not serialise"))?;
-            if json.len() > limit {
-                return Err(EncodeError::TooLarge(json.len()));
-            }
-            Ok((json, StoredFormat::Json))
-        }
+        Err(EncodeError::Unrepresentable(_)) => as_json(),
         Err(e) => Err(e),
     }
 }
@@ -407,68 +558,70 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], &'static str> {
-        let end = self.at.checked_add(n).filter(|&e| e <= self.bytes.len()).ok_or("truncated record")?;
+    fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
+        let end = self.at.checked_add(n).filter(|&e| e <= self.bytes.len()).ok_or(DecodeError::Truncated)?;
         let out = &self.bytes[self.at..end];
         self.at = end;
         Ok(out)
     }
 
-    fn u8(&mut self) -> Result<u8, &'static str> {
+    fn u8(&mut self) -> Result<u8, DecodeError> {
         Ok(self.take(1)?[0])
     }
 
-    fn key(&mut self) -> Result<[u8; 32], &'static str> {
+    fn key(&mut self) -> Result<[u8; 32], DecodeError> {
         let mut k = [0u8; 32];
         k.copy_from_slice(self.take(32)?);
         Ok(k)
     }
 
     /// Unsigned LEB128, minimal: no trailing zero group, no overflow.
-    fn leb128(&mut self) -> Result<u64, &'static str> {
+    fn leb128(&mut self) -> Result<u64, DecodeError> {
         let mut value = 0u64;
         for i in 0..10 {
             let b = self.u8()?;
             let group = u64::from(b & 0x7f);
             if i == 9 && b > 1 {
-                return Err("varint overflows 64 bits");
+                return Err(DecodeError::VarintOverflow);
             }
             value |= group << (7 * i);
             if b & 0x80 == 0 {
                 if i > 0 && b == 0 {
-                    return Err("varint not minimal");
+                    return Err(DecodeError::VarintNotMinimal);
                 }
                 return Ok(value);
             }
         }
-        Err("varint overflows 64 bits")
+        Err(DecodeError::VarintOverflow)
     }
 
-    fn utf8(&mut self, len: usize) -> Result<String, &'static str> {
+    fn utf8(&mut self, len: usize) -> Result<String, DecodeError> {
         let bytes = self.take(len)?;
-        let s = core::str::from_utf8(bytes).map_err(|_| "text not UTF-8")?;
+        let s = core::str::from_utf8(bytes).map_err(|_| DecodeError::NotUtf8)?;
         Ok(String::from(s))
     }
 }
 
-fn decode_slot(r: &mut Reader<'_>) -> Result<ConnectSlot, &'static str> {
+fn decode_slot(r: &mut Reader<'_>) -> Result<ConnectSlot, DecodeError> {
     let slot_index = r.u8()?;
     if usize::from(slot_index) >= MAX_SLOTS {
-        return Err("slot index out of range");
+        return Err(DecodeError::SlotIndex);
     }
     let flags = r.u8()?;
     let present = r.u8()?;
     if present & !P_KNOWN != 0 {
-        return Err("unknown presence bits");
+        return Err(DecodeError::PresenceBits);
     }
     let label_len = r.leb128()?;
-    let label_len = usize::try_from(label_len).map_err(|_| "truncated record")?;
+    let label_len = usize::try_from(label_len).map_err(|_| DecodeError::Truncated)?;
     let label = r.utf8(label_len)?;
     let secret = crate::hex::hex_encode(&r.key()?);
 
-    let mask = u32::from_le_bytes(r.take(4)?.try_into().map_err(|_| "truncated record")?);
+    let mut mask_bytes = [0u8; 4];
+    mask_bytes.copy_from_slice(r.take(4)?);
+    let mask = u32::from_le_bytes(mask_bytes);
     if mask & !KNOWN_MASK != 0 {
-        return Err("unknown method bits");
+        return Err(DecodeError::MethodBits);
     }
     let mut canonical: Vec<String> = METHODS_V1
         .iter()
@@ -479,19 +632,19 @@ fn decode_slot(r: &mut Reader<'_>) -> Result<ConnectSlot, &'static str> {
     let known = canonical.len();
     let unknown_count = usize::from(r.u8()?);
     if known + unknown_count > MAX_METHODS {
-        return Err("too many methods");
+        return Err(DecodeError::TooManyMethods);
     }
     for _ in 0..unknown_count {
         let len = usize::from(r.u8()?);
         if len == 0 || len > MAX_METHOD_LEN {
-            return Err("bad method length");
+            return Err(DecodeError::MethodLength);
         }
         let name = r.utf8(len)?;
         if method_bit(&name).is_some() {
-            return Err("table method stored as a string");
+            return Err(DecodeError::TableNameAsString);
         }
         if canonical.contains(&name) {
-            return Err("duplicate method");
+            return Err(DecodeError::DuplicateMethod);
         }
         canonical.push(name);
     }
@@ -503,19 +656,19 @@ fn decode_slot(r: &mut Reader<'_>) -> Result<ConnectSlot, &'static str> {
         for &p in order {
             let i = usize::from(p);
             if i >= n || seen[i] {
-                return Err("method order not a permutation");
+                return Err(DecodeError::OrderNotPermutation);
             }
             seen[i] = true;
             if i >= known {
                 // The others keep their stored order: one encoding only.
                 if last_unknown.is_some_and(|last| p < last) {
-                    return Err("method order not canonical");
+                    return Err(DecodeError::OrderNotCanonical);
                 }
                 last_unknown = Some(p);
             }
         }
         if order.iter().enumerate().all(|(i, &p)| usize::from(p) == i) {
-            return Err("method order present but canonical");
+            return Err(DecodeError::OrderPresentButCanonical);
         }
         let mut slots: Vec<Option<String>> = canonical.into_iter().map(Some).collect();
         order.iter().map(|&p| slots[usize::from(p)].take().unwrap_or_default()).collect()
@@ -525,13 +678,13 @@ fn decode_slot(r: &mut Reader<'_>) -> Result<ConnectSlot, &'static str> {
 
     let kind_count = usize::from(r.u8()?);
     if kind_count > MAX_KINDS {
-        return Err("too many kinds");
+        return Err(DecodeError::TooManyKinds);
     }
     let mut allowed_kinds: Vec<u64> = Vec::with_capacity(kind_count);
     for _ in 0..kind_count {
         let k = r.leb128()?;
         if allowed_kinds.contains(&k) {
-            return Err("duplicate kind");
+            return Err(DecodeError::DuplicateKind);
         }
         allowed_kinds.push(k);
     }
@@ -542,28 +695,28 @@ fn decode_slot(r: &mut Reader<'_>) -> Result<ConnectSlot, &'static str> {
     };
 
     let (snapshot, used) =
-        GrantSnapshot::decode_binary_prefix(&r.bytes[r.at..]).map_err(|_| "invalid grant snapshot")?;
+        GrantSnapshot::decode_binary_prefix(&r.bytes[r.at..]).map_err(|_| DecodeError::Snapshot)?;
     r.take(used)?;
     let members = snapshot.client_keys();
-    let member_hex = |i: u8| -> Result<String, &'static str> {
-        members.get(usize::from(i)).map(|k| crate::hex::hex_encode(k)).ok_or("client key index out of range")
+    let member_hex = |i: u8| -> Result<String, DecodeError> {
+        members.get(usize::from(i)).map(|k| crate::hex::hex_encode(k)).ok_or(DecodeError::KeyIndex)
     };
     let current = if present & P_CURRENT != 0 { Some(r.u8()?) } else { None };
     let current_pubkey = current.map(member_hex).transpose()?;
     let authorized_count = usize::from(r.u8()?);
     if authorized_count > members.len() {
-        return Err("too many client keys");
+        return Err(DecodeError::TooManyKeys);
     }
     let authorized = r.take(authorized_count)?;
     let mut authorized_pubkeys: Vec<String> = Vec::with_capacity(authorized_count);
     for (n, &i) in authorized.iter().enumerate() {
         if authorized[..n].contains(&i) {
-            return Err("client key listed twice");
+            return Err(DecodeError::KeyListedTwice);
         }
         authorized_pubkeys.push(member_hex(i)?);
     }
     if !(0..members.len() as u8).all(|i| current == Some(i) || authorized.contains(&i)) {
-        return Err("grant snapshot member with no client key");
+        return Err(DecodeError::MemberWithoutKey);
     }
 
     Ok(ConnectSlot {
@@ -590,25 +743,26 @@ fn decode_slot(r: &mut Reader<'_>) -> Result<ConnectSlot, &'static str> {
 
 /// Decode a record. Strict: the bytes must be this table's one encoding,
 /// with a matching CRC, nothing after it, and a table that passes
-/// `policy::validate_slot_table`. Any failure refuses the whole table.
-pub fn decode(bytes: &[u8]) -> Result<Vec<ConnectSlot>, &'static str> {
+/// `policy::validate_slot_table`. Any failure refuses the whole table. The
+/// decoded slots are allocated infallibly, as every table read always has
+/// been; the canonical check allocates nothing.
+pub fn decode(bytes: &[u8]) -> Result<Vec<ConnectSlot>, DecodeError> {
     if bytes.len() < HEADER_LEN + CRC_LEN {
-        return Err("truncated record");
+        return Err(DecodeError::Truncated);
     }
     if bytes[0] != MAGIC {
-        return Err("not a pairing record");
+        return Err(DecodeError::NotRecord);
     }
     if bytes[1] != VERSION {
-        return Err("unknown pairing record version");
+        return Err(DecodeError::Version);
     }
     let (body, tail) = bytes.split_at(bytes.len() - CRC_LEN);
-    let stored = u32::from_le_bytes(tail.try_into().map_err(|_| "truncated record")?);
-    if crc(body) != stored {
-        return Err("pairing record checksum mismatch");
+    if tail != crc(body).to_le_bytes() {
+        return Err(DecodeError::Checksum);
     }
     let count = usize::from(body[2]);
     if count > MAX_SLOTS {
-        return Err("too many slots");
+        return Err(DecodeError::TooManySlots);
     }
     let mut r = Reader { bytes: body, at: HEADER_LEN };
     let mut slots: Vec<ConnectSlot> = Vec::with_capacity(count);
@@ -616,27 +770,28 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<ConnectSlot>, &'static str> {
         slots.push(decode_slot(&mut r)?);
     }
     if r.at != body.len() {
-        return Err("trailing bytes after the last slot");
+        return Err(DecodeError::Trailing);
     }
-    crate::policy::validate_slot_table(&slots)?;
+    crate::policy::validate_slot_table(&slots).map_err(DecodeError::Table)?;
     // Belt and braces for "one encoding per table": the checks above should
     // already make this hold, and a table that does not re-encode to the
-    // same bytes is refused rather than trusted.
-    match encode(&slots, bytes.len()) {
-        Ok(again) if again == bytes => Ok(slots),
-        _ => Err("pairing record not canonical"),
+    // same bytes is refused rather than trusted. Streamed against `bytes`,
+    // so it cannot fail for want of heap.
+    if !matches_encoding(&slots, bytes) {
+        return Err(DecodeError::NotCanonical);
     }
+    Ok(slots)
 }
 
 /// Decode a stored `connslots_N`, whichever codec wrote it. A record that
 /// does not decode is unreadable: it is never retried as JSON.
-pub fn decode_stored(bytes: &[u8]) -> Result<(Vec<ConnectSlot>, StoredFormat), &'static str> {
+pub fn decode_stored(bytes: &[u8]) -> Result<(Vec<ConnectSlot>, StoredFormat), DecodeError> {
     if is_record(bytes) {
         decode(bytes).map(|slots| (slots, StoredFormat::Record))
     } else {
         serde_json::from_slice::<Vec<ConnectSlot>>(bytes)
             .map(|slots| (slots, StoredFormat::Json))
-            .map_err(|_| "unreadable pairing table")
+            .map_err(|_| DecodeError::UnreadableJson)
     }
 }
 

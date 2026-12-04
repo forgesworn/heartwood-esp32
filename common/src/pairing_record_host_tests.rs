@@ -205,7 +205,6 @@ fn the_empty_table_is_the_encoders_and_decodes() {
 fn a_new_and_a_signing_pairing_need_no_order_bytes() {
     // The firmware's commonest lists are in table order already.
     for slot in [fresh(0), typical(0)] {
-        assert_eq!(canonical_methods(&slot.allowed_methods), slot.allowed_methods);
         let bytes = encode(&[slot], LIMIT).unwrap();
         assert_eq!(bytes[5] & P_ORDER, 0);
     }
@@ -292,9 +291,23 @@ fn slot_codec_fixtures_carry_over() {
 fn a_slot_without_a_snapshot_is_refused_and_stored_as_json() {
     let table = vec![legacy_unmigrated(0)];
     assert!(matches!(encode(&table, LIMIT), Err(EncodeError::Unrepresentable(_))));
-    let (bytes, format) = encode_for_storage(&table, LIMIT).unwrap();
+    let (bytes, format) = encode_for_storage(&table, LIMIT, true).unwrap();
     assert_eq!(format, StoredFormat::Json);
     assert_eq!(bytes, serde_json::to_vec(&table).unwrap());
+}
+
+#[test]
+fn a_table_is_stored_as_json_while_records_are_not_allowed() {
+    // The firmware passes false while `master_N_conn` is on flash.
+    let table: Vec<ConnectSlot> = (0..3).map(typical).collect();
+    let (bytes, format) = encode_for_storage(&table, LIMIT, false).unwrap();
+    assert_eq!(format, StoredFormat::Json);
+    assert_eq!(bytes, serde_json::to_vec(&table).unwrap());
+    assert_eq!(encode_for_storage(&table, LIMIT, true).unwrap(), (encode(&table, LIMIT).unwrap(), StoredFormat::Record));
+    let mut bad = typical(0);
+    bad.secret = "AA".repeat(32);
+    assert!(matches!(encode_for_storage(&[bad], LIMIT, false), Err(EncodeError::Invalid(_))), "validated either way");
+    assert_eq!(encode_for_storage(&table, 10, false), Err(EncodeError::TooLarge(bytes.len())));
 }
 
 #[test]
@@ -305,7 +318,7 @@ fn a_key_listed_twice_is_stored_as_json() {
     s.authorized_pubkeys.push(s.authorized_pubkeys[0].clone());
     assert!(crate::policy::validate_slot_table(&[s.clone()]).is_ok());
     assert!(matches!(encode(&[s.clone()], LIMIT), Err(EncodeError::Unrepresentable(_))));
-    assert_eq!(encode_for_storage(&[s], LIMIT).unwrap().1, StoredFormat::Json);
+    assert_eq!(encode_for_storage(&[s], LIMIT, true).unwrap().1, StoredFormat::Json);
 }
 
 #[test]
@@ -313,7 +326,7 @@ fn an_invalid_table_is_written_by_no_codec() {
     let mut s = typical(0);
     s.secret = "AA".repeat(32);
     assert!(matches!(encode(&[s.clone()], LIMIT), Err(EncodeError::Invalid(_))));
-    assert!(matches!(encode_for_storage(&[s], LIMIT), Err(EncodeError::Invalid(_))));
+    assert!(matches!(encode_for_storage(&[s], LIMIT, true), Err(EncodeError::Invalid(_))));
     assert!(matches!(encode(&[typical(0), typical(0)], LIMIT), Err(EncodeError::Invalid(_))));
 }
 
@@ -354,10 +367,8 @@ struct Raw {
 }
 
 fn leb(v: u64) -> Vec<u8> {
-    let mut out = Out { buf: None, len: 0 };
     let mut buf = Vec::new();
-    out.buf = Some(&mut buf);
-    out.leb128(v);
+    Out::new(Sink::Write(&mut buf)).leb128(v);
     buf
 }
 
@@ -434,11 +445,9 @@ fn the_raw_builder_writes_what_the_encoder_writes() {
     assert!(tables_identical(&decode(&raw.bytes()).unwrap(), &[slot]));
 }
 
-fn refused(raw: &Raw, why: &str) {
-    let bytes = raw.bytes();
-    let err = decode(&bytes).expect_err(why);
-    let _ = err;
-    assert!(decode_stored(&bytes).is_err(), "{why}: never retried as JSON");
+/// Refused by the rule `want`, and never retried as JSON.
+fn refused(raw: &Raw, want: DecodeError, why: &str) {
+    refused_bytes(raw.bytes(), want, why);
 }
 
 #[test]
@@ -446,33 +455,106 @@ fn every_truncation_and_every_extension_is_refused() {
     for table in corpus() {
         let bytes = encode(&table, LIMIT).unwrap();
         for n in 0..bytes.len() {
-            assert!(decode(&bytes[..n]).is_err(), "prefix of {n} bytes");
-            // Even with the checksum made right for the shorter body.
+            let want = if n < HEADER_LEN + CRC_LEN { DecodeError::Truncated } else { DecodeError::Checksum };
+            assert_eq!(decode(&bytes[..n]).err(), Some(want), "prefix of {n} bytes");
+            // Even with the checksum made right for the shorter body: the
+            // reader runs out, or the snapshot's own length check does.
             if n >= HEADER_LEN + CRC_LEN {
-                assert!(decode(&reseal(bytes[..n].to_vec())).is_err(), "resealed prefix of {n} bytes");
+                let got = decode(&reseal(bytes[..n].to_vec())).err();
+                assert!(
+                    matches!(got, Some(DecodeError::Truncated | DecodeError::Snapshot)),
+                    "resealed prefix of {n} bytes: {got:?}"
+                );
             }
         }
         let mut longer = bytes.clone();
         longer.insert(bytes.len() - CRC_LEN, 0);
-        assert!(decode(&reseal(longer)).is_err(), "a trailing byte");
+        assert_eq!(decode(&reseal(longer)).err(), Some(DecodeError::Trailing), "a trailing byte");
         let mut longer = bytes.clone();
         longer.push(0);
-        assert!(decode(&longer).is_err(), "a byte after the checksum");
+        assert_eq!(decode(&longer).err(), Some(DecodeError::Checksum), "a byte after the checksum");
     }
     let (mut raw, _) = Raw::base();
     raw.tail = vec![0];
-    refused(&raw, "trailing bytes after the last slot");
+    refused(&raw, DecodeError::Trailing, "trailing bytes after the last slot");
 }
 
 #[test]
 fn every_flipped_bit_is_refused() {
+    // Left unsealed, the checksum catches every flip past the magic and
+    // version bytes, which are checked first.
     let bytes = encode(&[kitchen_sink(1), typical(2)], LIMIT).unwrap();
     for i in 0..bytes.len() {
         for bit in 0..8 {
             let mut b = bytes.clone();
             b[i] ^= 1 << bit;
-            assert!(decode(&b).is_err(), "byte {i} bit {bit}");
+            let want = match i {
+                0 => DecodeError::NotRecord,
+                1 => DecodeError::Version,
+                _ => DecodeError::Checksum,
+            };
+            assert_eq!(decode(&b).err(), Some(want), "byte {i} bit {bit}");
         }
+    }
+}
+
+#[test]
+fn every_resealed_bit_flip_is_refused_or_is_another_canonical_table() {
+    // With the checksum recomputed, a flip reaches the body checks. Each is
+    // refused by a body rule, or is a different table that is itself
+    // canonical (a flag, a label letter, a key byte): never accepted in a
+    // second encoding, and never a panic.
+    use alloc::collections::BTreeSet;
+    let table = vec![kitchen_sink(1), typical(2)];
+    let bytes = encode(&table, LIMIT).unwrap();
+    let mut refusals = BTreeSet::new();
+    let mut accepted = 0;
+    for i in 0..bytes.len() - CRC_LEN {
+        for bit in 0..8 {
+            let mut b = bytes.clone();
+            b[i] ^= 1 << bit;
+            let b = reseal(b);
+            match decode(&b) {
+                Err(e) => {
+                    assert_ne!(e, DecodeError::Checksum, "byte {i} bit {bit}: resealed");
+                    refusals.insert(format!("{e:?}"));
+                }
+                Ok(other) => {
+                    accepted += 1;
+                    assert!(!tables_identical(&other, &table), "byte {i} bit {bit}");
+                    assert_eq!(encode(&other, LIMIT).unwrap(), b, "byte {i} bit {bit}: one encoding");
+                }
+            }
+        }
+    }
+    assert!(accepted > 0);
+    // The body rules a single flip reaches in these two slots. The others
+    // are pinned by their own tests; `NotCanonical` (the re-encode check)
+    // is reached by none, as the rules before it should make it.
+    for rule in [
+        "NotRecord",
+        "Version",
+        "TooManySlots",
+        "Truncated",
+        "SlotIndex",
+        "PresenceBits",
+        "NotUtf8",
+        "VarintNotMinimal",
+        "VarintOverflow",
+        "MethodBits",
+        "TooManyMethods",
+        "MethodLength",
+        "OrderNotPermutation",
+        "TooManyKinds",
+        "DuplicateKind",
+        "Snapshot",
+        "KeyIndex",
+        "TooManyKeys",
+        "KeyListedTwice",
+        "MemberWithoutKey",
+        "Trailing",
+    ] {
+        assert!(refusals.contains(rule), "no flip reached {rule}: {refusals:?}");
     }
 }
 
@@ -480,17 +562,18 @@ fn every_flipped_bit_is_refused() {
 fn the_header_is_checked() {
     let (mut raw, _) = Raw::base();
     raw.version = 2;
-    refused(&raw, "version");
+    refused(&raw, DecodeError::Version, "version");
     let (mut raw, _) = Raw::base();
     raw.magic = b'[';
-    assert!(decode(&raw.bytes()).is_err(), "not a record");
+    assert_eq!(decode(&raw.bytes()).err(), Some(DecodeError::NotRecord), "not a record");
+    assert_eq!(decode_stored(&raw.bytes()).err(), Some(DecodeError::UnreadableJson), "and not JSON");
     let (mut raw, _) = Raw::base();
     raw.count = 2;
-    refused(&raw, "count larger than the slots present");
+    refused(&raw, DecodeError::Truncated, "count larger than the slots present");
     let (mut raw, _) = Raw::base();
     raw.count = 17;
-    refused(&raw, "count over the cap");
-    assert!(decode(&[MAGIC, VERSION, 0]).is_err());
+    refused(&raw, DecodeError::TooManySlots, "count over the cap");
+    assert_eq!(decode(&[MAGIC, VERSION, 0]).err(), Some(DecodeError::Truncated));
 }
 
 #[test]
@@ -500,16 +583,16 @@ fn non_minimal_and_overlong_varints_are_refused() {
     padded[0] |= 0x80;
     padded.push(0);
     raw.label_len = padded;
-    refused(&raw, "label length with a trailing zero group");
+    refused(&raw, DecodeError::VarintNotMinimal, "label length with a trailing zero group");
     let (mut raw, _) = Raw::base();
     raw.kinds[0] = vec![0x81, 0x00];
-    refused(&raw, "kind 1 in two bytes");
+    refused(&raw, DecodeError::VarintNotMinimal, "kind 1 in two bytes");
     let (mut raw, _) = Raw::base();
     raw.kinds[0] = vec![0xFF; 9].into_iter().chain([0x02]).collect();
-    refused(&raw, "kind over 64 bits");
+    refused(&raw, DecodeError::VarintOverflow, "kind over 64 bits");
     let (mut raw, _) = Raw::base();
     raw.kinds[0] = vec![0xFF; 10].into_iter().chain([0x01]).collect();
-    refused(&raw, "eleven-byte varint");
+    refused(&raw, DecodeError::VarintOverflow, "eleven-byte varint");
     // u64::MAX itself is ten bytes, the last 0x01, and decodes.
     assert_eq!(leb(u64::MAX).len(), 10);
     assert_eq!(*leb(u64::MAX).last().unwrap(), 0x01);
@@ -520,12 +603,12 @@ fn unknown_bits_are_refused() {
     for bit in 3..8 {
         let (mut raw, _) = Raw::base();
         raw.present |= 1 << bit;
-        refused(&raw, "unknown presence bit");
+        refused(&raw, DecodeError::PresenceBits, "unknown presence bit");
     }
     for bit in METHODS_V1.len()..32 {
         let (mut raw, _) = Raw::base();
         raw.mask |= 1 << bit;
-        refused(&raw, "unknown method bit");
+        refused(&raw, DecodeError::MethodBits, "unknown method bit");
     }
 }
 
@@ -533,47 +616,48 @@ fn unknown_bits_are_refused() {
 fn the_method_list_has_one_encoding() {
     let (mut raw, _) = Raw::base();
     raw.unknown = vec![b"sign_event".to_vec()];
-    refused(&raw, "a table name stored as a string");
+    refused(&raw, DecodeError::TableNameAsString, "a table name stored as a string");
     let (mut raw, _) = Raw::base();
     raw.unknown = vec![b"custom".to_vec(), b"custom".to_vec()];
-    refused(&raw, "duplicate method");
+    refused(&raw, DecodeError::DuplicateMethod, "duplicate method");
     let (mut raw, _) = Raw::base();
     raw.unknown = vec![Vec::new()];
-    refused(&raw, "empty method name");
+    refused(&raw, DecodeError::MethodLength, "empty method name");
     let (mut raw, _) = Raw::base();
     raw.unknown = vec![vec![b'x'; 65]];
-    refused(&raw, "method name over 64 bytes");
+    refused(&raw, DecodeError::MethodLength, "method name over 64 bytes");
     let (mut raw, _) = Raw::base();
     raw.unknown = vec![vec![0xFF, 0xFE]];
-    refused(&raw, "method name not UTF-8");
+    refused(&raw, DecodeError::NotUtf8, "method name not UTF-8");
     let (mut raw, _) = Raw::base();
     raw.mask = KNOWN_MASK;
     raw.unknown = (0..14).map(|i| format!("m{i}").into_bytes()).collect();
-    refused(&raw, "33 methods");
+    refused(&raw, DecodeError::TooManyMethods, "33 methods");
     // Order: present but already canonical, not a permutation, a repeat,
     // out of range, or others reordered (two encodings of one list).
     let (mut raw, _) = Raw::base();
     raw.present |= P_ORDER;
     raw.order = (0..6).collect();
-    refused(&raw, "identity order");
+    refused(&raw, DecodeError::OrderPresentButCanonical, "identity order");
     let (mut raw, _) = Raw::base();
     raw.present |= P_ORDER;
     raw.order = vec![5, 4, 3, 2, 1, 1];
-    refused(&raw, "repeated position");
+    refused(&raw, DecodeError::OrderNotPermutation, "repeated position");
     let (mut raw, _) = Raw::base();
     raw.present |= P_ORDER;
     raw.order = vec![5, 4, 3, 2, 1, 6];
-    refused(&raw, "position out of range");
+    refused(&raw, DecodeError::OrderNotPermutation, "position out of range");
     let (mut raw, _) = Raw::base();
     raw.present |= P_ORDER;
     raw.order = vec![5, 4, 3, 2, 1];
-    refused(&raw, "order too short");
+    // Six order bytes are read: the sixth is the kind count, 2, a repeat.
+    refused(&raw, DecodeError::OrderNotPermutation, "order too short");
     let (mut raw, _) = Raw::base();
     raw.mask = 1 << 5;
     raw.unknown = vec![b"aa".to_vec(), b"bb".to_vec()];
     raw.present |= P_ORDER;
     raw.order = vec![2, 1, 0];
-    refused(&raw, "others reordered by the order bytes");
+    refused(&raw, DecodeError::OrderNotCanonical, "others reordered by the order bytes");
     // ...and the same list, written the one way, decodes.
     raw.unknown = vec![b"bb".to_vec(), b"aa".to_vec()];
     raw.order = vec![1, 2, 0];
@@ -585,34 +669,49 @@ fn the_method_list_has_one_encoding() {
 fn kinds_are_capped_and_distinct() {
     let (mut raw, _) = Raw::base();
     raw.kinds = vec![leb(7), leb(7)];
-    refused(&raw, "duplicate kind");
+    refused(&raw, DecodeError::DuplicateKind, "duplicate kind");
     let (mut raw, _) = Raw::base();
     raw.kinds = (0..65).map(leb).collect();
-    refused(&raw, "65 kinds");
+    refused(&raw, DecodeError::TooManyKinds, "65 kinds");
     let (mut raw, _) = Raw::base();
     raw.kind_count = Some(3);
-    refused(&raw, "kind count past the kinds");
+    // The third kind is read from the bound identity's first byte, and
+    // everything after it is out of step: the snapshot is read from the
+    // bound identity's tail and refused by its own decoder.
+    refused(&raw, DecodeError::Snapshot, "kind count past the kinds");
 }
 
 #[test]
 fn client_key_indices_are_checked() {
     let (mut raw, _) = Raw::base();
     raw.current = Some(1);
-    refused(&raw, "current index out of range");
+    refused(&raw, DecodeError::KeyIndex, "current index out of range");
     let (mut raw, _) = Raw::base();
     raw.authorized = vec![1];
-    refused(&raw, "authorised index out of range");
+    refused(&raw, DecodeError::KeyIndex, "authorised index out of range");
     let (mut raw, _) = Raw::base();
     raw.authorized = vec![0, 0];
-    refused(&raw, "a key listed twice");
+    refused(&raw, DecodeError::TooManyKeys, "more indices than the one member");
+    // Two members, the second listed twice.
+    let mut s = typical(0);
+    s.client_grants.as_mut().unwrap().add_client([0x41; 32]).unwrap();
+    let mut snapshot = Vec::new();
+    s.client_grants.as_ref().unwrap().encode_binary_into(&mut snapshot);
+    let (mut raw, _) = Raw::base();
+    raw.snapshot = snapshot.clone();
+    raw.authorized = vec![1, 0];
+    let slots = decode(&raw.bytes()).unwrap();
+    assert_eq!(slots[0].authorized_pubkeys, vec![hex(0x41), hex(0x40)], "the fixture is valid");
+    raw.authorized = vec![1, 1];
+    refused(&raw, DecodeError::KeyListedTwice, "a key listed twice");
     let (mut raw, _) = Raw::base();
     raw.present &= !P_CURRENT;
     raw.current = None;
     raw.authorized = Vec::new();
-    refused(&raw, "a snapshot member with no client key");
+    refused(&raw, DecodeError::MemberWithoutKey, "a snapshot member with no client key");
     let (mut raw, _) = Raw::base();
     raw.authorized_count = Some(2);
-    refused(&raw, "more keys than members");
+    refused(&raw, DecodeError::TooManyKeys, "more keys than members");
     // A current key outside the retained list is a valid slot.
     let (mut raw, _) = Raw::base();
     raw.authorized = Vec::new();
@@ -625,10 +724,10 @@ fn client_key_indices_are_checked() {
 fn the_snapshot_is_checked_as_its_own_decoder_checks_it() {
     let (mut raw, _) = Raw::base();
     raw.snapshot[0] = 2;
-    refused(&raw, "snapshot version");
+    refused(&raw, DecodeError::Snapshot, "snapshot version");
     let (mut raw, _) = Raw::base();
     raw.snapshot[1] = 9;
-    refused(&raw, "nine members");
+    refused(&raw, DecodeError::Snapshot, "nine members");
     // Two members with the same key.
     let mut s = typical(0);
     let snap = s.client_grants.as_mut().unwrap();
@@ -641,21 +740,21 @@ fn the_snapshot_is_checked_as_its_own_decoder_checks_it() {
     let (mut raw, _) = Raw::base();
     raw.snapshot = bytes;
     raw.authorized = vec![0, 1];
-    refused(&raw, "duplicate snapshot member");
+    refused(&raw, DecodeError::Snapshot, "duplicate snapshot member");
 }
 
 #[test]
 fn slot_codec_invariants_are_enforced() {
     let (mut raw, _) = Raw::base();
     raw.index = 16;
-    refused(&raw, "slot index out of range");
+    refused(&raw, DecodeError::SlotIndex, "slot index out of range");
     let (mut raw, _) = Raw::base();
     raw.label = vec![0xC3];
     raw.label_len = leb(1);
-    refused(&raw, "label not UTF-8");
+    refused(&raw, DecodeError::NotUtf8, "label not UTF-8");
     let (mut raw, _) = Raw::base();
     raw.label_len = leb(1_000);
-    refused(&raw, "label longer than the record");
+    refused(&raw, DecodeError::Truncated, "label longer than the record");
 
     // Two slots with the same index, then with the same secret.
     let one = encode(&[typical(0)], LIMIT).unwrap();
@@ -664,7 +763,7 @@ fn slot_codec_invariants_are_enforced() {
     twice.extend_from_slice(body);
     twice.extend_from_slice(body);
     twice.extend_from_slice(&[0; 4]);
-    refused_bytes(reseal(twice), "duplicate slot");
+    refused_bytes(reseal(twice), DecodeError::Table("duplicate slot or credential"), "duplicate slot");
     let other = encode(&[typical(1)], LIMIT).unwrap();
     let mut body2 = other[HEADER_LEN..other.len() - CRC_LEN].to_vec();
     body2[3 + 1 + "app 1".len()..][..32].copy_from_slice(&[0xA0; 32]);
@@ -672,11 +771,12 @@ fn slot_codec_invariants_are_enforced() {
     same_secret.extend_from_slice(body);
     same_secret.extend_from_slice(&body2);
     same_secret.extend_from_slice(&[0; 4]);
-    refused_bytes(reseal(same_secret), "duplicate secret");
+    refused_bytes(reseal(same_secret), DecodeError::Table("duplicate slot or credential"), "duplicate secret");
 }
 
-fn refused_bytes(bytes: Vec<u8>, why: &str) {
-    assert!(decode(&bytes).is_err(), "{why}");
+fn refused_bytes(bytes: Vec<u8>, want: DecodeError, why: &str) {
+    assert_eq!(decode(&bytes).err(), Some(want), "{why}");
+    assert_eq!(decode_stored(&bytes).err(), Some(want), "{why}: never retried as JSON");
 }
 
 // --- old readers ------------------------------------------------------------------
@@ -685,8 +785,10 @@ fn refused_bytes(bytes: Vec<u8>, why: &str) {
 fn no_json_reader_reads_a_record() {
     // Every firmware before this record reads `connslots_N` with
     // `serde_json::from_slice::<Vec<ConnectSlot>>`. On a record it fails at
-    // byte 0, and that loader quarantines the identity (checked against the
-    // loader itself in firmware_policy_host_tests).
+    // byte 0. From 0.18.0-beta.13 that loader then quarantines the identity;
+    // up to beta.12 it reads the table as absent, which is why no record is
+    // written beside `master_N_conn` (both loaders are frozen in
+    // firmware_policy_host_tests).
     let mut tables = corpus();
     tables.push(Vec::new());
     for table in tables {

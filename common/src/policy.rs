@@ -11,6 +11,8 @@ use alloc::{
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::method_set::MethodSet;
+
 /// Maximum connection slots per master.
 pub const MAX_CONNECT_SLOTS: u8 = 16;
 
@@ -52,7 +54,8 @@ pub struct ConnectSlot {
     pub current_pubkey: Option<String>,
     /// Which NIP-46 methods are auto-approved for this slot.
     /// Empty means no policy-controlled method is auto-approved.
-    pub allowed_methods: Vec<String>,
+    /// Held as a [`MethodSet`]: the order given and every entry are kept.
+    pub allowed_methods: MethodSet,
     /// Which event kinds are auto-approved for sign_event.
     pub allowed_kinds: Vec<u64>,
     /// Whether to auto-approve matching requests (true) or just OLED-notify (false).
@@ -1058,8 +1061,8 @@ pub fn sanitise_imported_slot(slot: &mut ConnectSlot) -> Result<bool, &'static s
     // rejects the combination), so they go with it.
     slot.allowed_kinds.clear();
     let policy =
-        validate_exact_slot_policy(slot.allowed_methods.clone(), Vec::new(), slot.auto_approve)?;
-    slot.allowed_methods = policy.allowed_methods;
+        validate_exact_slot_policy(slot.allowed_methods.to_vec(), Vec::new(), slot.auto_approve)?;
+    slot.allowed_methods = policy.allowed_methods.into();
     slot.allowed_kinds = policy.allowed_kinds;
     slot.auto_approve = policy.auto_approve;
     Ok(had_signing)
@@ -2266,7 +2269,7 @@ mod tests {
         // must be judged on what the CALLER sent, or it is wrongly refused.
         let mut slot = sample_slot(0, "strict");
         slot.strict_permissions = true;
-        slot.allowed_methods = vec!["sign_event".into()];
+        slot.allowed_methods = vec!["sign_event".into()].into();
         slot.signing_approved = true;
         let fresh = GateRequest {
             client_pubkey: None,
@@ -2758,7 +2761,7 @@ mod tests {
             let mut slot = trusted_legacy_slot();
             if strict {
                 slot.strict_permissions = true;
-                slot.allowed_methods = vec!["sign_event".into(), "nip44_decrypt".into()];
+                slot.allowed_methods = vec!["sign_event".into(), "nip44_decrypt".into()].into();
             }
             assert!(record_approved_identity(&mut slot, &IDENTITY_A));
             assert!(record_approved_identity(&mut slot, &IDENTITY_B));
@@ -2968,7 +2971,7 @@ mod tests {
         assert!(slot.client_grants.is_some());
         assert!(slot.was_bound);
         // An unknown method still fails the whole import.
-        slot.allowed_methods.push("delete_everything".into());
+        slot.allowed_methods.push("delete_everything");
         assert!(sanitise_imported_slot(slot).is_err());
     }
 
@@ -3132,7 +3135,7 @@ mod tests {
     fn strict_slot_binding_is_approved_and_other_identities_prompt_once() {
         let mut slot = sample_slot(0, "persona app");
         slot.strict_permissions = true;
-        slot.allowed_methods = vec!["sign_event".into(), "nip44_decrypt".into()];
+        slot.allowed_methods = vec!["sign_event".into(), "nip44_decrypt".into()].into();
         slot.signing_approved = true;
         slot.bound_identity = Some(full_hex(&IDENTITY_A));
 
@@ -3151,7 +3154,7 @@ mod tests {
     fn strict_unbound_slot_uses_the_approved_list() {
         let mut slot = sample_slot(0, "master app");
         slot.strict_permissions = true;
-        slot.allowed_methods = vec!["sign_event".into()];
+        slot.allowed_methods = vec!["sign_event".into()].into();
         slot.signing_approved = true;
         assert_eq!(scoped_tier(&slot, "sign_event", Some(1), &IDENTITY_A), ApprovalTier::ButtonRequired);
         assert!(record_approved_identity(&mut slot, &IDENTITY_A));
@@ -3192,7 +3195,7 @@ mod tests {
     fn strict_slot_denies_methods_and_kinds_outside_the_ceiling() {
         let mut slot = sample_slot(0, "strict");
         slot.strict_permissions = true;
-        slot.allowed_methods = vec!["get_public_key".into(), "sign_event".into()];
+        slot.allowed_methods = vec!["get_public_key".into(), "sign_event".into()].into();
         slot.allowed_kinds = vec![1, 7];
         slot.signing_approved = true;
 
@@ -3212,7 +3215,7 @@ mod tests {
 
     fn login_slot(auto: bool, kinds: Vec<u64>, strict: bool) -> ConnectSlot {
         let mut slot = sample_slot(0, "login");
-        slot.allowed_methods = vec!["sign_event".into()];
+        slot.allowed_methods = vec!["sign_event".into()].into();
         slot.allowed_kinds = kinds;
         slot.auto_approve = auto;
         slot.strict_permissions = strict;
@@ -3262,7 +3265,7 @@ mod tests {
     #[test]
     fn login_kind_leaves_other_methods_and_unapproved_slots_alone() {
         let mut slot = login_slot(true, vec![], true);
-        slot.allowed_methods.push("nip44_encrypt".into());
+        slot.allowed_methods.push("nip44_encrypt");
         assert_eq!(evaluate_slot_policy(&slot, "nip44_encrypt", None), ApprovalTier::AutoApprove);
         // A strict slot that never signed still denies, as before.
         slot.signing_approved = false;
@@ -3399,7 +3402,7 @@ mod tests {
             "heartwood_derive_persona".into(),
             "heartwood_remove_persona".into(),
             "heartwood_rename_persona".into(),
-        ];
+        ].into();
         slot.strict_permissions = true;
         slot.auto_approve = true;
         for method in [
@@ -3420,7 +3423,7 @@ mod tests {
         // The strict ceiling remains fail-closed if a later policy update
         // removes an extension.
         slot.auto_approve = true;
-        slot.allowed_methods = vec!["get_public_key".into()];
+        slot.allowed_methods = vec!["get_public_key".into()].into();
         assert_eq!(
             evaluate_slot_policy(&slot, "heartwood_derive_persona", None),
             ApprovalTier::Denied,
@@ -3431,7 +3434,7 @@ mod tests {
     fn strict_slot_requires_explicit_signing_approval() {
         let mut slot = sample_slot(0, "strict");
         slot.strict_permissions = true;
-        slot.allowed_methods = vec!["sign_event".into()];
+        slot.allowed_methods = vec!["sign_event".into()].into();
         slot.signing_approved = false;
         assert_eq!(
             evaluate_slot_policy(&slot, "sign_event", Some(1)),
@@ -3443,7 +3446,7 @@ mod tests {
     fn strict_slot_denies_unlisted_heartwood_extensions() {
         let mut slot = sample_slot(0, "strict-posting");
         slot.strict_permissions = true;
-        slot.allowed_methods = vec!["get_public_key".into(), "sign_event".into()];
+        slot.allowed_methods = vec!["get_public_key".into(), "sign_event".into()].into();
         slot.signing_approved = true;
 
         for extension in [
@@ -3481,16 +3484,16 @@ mod tests {
     #[test]
     fn signing_upgrade_preserves_existing_method_and_kind_ceiling() {
         let mut slot = sample_slot(0, "posting");
-        slot.allowed_methods = vec!["get_public_key".into()];
+        slot.allowed_methods = vec!["get_public_key".into()].into();
         slot.allowed_kinds = vec![1, 7];
 
         grant_slot_signing(&mut slot);
         assert!(slot.signing_approved);
-        assert_eq!(slot.allowed_methods, vec!["sign_event", "get_public_key"]);
+        assert_eq!(slot.allowed_methods, ["sign_event", "get_public_key"]);
         assert_eq!(slot.allowed_kinds, vec![1, 7]);
 
         grant_slot_signing(&mut slot);
-        assert_eq!(slot.allowed_methods, vec!["sign_event", "get_public_key"]);
+        assert_eq!(slot.allowed_methods, ["sign_event", "get_public_key"]);
     }
 
     #[test]
@@ -3805,7 +3808,7 @@ mod tests {
             classify_connect_pubkey(&slot, &a),
             ConnectPubkeyClass::FirstUse
         );
-        slot.allowed_methods = vec!["sign_event".into()];
+        slot.allowed_methods = vec!["sign_event".into()].into();
         assert_eq!(
             classify_connect_pubkey(&slot, &a),
             ConnectPubkeyClass::FirstUse
@@ -3828,7 +3831,7 @@ mod tests {
                 classify_connect_pubkey(&slot, &c),
                 ConnectPubkeyClass::Unknown
             );
-            slot.allowed_methods = vec!["sign_event".into()];
+            slot.allowed_methods = vec!["sign_event".into()].into();
             assert_eq!(
                 classify_connect_pubkey(&slot, &c),
                 ConnectPubkeyClass::Unknown
@@ -4045,14 +4048,14 @@ mod tests {
         let duplicate = sample_pubkey('a');
         let unique = sample_pubkey('b');
         let mut broad = sample_slot(0, "old broad");
-        broad.allowed_methods.push("sign_event".into());
+        broad.allowed_methods.push("sign_event");
         broad.signing_approved = true;
         authorize_pubkey_on_slot(&mut broad, &unique);
         authorize_pubkey_on_slot(&mut broad, &duplicate);
 
         let mut strict = sample_slot(1, "new strict");
         strict.strict_permissions = true;
-        strict.allowed_methods = vec!["get_public_key".into()];
+        strict.allowed_methods = vec!["get_public_key".into()].into();
         strict.current_pubkey = Some(duplicate.clone());
         strict.authorized_pubkeys = vec![duplicate.clone()];
         let mut slots = vec![broad, strict];
@@ -4149,7 +4152,7 @@ mod tests {
 
     fn narrowing_slot() -> ConnectSlot {
         let mut slot = sample_slot(0, "app");
-        slot.allowed_methods = vec!["sign_event".into(), "nip44_encrypt".into()];
+        slot.allowed_methods = vec!["sign_event".into(), "nip44_encrypt".into()].into();
         slot.allowed_kinds = vec![1, 7];
         slot.auto_approve = true;
         slot
@@ -4160,7 +4163,7 @@ mod tests {
         let before = narrowing_slot();
         let mut after = before.clone();
         after.label = "renamed".into();
-        after.allowed_methods = vec!["sign_event".into()];
+        after.allowed_methods = vec!["sign_event".into()].into();
         after.allowed_kinds = vec![1];
         after.auto_approve = false;
         assert!(narrows_only(&before, &after));
@@ -4171,7 +4174,7 @@ mod tests {
             f(&mut w);
             narrows_only(&before, &w)
         };
-        assert!(!widen(&|s| s.allowed_methods.push("get_public_key".into())));
+        assert!(!widen(&|s| s.allowed_methods.push("get_public_key")));
         assert!(!widen(&|s| s.allowed_kinds.push(4)));
         assert!(!widen(&|s| s.allowed_kinds.clear()), "empty kinds allow every kind");
         assert!(!widen(&|s| s.escalate = !s.escalate));

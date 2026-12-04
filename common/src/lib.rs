@@ -55,6 +55,10 @@ pub mod nip04;
 #[cfg(feature = "nip46")]
 pub mod policy;
 
+/// A pairing's method list as a mask plus rare extras (`ConnectSlot`).
+#[cfg(feature = "nip46")]
+pub mod method_set;
+
 // G4 foundation only; not connected to the firmware's active policy engine.
 #[cfg(feature = "nip46")]
 pub mod client_grants;

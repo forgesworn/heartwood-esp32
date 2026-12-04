@@ -166,8 +166,10 @@ fn heap_held_per_pairing() {
 
 // Before the change (phase A head): 836 B and 225 blocks (14.1 per app),
 // 836 B decoded, 1,004 B live, a 320-byte struct.
-const CLONE_BYTES_PER_APP: usize = 836;
-const CLONE_BLOCKS_SIXTEEN: usize = 225;
-const DECODED_BYTES_PER_APP: usize = 836;
-const LIVE_BYTES_PER_APP: usize = 1004;
+// Methods as a MethodSet: 616 B and 113 blocks (7.1 per app), 616 B decoded,
+// 688 B live, the struct unchanged.
+const CLONE_BYTES_PER_APP: usize = 616;
+const CLONE_BLOCKS_SIXTEEN: usize = 113;
+const DECODED_BYTES_PER_APP: usize = 616;
+const LIVE_BYTES_PER_APP: usize = 688;
 const STRUCT_BYTES: usize = 320;

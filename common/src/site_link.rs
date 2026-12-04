@@ -693,7 +693,7 @@ pub fn planned_slot(table: &[ConnectSlot], label: &str, policy: &ExactSlotPolicy
         label: label.to_string(),
         secret: STAND_IN.to_string(),
         current_pubkey: None,
-        allowed_methods: policy.allowed_methods.clone(),
+        allowed_methods: policy.allowed_methods.as_slice().into(),
         allowed_kinds: policy.allowed_kinds.clone(),
         auto_approve: policy.auto_approve,
         signing_approved: policy.signing_approved,
@@ -1215,7 +1215,7 @@ mod tests {
             label: label.to_string(),
             secret: format!("{index:02x}").repeat(32),
             current_pubkey: Some(PHONE.to_string()),
-            allowed_methods: vec!["nip44_encrypt".into(), "nip44_decrypt".into(), "get_public_key".into()],
+            allowed_methods: vec!["nip44_encrypt".into(), "nip44_decrypt".into(), "get_public_key".into()].into(),
             allowed_kinds: vec![],
             auto_approve: true,
             signing_approved: false,
@@ -1351,7 +1351,7 @@ mod tests {
         assert!(check_create(Some(&asking), PHONE, served(1, &strict), &request(MASTER1, vec![])).is_ok());
         // USB-made: non-strict, signing earned by its first held signature.
         let mut usb = base_slot(2, "phone m1 usb");
-        usb.allowed_methods.push("sign_event".into());
+        usb.allowed_methods.push("sign_event");
         usb.signing_approved = true;
         crate::policy::record_client_identity(&mut usb, PHONE, &MASTER1);
         let usb = vec![usb];

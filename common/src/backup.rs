@@ -361,7 +361,7 @@ mod tests {
             label: label.to_string(),
             secret: "ab".repeat(32),
             current_pubkey: Some("cc".repeat(32)),
-            allowed_methods: vec!["sign_event".to_string(), "get_public_key".to_string()],
+            allowed_methods: vec!["sign_event".to_string(), "get_public_key".to_string()].into(),
             allowed_kinds: vec![1, 7],
             auto_approve: true,
             signing_approved: true,

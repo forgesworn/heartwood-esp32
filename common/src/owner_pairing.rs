@@ -370,7 +370,7 @@ pub fn drop_owner_mark(slot: &mut ConnectSlot) -> bool {
 /// method itself. True when anything went. For a backup import (done for you
 /// in `policy::sanitise_imported_slot`) and a backup export (spec 5.2: omit
 /// the mark so new backups import on older firmware).
-pub fn strip_owner_names(methods: &mut Vec<String>) -> bool {
+pub fn strip_owner_names(methods: &mut crate::method_set::MethodSet) -> bool {
     let before = methods.len();
     methods.retain(|m| m != OWNER_MARK && m != BUNDLE_METHOD);
     methods.len() != before
@@ -806,7 +806,7 @@ pub fn slot_grant_count(slot: &ConnectSlot) -> usize {
 pub fn bundle_methods_to_add(slot: &ConnectSlot) -> usize {
     BUNDLE_GRANTED_METHODS
         .iter()
-        .filter(|name| !slot.allowed_methods.iter().any(|m| m == *name))
+        .filter(|name| !slot.allowed_methods.contains(name))
         .count()
 }
 
@@ -1476,7 +1476,7 @@ mod tests {
             label: "My Signet".to_string(),
             secret: "ab".repeat(32),
             current_pubkey: Some(CLIENT.to_string()),
-            allowed_methods: vec!["nip44_encrypt".into(), "nip44_decrypt".into(), "get_public_key".into()],
+            allowed_methods: vec!["nip44_encrypt".into(), "nip44_decrypt".into(), "get_public_key".into()].into(),
             allowed_kinds: vec![],
             auto_approve: true,
             signing_approved: false,
@@ -2391,7 +2391,7 @@ mod tests {
         for name in BUNDLE_GRANTED_METHODS {
             assert!(slot.allowed_methods.iter().any(|m| m == name), "{name}");
         }
-        assert_eq!(slot.allowed_methods[0], "sign_event");
+        assert_eq!(slot.allowed_methods.iter().next(), Some("sign_event"));
         assert!(slot.signing_approved);
         assert!(slot.allowed_kinds.is_empty());
         assert!(client_identity_approved(&slot, Some(CLIENT), &PERSONA));
@@ -2404,7 +2404,7 @@ mod tests {
     #[test]
     fn running_it_again_adds_and_never_removes() {
         let mut slot = owner_slot();
-        slot.allowed_methods.push("heartwood_derive_persona".into());
+        slot.allowed_methods.push("heartwood_derive_persona");
         let before = slot.clone();
         assert!(!apply_bundle_press(&mut slot, CLIENT, &[PERSONA], Style::Everyday).unwrap(), "a no-op re-run");
         assert_eq!(slot.allowed_methods, before.allowed_methods);
@@ -2636,7 +2636,7 @@ mod tests {
         assert!(!slot_has_owner_mark(&slot));
         assert!(!slot.allowed_methods.iter().any(|m| m == BUNDLE_METHOD));
         assert!(slot.allowed_kinds.is_empty());
-        let mut methods = vec![OWNER_MARK.to_string(), "nip44_encrypt".into(), BUNDLE_METHOD.to_string()];
+        let mut methods: crate::method_set::MethodSet = vec![OWNER_MARK.to_string(), "nip44_encrypt".into(), BUNDLE_METHOD.to_string()].into();
         assert!(strip_owner_names(&mut methods));
         assert_eq!(methods, vec!["nip44_encrypt".to_string()]);
     }

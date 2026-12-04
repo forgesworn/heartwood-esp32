@@ -900,7 +900,7 @@ impl PolicyEngine {
             label,
             secret,
             current_pubkey: None,
-            allowed_methods: policy.allowed_methods,
+            allowed_methods: policy.allowed_methods.into(),
             allowed_kinds: policy.allowed_kinds,
             auto_approve: policy.auto_approve,
             signing_approved: policy.signing_approved,
@@ -941,7 +941,7 @@ impl PolicyEngine {
                 .iter_mut()
                 .find(|slot| slot.slot_index == slot_index)
                 .ok_or_else(|| "slot not found".to_string())?;
-            slot.allowed_methods = policy.allowed_methods;
+            slot.allowed_methods = policy.allowed_methods.into();
             slot.allowed_kinds = policy.allowed_kinds;
             slot.auto_approve = policy.auto_approve;
             slot.signing_approved = policy.signing_approved;
@@ -1027,9 +1027,9 @@ impl PolicyEngine {
                 if !slot.signing_approved {
                     let filtered: Vec<String> =
                         methods.into_iter().filter(|m| m != "sign_event").collect();
-                    slot.allowed_methods = filtered;
+                    slot.allowed_methods = filtered.into();
                 } else {
-                    slot.allowed_methods = methods;
+                    slot.allowed_methods = methods.into();
                 }
             }
             if let Some(kinds) = allowed_kinds {
@@ -1868,7 +1868,7 @@ mod tests {
         let (mut engine, index) = paired_engine();
         press(&mut engine, index, Style::Everyday);
         // Keeping it in the list keeps it; the bundle is filtered even here.
-        let mut kept = slot(&engine, index).allowed_methods.clone();
+        let mut kept = slot(&engine, index).allowed_methods.to_vec();
         kept.push("heartwood_approve_bundle".into());
         assert!(engine.update_slot(0, index, None, Some(kept), None, None));
         assert!(slot_has_owner_mark(slot(&engine, index)));
@@ -1878,7 +1878,7 @@ mod tests {
             .allowed_methods
             .iter()
             .filter(|m| *m != OWNER_MARK)
-            .cloned()
+            .map(String::from)
             .collect();
         assert!(engine.update_slot(0, index, None, Some(dropped.clone()), None, None));
         assert!(!slot_has_owner_mark(slot(&engine, index)));
@@ -1901,12 +1901,12 @@ mod tests {
             0,
             index,
             Some("Renamed".into()),
-            Some(current.allowed_methods.clone()),
+            Some(current.allowed_methods.to_vec()),
             Some(current.allowed_kinds.clone()),
             Some(current.auto_approve),
         ));
         assert!(engine.approval_is_current(epoch), "same lists and a new label");
-        let mut with_bundle = current.allowed_methods.clone();
+        let mut with_bundle = current.allowed_methods.to_vec();
         with_bundle.push("heartwood_approve_bundle".into());
         assert!(engine.update_slot(0, index, None, Some(with_bundle), None, None));
         assert!(engine.approval_is_current(epoch), "the bundle is filtered, so nothing changed");
@@ -1963,7 +1963,7 @@ mod tests {
             .allowed_methods
             .iter()
             .filter(|m| *m != OWNER_MARK)
-            .cloned()
+            .map(String::from)
             .collect();
         assert!(engine.update_slot(0, index, None, Some(unmarked), Some(vec![]), None));
         assert!(!slot_has_owner_mark(slot(&engine, index)));
@@ -2015,7 +2015,7 @@ mod tests {
     fn a_backup_export_omits_the_mark_and_still_imports() {
         let (mut engine, index) = paired_engine();
         press(&mut engine, index, Style::Careful);
-        engine.slots_mut(0)[0].allowed_methods.push("heartwood_approve_bundle".into());
+        engine.slots_mut(0)[0].allowed_methods.push("heartwood_approve_bundle");
         let exported = engine.exported_slots(0);
         let out = exported.iter().find(|s| s.slot_index == index).unwrap();
         assert!(!slot_has_owner_mark(out));
@@ -2181,7 +2181,7 @@ mod tests {
         assert_eq!(engine.check(0, CLIENT, &bundle, None), ApprovalTier::ButtonRequired);
         engine.slots_mut(0)[index as usize]
             .allowed_methods
-            .push("heartwood_approve_bundle".into());
+            .push("heartwood_approve_bundle");
         assert_eq!(engine.check(0, CLIENT, &bundle, None), ApprovalTier::ButtonRequired);
         engine.install_transient_allow(0, CLIENT.into(), "heartwood_approve_bundle".into(), None, 60);
         assert_eq!(engine.check(0, CLIENT, &bundle, None), ApprovalTier::ButtonRequired);

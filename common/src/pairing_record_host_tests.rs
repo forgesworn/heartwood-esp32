@@ -25,7 +25,7 @@ fn fresh(i: u8) -> ConnectSlot {
         label: format!("app {i}"),
         secret: hex(0xA0 + i),
         current_pubkey: None,
-        allowed_methods: names(CONNECT_SAFE_METHODS),
+        allowed_methods: names(CONNECT_SAFE_METHODS).into(),
         allowed_kinds: Vec::new(),
         auto_approve: true,
         signing_approved: false,
@@ -49,7 +49,7 @@ fn typical(i: u8) -> ConnectSlot {
     s.current_pubkey = Some(hex(key));
     s.authorized_pubkeys = vec![hex(key)];
     s.was_bound = true;
-    s.allowed_methods.push("sign_event".into());
+    s.allowed_methods.push("sign_event");
     s.signing_approved = true;
     let snap = s.client_grants.as_mut().unwrap();
     snap.add_client([key; 32]).unwrap();
@@ -74,7 +74,7 @@ fn legacy_unmigrated(i: u8) -> ConnectSlot {
 fn kitchen_sink(i: u8) -> ConnectSlot {
     let mut s = fresh(i);
     s.label = "Ünïcode label, \"quoted\" \u{1F511}".into();
-    s.allowed_methods = names(&["sign_event", "custom_method", "get_public_key", "another_one", "ping"]);
+    s.allowed_methods = names(&["sign_event", "custom_method", "get_public_key", "another_one", "ping"]).into();
     s.allowed_kinds = vec![30023, 0, 1, 127, 128, 16383, 16384, u64::MAX];
     s.auto_approve = false;
     s.signing_approved = true;
@@ -109,7 +109,7 @@ fn at_the_caps(i: u8) -> ConnectSlot {
     while methods.len() < MAX_METHODS {
         methods.push(format!("x{:0>63}", methods.len()));
     }
-    s.allowed_methods = methods;
+    s.allowed_methods = methods.into();
     s.allowed_kinds = (0..64u64).map(|k| k * 1_000_003).collect();
     let mut v = vec![s];
     migrate_client_grants(&mut v).unwrap();
@@ -209,7 +209,7 @@ fn a_new_and_a_signing_pairing_need_no_order_bytes() {
         assert_eq!(bytes[5] & P_ORDER, 0);
     }
     let mut owner = typical(0);
-    owner.allowed_methods = names(&["sign_event", "nip44_encrypt", crate::owner_pairing::OWNER_MARK]);
+    owner.allowed_methods = names(&["sign_event", "nip44_encrypt", crate::owner_pairing::OWNER_MARK]).into();
     let bytes = encode(&[owner.clone()], LIMIT).unwrap();
     assert_ne!(bytes[5] & P_ORDER, 0, "an operator's order is kept");
     assert!(tables_identical(&decode(&bytes).unwrap(), &[owner]));
@@ -261,7 +261,7 @@ fn slot_codec_fixtures_carry_over() {
     a.label = "ext".into();
     a.current_pubkey = Some(hex(0x22));
     a.authorized_pubkeys = vec![hex(0x22), hex(0x33)];
-    a.allowed_methods = names(&["sign_event", "ping"]);
+    a.allowed_methods = names(&["sign_event", "ping"]).into();
     a.allowed_kinds = vec![1, 4, 30023];
     a.strict_permissions = true;
     a.escalate = true;

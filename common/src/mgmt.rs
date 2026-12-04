@@ -977,7 +977,7 @@ mod tests {
             label: "exact signer".into(),
             secret: "41".repeat(32),
             current_pubkey: Some("42".repeat(32)),
-            allowed_methods: vec!["sign_event".into()],
+            allowed_methods: vec!["sign_event".into()].into(),
             allowed_kinds: vec![1],
             auto_approve: true,
             signing_approved: true,
@@ -1010,7 +1010,7 @@ mod tests {
             label: "phone".into(),
             secret: "41".repeat(32),
             current_pubkey: Some("42".repeat(32)),
-            allowed_methods: vec!["sign_event".into()],
+            allowed_methods: vec!["sign_event".into()].into(),
             allowed_kinds: vec![1],
             auto_approve: true,
             signing_approved: true,
@@ -1137,7 +1137,7 @@ mod tests {
         slot.current_pubkey = Some(hex_encode(&client));
         slot.authorized_pubkeys = vec![hex_encode(&client), "43".repeat(32)];
         slot.allowed_kinds = vec![0, 1, 7, 1059, 30023, u64::MAX];
-        slot.allowed_methods = vec!["sign_event".into(), "nip44_encrypt".into()];
+        slot.allowed_methods = vec!["sign_event".into(), "nip44_encrypt".into()].into();
         assert!(record_approved_identity(&mut slot, &[0xaa; 32]));
         if grants {
             let mut g = crate::client_grants::GrantSnapshot::from_legacy(&slot).unwrap();

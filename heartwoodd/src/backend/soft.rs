@@ -2335,7 +2335,7 @@ mod tests {
                 label: "node".into(),
                 secret: "ab".repeat(32),
                 current_pubkey: Some(client_hex.clone()),
-                allowed_methods: vec!["sign_event".into()],
+                allowed_methods: vec!["sign_event".into()].into(),
                 allowed_kinds: vec![],
                 auto_approve: true,
                 signing_approved: true,

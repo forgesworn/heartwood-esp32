@@ -3682,7 +3682,7 @@ mod tests {
             label: "handler regression".into(),
             secret: "22".repeat(32),
             current_pubkey: Some(CLIENT_HEX.into()),
-            allowed_methods: allowed_methods.iter().map(|method| (*method).into()).collect(),
+            allowed_methods: allowed_methods.iter().copied().collect(),
             allowed_kinds: vec![],
             auto_approve: true,
             signing_approved: allowed_methods.contains(&"sign_event"),

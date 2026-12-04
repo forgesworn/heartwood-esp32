@@ -607,7 +607,7 @@ mod tests {
             label: String::new(),
             secret: String::new(),
             current_pubkey: None,
-            allowed_methods: Vec::new(),
+            allowed_methods: crate::policy::MethodSet::new(),
             allowed_kinds: Vec::new(),
             auto_approve: false,
             signing_approved: false,

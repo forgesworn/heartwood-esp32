@@ -11348,7 +11348,7 @@ fn dispatch_mgmt(
                 ctx.policy_engine.set_exact_slot_policy(
                     master_slot,
                     slot_index,
-                    methods.unwrap_or(target.allowed_methods),
+                    methods.unwrap_or_else(|| target.allowed_methods.to_vec()),
                     kinds.unwrap_or(target.allowed_kinds),
                     auto.unwrap_or(target.auto_approve),
                 )?;

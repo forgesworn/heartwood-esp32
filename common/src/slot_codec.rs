@@ -118,7 +118,7 @@ impl LegacySlot {
             current_pubkey: slot.current_pubkey.clone(),
             // authority-bearing policy is suppressed in the projection path; here
             // we always copy, callers build the restrictive projection explicitly.
-            allowed_methods: slot.allowed_methods.clone(),
+            allowed_methods: slot.allowed_methods.to_vec(),
             allowed_kinds: slot.allowed_kinds.clone(),
             auto_approve: slot.auto_approve,
             signing_approved: slot.signing_approved,
@@ -175,7 +175,7 @@ fn canonicalize_lower_hex64(s: &str) -> Option<String> {
     Some(String::from(s))
 }
 
-fn validate_methods(methods: &[String]) -> Result<(), &'static str> {
+fn validate_methods<'a>(methods: impl ExactSizeIterator<Item = &'a str>) -> Result<(), &'static str> {
     if methods.len() > MAX_METHODS {
         return Err("too many methods");
     }
@@ -184,10 +184,10 @@ fn validate_methods(methods: &[String]) -> Result<(), &'static str> {
         if m.is_empty() || m.len() > MAX_METHOD_LEN {
             return Err("bad method length");
         }
-        if seen.contains(&m.as_str()) {
+        if seen.contains(&m) {
             return Err("duplicate method");
         }
-        seen.push(m.as_str());
+        seen.push(m);
     }
     Ok(())
 }
@@ -380,7 +380,7 @@ impl SlotCodec {
         let g4 = G4 {
             v: 1,
             p: (
-                slot.allowed_methods.clone(),
+                slot.allowed_methods.to_vec(),
                 slot.allowed_kinds.clone(),
                 flags_from_slot(slot),
                 slot.bound_identity.clone(),
@@ -408,7 +408,7 @@ impl SlotCodec {
                 label: legacy.label,
                 secret: legacy.secret,
                 current_pubkey: legacy.current_pubkey,
-                allowed_methods: legacy.allowed_methods,
+                allowed_methods: legacy.allowed_methods.into(),
                 allowed_kinds: legacy.allowed_kinds,
                 auto_approve: legacy.auto_approve,
                 signing_approved: legacy.signing_approved,
@@ -444,7 +444,7 @@ impl SlotCodec {
 
         // Policy tuple validation.
         let (methods, kinds, flags, bound) = g4.p;
-        validate_methods(&methods).map_err(D::Error::custom)?;
+        validate_methods(methods.iter().map(String::as_str)).map_err(D::Error::custom)?;
         validate_kinds(&kinds).map_err(D::Error::custom)?;
         if let Some(b) = bound.as_deref() {
             if !is_lower_hex64(b) {
@@ -499,7 +499,7 @@ impl SlotCodec {
             label: stored.label,
             secret: stored.secret,
             current_pubkey: stored.current_pubkey,
-            allowed_methods: methods,
+            allowed_methods: methods.into(),
             allowed_kinds: kinds,
             auto_approve: false,
             signing_approved: false,
@@ -552,7 +552,7 @@ pub fn validate_slot(slot: &ConnectSlot) -> Result<(), &'static str> {
     if !is_lower_hex64(&slot.secret) {
         return Err("secret not lowercase 64-hex");
     }
-    validate_methods(&slot.allowed_methods)?;
+    validate_methods(slot.allowed_methods.iter())?;
     validate_kinds(&slot.allowed_kinds)?;
     if let Some(b) = slot.bound_identity.as_deref() {
         if !is_lower_hex64(b) {
@@ -641,7 +641,7 @@ struct OldSlot {
             label: "test".into(),
             secret: "aa".repeat(32),
             current_pubkey: None,
-            allowed_methods: Vec::new(),
+            allowed_methods: crate::policy::MethodSet::new(),
             allowed_kinds: Vec::new(),
             auto_approve: false,
             signing_approved: false,
@@ -713,7 +713,7 @@ struct OldSlot {
         // slot unchanged.
         let mark = crate::owner_pairing::OWNER_MARK.to_string();
         let mut s = base_slot();
-        s.allowed_methods = vec!["sign_event".into(), "nip44_encrypt".into(), mark.clone()];
+        s.allowed_methods = vec!["sign_event".into(), "nip44_encrypt".into(), mark.clone()].into();
         s.signing_approved = true;
         s.allowed_kinds = crate::owner_pairing::CAREFUL_KINDS.to_vec();
         s.auto_approve = true;
@@ -774,7 +774,7 @@ struct OldSlot {
         s.label = "ext".into();
         s.current_pubkey = Some(hex64(0x22));
         s.authorized_pubkeys = vec![hex64(0x22), hex64(0x33)];
-        s.allowed_methods = vec!["sign_event".into(), "ping".into()];
+        s.allowed_methods = vec!["sign_event".into(), "ping".into()].into();
         s.allowed_kinds = vec![1, 4, 30023];
         s.auto_approve = true;
         s.signing_approved = true;
@@ -822,7 +822,7 @@ struct OldSlot {
         // Simulate: an extended blob, but read by an OLD reader that only knows
         // LegacySlot. It must see the strict, empty projection and ignore g4.
         let mut s = base_slot();
-        s.allowed_methods = vec!["sign_event".into()];
+        s.allowed_methods = vec!["sign_event".into()].into();
         s.strict_permissions = false;
         s.authorized_pubkeys = vec![hex64(0x55)];
         let mut snap = GrantSnapshot::empty();
@@ -1152,7 +1152,7 @@ struct OldSlot {
     fn validate_slot_rejects_bad_methods() {
         let mut s = base_slot();
         let m: Vec<String> = (0..33).map(|i| format!("m{}", i)).collect();
-        s.allowed_methods = m;
+        s.allowed_methods = m.into();
         assert!(validate_slot(&s).is_err());
     }
 

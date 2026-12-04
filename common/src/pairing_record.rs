@@ -724,7 +724,7 @@ fn decode_slot(r: &mut Reader<'_>) -> Result<ConnectSlot, DecodeError> {
         label,
         secret,
         current_pubkey,
-        allowed_methods,
+        allowed_methods: allowed_methods.into(),
         allowed_kinds,
         auto_approve: flags & F_AUTO != 0,
         signing_approved: flags & F_SIGNING != 0,

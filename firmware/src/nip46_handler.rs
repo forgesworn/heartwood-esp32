@@ -3680,8 +3680,8 @@ mod tests {
         engine.slots_mut(0).push(ConnectSlot {
             slot_index: 0,
             label: "handler regression".into(),
-            secret: "22".repeat(32),
-            current_pubkey: Some(CLIENT_HEX.into()),
+            secret: [0x22; 32],
+            current_pubkey: Some(heartwood_common::hex::parse_key_hex(CLIENT_HEX).unwrap()),
             allowed_methods: allowed_methods.iter().copied().collect(),
             allowed_kinds: vec![],
             auto_approve: true,

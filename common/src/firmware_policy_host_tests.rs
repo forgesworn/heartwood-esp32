@@ -3555,3 +3555,241 @@ fn record_sizes_and_capacity_with_the_real_codec() {
     }
     assert!((28..=40).contains(&rows[2].4) && (42..=58).contains(&rows[2].5), "uncapped at 344: {:?}", rows[2]);
 }
+
+// ---------------------------------------------------------------------------
+// The restore apply (`PolicyEngine::apply_backup_restore`), shared by the
+// one-frame import (0x52) and the record stream (0x6B to 0x6E)
+// ---------------------------------------------------------------------------
+
+use engine::BackupApply;
+
+fn master_key(m: u8) -> [u8; 32] {
+    [0xA0 + m; 32]
+}
+
+/// A restore plan as the import paths make it: `per_master` typical
+/// pairings exported from a donor board, through the real staging and
+/// checks (`stage_one_frame_import`, `plan_restore`), matched in `order`
+/// onto this board's identities 0, 1, 2.
+fn restore_plan(per_master: &[usize], order: &[u8]) -> Vec<(u8, Vec<ConnectSlot>)> {
+    use heartwood_common::backup::{plan_restore, stage_one_frame_import, BackupMaster, BackupPayload};
+    let mut donor = PolicyEngine::new();
+    for (m, &n) in per_master.iter().enumerate() {
+        for i in 0..n {
+            add_typical_pairing_to(&mut donor, m as u8, i).unwrap();
+        }
+    }
+    let masters = order
+        .iter()
+        .map(|&m| BackupMaster {
+            slot: m,
+            label: format!("Identity {m}"),
+            mode: 1,
+            derivation_version: 1,
+            pubkey: heartwood_common::hex::hex_encode(&master_key(m)),
+            connection_slots: donor.exported_slots(m),
+        })
+        .collect();
+    let payload = BackupPayload {
+        created_at: 0,
+        device_id: String::new(),
+        masters,
+        bridge_secret: String::new(),
+        note_inventory: None,
+        note_inventory_unreadable: 0,
+    };
+    let device: Vec<(u8, [u8; 32])> = (0..3).map(|m| (m, master_key(m))).collect();
+    let staged = stage_one_frame_import(&serde_json::to_vec(&payload).unwrap()).unwrap();
+    plan_restore(staged, &device).unwrap().restores
+}
+
+/// A board with three identities, each holding `old` pairings, saved.
+fn three_saved_tables(old: usize) -> (EspNvs<NvsDefault>, PolicyEngine, Vec<Vec<ConnectSlot>>) {
+    restart();
+    let mut nvs = EspNvs::new();
+    let mut engine = PolicyEngine::new();
+    for m in 0..3u8 {
+        for i in 0..old {
+            // Distinct from the donor's pairings: secrets from 0x60 up.
+            let b = 0x60 + m * 8 + i as u8;
+            let slot = engine.create_slot(m, format!("old {m}/{i}"), secret_hex(b)).unwrap();
+            assert!(engine.assign_pubkey_to_slot(m, slot, pubkey_hex(b)));
+        }
+        assert!(engine.persist_slots(&mut nvs, m));
+    }
+    let tables = (0..3).map(|m| engine.list_slots(m).to_vec()).collect();
+    (nvs, engine, tables)
+}
+
+fn reload_three(nvs: &mut EspNvs<NvsDefault>) -> PolicyEngine {
+    restart();
+    PolicyEngine::load_from_nvs(nvs, 3)
+}
+
+#[test]
+fn a_restore_moves_every_table_in_and_reloads_as_restored() {
+    for old in [0, 3] {
+        let (mut nvs, mut engine, _) = three_saved_tables(old);
+        let plan = restore_plan(&[4, 2, 3], &[0, 1, 2]);
+        let want: Vec<Vec<ConnectSlot>> = plan.iter().map(|(_, t)| t.clone()).collect();
+        let epoch = engine.approval_epoch();
+        assert_eq!(engine.apply_backup_restore(&mut nvs, plan), BackupApply::Applied);
+        assert!(!engine.approval_is_current(epoch), "a restore withdraws waiting approvals");
+        let reloaded = reload_three(&mut nvs);
+        for m in 0..3u8 {
+            assert!(tables_identical(reloaded.list_slots(m), &want[usize::from(m)]), "old {old}, master {m}");
+            assert!(reloaded.list_slots(m).iter().all(|s| !s.signing_approved), "signing is never restored");
+        }
+    }
+}
+
+#[test]
+fn a_cut_anywhere_in_a_restore_leaves_each_table_old_or_new() {
+    let mut applied_at = None;
+    for cut in 0..=24 {
+        let (mut nvs, mut engine, old) = three_saved_tables(3);
+        let plan = restore_plan(&[4, 2, 3], &[2, 0, 1]);
+        let new: Vec<Vec<ConnectSlot>> = {
+            let mut by_master = vec![Vec::new(); 3];
+            for (m, t) in &plan {
+                by_master[usize::from(*m)] = t.clone();
+            }
+            by_master
+        };
+        nvs.backend.cut_after_writes(cut);
+        let outcome = engine.apply_backup_restore(&mut nvs, plan);
+        nvs.backend.restore_power();
+        if outcome == BackupApply::Applied && applied_at.is_none() {
+            applied_at = Some(cut);
+        }
+        // Every boot after the cut serves, for each identity, either the
+        // table it had or the one restored: never a mix, never nothing.
+        let reloaded = reload_three(&mut nvs);
+        for m in 0..3usize {
+            assert!(reloaded.storage_ready(m as u8), "cut {cut}, master {m}: quarantined");
+            let got = reloaded.list_slots(m as u8);
+            let is_old = tables_identical(got, &old[m]);
+            let is_new = tables_identical(got, &new[m]);
+            assert!(is_old || is_new, "cut {cut}, master {m}: neither the old table nor the new");
+            if outcome == BackupApply::Applied {
+                assert!(is_new, "cut {cut}, master {m}: reported applied but not on flash");
+            }
+        }
+        // A cut that left nothing restored reports a failure, never success.
+        assert!(outcome == BackupApply::Applied || cut < applied_at.unwrap_or(usize::MAX));
+    }
+    assert!(applied_at.is_some(), "the sweep reached a cut past the last write");
+}
+
+#[test]
+fn a_failed_save_rolls_every_restored_master_back_and_says_so() {
+    for failing in 0..3u8 {
+        let (mut nvs, mut engine, old) = three_saved_tables(2);
+        let plan = restore_plan(&[3, 3, 3], &[0, 1, 2]);
+        nvs.backend.fail_once(NvsOp::SetBlob, &format!("connslots_{failing}"), FaultKind::WriteFailBeforeCommit);
+        assert_eq!(engine.apply_backup_restore(&mut nvs, plan), BackupApply::StorageFailed, "failing {failing}");
+        // RAM and flash are both back as they were.
+        for m in 0..3u8 {
+            assert!(tables_identical(engine.list_slots(m), &old[usize::from(m)]), "RAM, failing {failing}, master {m}");
+        }
+        let reloaded = reload_three(&mut nvs);
+        for m in 0..3u8 {
+            assert!(tables_identical(reloaded.list_slots(m), &old[usize::from(m)]), "flash, failing {failing}, master {m}");
+        }
+    }
+}
+
+#[test]
+fn a_restore_whose_rollback_cannot_be_written_is_a_storage_fault() {
+    // The cut lands after master 0's new table: master 1's save and master
+    // 0's rollback both fail. The answer is 9, and after power returns
+    // master 0 serves its restored table (the one on flash), never a mix.
+    let mut saw_fault = false;
+    for cut in 1..=8 {
+        let (mut nvs, mut engine, old) = three_saved_tables(2);
+        let plan = restore_plan(&[3, 3, 3], &[0, 1, 2]);
+        let new0 = plan[0].1.clone();
+        nvs.backend.cut_after_writes(cut);
+        let outcome = engine.apply_backup_restore(&mut nvs, plan);
+        nvs.backend.restore_power();
+        if outcome == BackupApply::StorageFault {
+            saw_fault = true;
+            assert!(!engine.storage_ready(0), "cut {cut}: an unverified rollback quarantines master 0 for this boot");
+            let reloaded = reload_three(&mut nvs);
+            let got = reloaded.list_slots(0);
+            assert!(tables_identical(got, &old[0]) || tables_identical(got, &new0), "cut {cut}");
+        }
+    }
+    assert!(saw_fault, "some cut lands between master 0's save and its rollback");
+}
+
+#[test]
+fn a_restore_over_a_quarantined_table_beside_the_credential_never_brings_back_the_legacy_pairing() {
+    use heartwood_common::nvs_budget::blob_entries;
+    // Master 0 quarantined beside its pre-migration credential (#321), in a
+    // three-identity restore whose order puts it in the middle, cut at
+    // every write and with room for the empty baseline or not.
+    let need = blob_entries(pairing_record::empty_table().len().max(2));
+    for headroom in [None, Some(0), Some(need + 40)] {
+        for remove_fails in [false, true] {
+            for cut in 0..=24 {
+                let when = format!("headroom {headroom:?}, remove fails {remove_fails}, cut {cut}");
+                restart();
+                let mut nvs = EspNvs::new();
+                let mut donor = PolicyEngine::new();
+                for m in 1..3u8 {
+                    let slot = donor.create_slot(m, format!("old {m}"), secret_hex(0x70 + m)).unwrap();
+                    assert!(donor.assign_pubkey_to_slot(m, slot, pubkey_hex(0x70 + m)));
+                    assert!(donor.persist_slots(&mut nvs, m));
+                }
+                nvs.backend.seed(CONNSLOTS_0, &damaged_table());
+                nvs.backend.seed(MASTER_0_CONN, &legacy_secret_bytes(0x5E));
+                let mut engine = PolicyEngine::load_from_nvs(&mut nvs, 3);
+                assert!(!engine.storage_ready(0));
+                let old: Vec<Vec<ConnectSlot>> = (0..3).map(|m| engine.list_slots(m).to_vec()).collect();
+                if let Some(h) = headroom {
+                    nvs.backend.limit_headroom(h);
+                }
+                if remove_fails {
+                    nvs.backend.fail_once(NvsOp::Remove, MASTER_0_CONN, FaultKind::RemoveFail);
+                }
+                let plan = restore_plan(&[2, 2, 2], &[1, 0, 2]);
+                let new: Vec<Vec<ConnectSlot>> = {
+                    let mut by_master = vec![Vec::new(); 3];
+                    for (m, t) in &plan {
+                        by_master[usize::from(*m)] = t.clone();
+                    }
+                    by_master
+                };
+                nvs.backend.cut_after_writes(cut);
+                let outcome = engine.apply_backup_restore(&mut nvs, plan);
+                nvs.backend.restore_power();
+                for boot in 0..2 {
+                    let reloaded = reload_three(&mut nvs);
+                    assert_no_default_pairing(&reloaded, &format!("{when}, boot {boot}"));
+                    for m in [1usize, 2] {
+                        let got = reloaded.list_slots(m as u8);
+                        // With no room for a second copy a table is erased
+                        // before its rewrite (`nvs::ReplaceBlob`), so a cut
+                        // there leaves it empty, as every save on a full
+                        // partition does; never the legacy pairing.
+                        let erased = headroom == Some(0) && got.is_empty();
+                        assert!(
+                            tables_identical(got, &old[m]) || tables_identical(got, &new[m]) || erased,
+                            "{when}, boot {boot}, master {m}"
+                        );
+                    }
+                    if reloaded.storage_ready(0) {
+                        let got = reloaded.list_slots(0);
+                        assert!(got.is_empty() || tables_identical(got, &new[0]), "{when}, boot {boot}, master 0");
+                    }
+                    if outcome == BackupApply::Applied {
+                        for m in 0..3usize {
+                            assert!(tables_identical(reloaded.list_slots(m as u8), &new[m]), "{when}: applied, master {m}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

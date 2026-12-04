@@ -247,6 +247,18 @@ impl SlotStateSnapshot {
     }
 }
 
+/// How [`PolicyEngine::apply_backup_restore`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupApply {
+    /// Every table is saved.
+    Applied,
+    /// A save failed and every master restored before it is back as it was,
+    /// verified (refusal code 8).
+    StorageFailed,
+    /// A save failed and the rollback could not be verified either (code 9).
+    StorageFault,
+}
+
 /// Per-client session state, RAM only: which persona the client has
 /// switched in (`heartwood_switch`), and how recently it was heard from.
 /// Nothing else: approvals live on the slot and in the engine's own tables,
@@ -1643,6 +1655,48 @@ impl PolicyEngine {
         self.master_slots.push(MasterSlots { master_slot, slots: Vec::new() });
         self.quarantined_masters.retain(|slot| *slot != master_slot);
         true
+    }
+
+    /// Install a physically approved restore (`backup::RestorePlan`'s
+    /// tables, each for the device master slot it matched), for the one-frame
+    /// import and the record stream alike. Only the USB backup path, after
+    /// its hold, may call this.
+    ///
+    /// Per master, in order: a quarantined table first gets its verified
+    /// empty baseline (`recover_pairings_for_backup_restore`, #321's in-place
+    /// rule), then the new table moves in (the old one moves into the
+    /// rollback list rather than being cloned) and is saved. NVS is atomic
+    /// per key, not across masters, so a failed recovery or save rolls every
+    /// master already restored back durably, newest first, and the answer
+    /// says whether that rollback could be verified. Never reports a partly
+    /// written restore as complete.
+    pub fn apply_backup_restore(
+        &mut self,
+        nvs: &mut EspNvs<NvsDefault>,
+        restores: Vec<(u8, Vec<ConnectSlot>)>,
+    ) -> BackupApply {
+        let mut rollback: Vec<SlotStateSnapshot> = Vec::new();
+        for (device_slot, table) in restores {
+            let count = table.len();
+            let recovered = self.recover_pairings_for_backup_restore(nvs, device_slot);
+            if recovered {
+                let present = self.master_slots.iter().any(|entry| entry.master_slot == device_slot);
+                let slots_dirty = self.slots_dirty;
+                let old = core::mem::replace(self.slots_mut(device_slot), table);
+                rollback.push(SlotStateSnapshot { master_slot: device_slot, slots: present.then_some(old), slots_dirty });
+                self.slots_dirty = true;
+            }
+            if !recovered || !self.persist_slots(nvs, device_slot) {
+                let mut rollback_ok = true;
+                for snapshot in rollback.into_iter().rev() {
+                    rollback_ok &= self.restore_slot_state_durably(nvs, snapshot);
+                }
+                log::error!("Backup import failed: slot persistence; rollback verified={rollback_ok}");
+                return if rollback_ok { BackupApply::StorageFailed } else { BackupApply::StorageFault };
+            }
+            log::info!("Backup import: restored {count} slots for master slot {device_slot}");
+        }
+        BackupApply::Applied
     }
 
     /// Rewrite master `slot`'s JSON table (`json`, as read at boot, and

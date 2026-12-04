@@ -9374,10 +9374,13 @@ fn handle_mgmt_event(
         // `list_clients` is serialised straight into one buffer of its exact
         // size rather than built as a `Value` tree and wrapped again: on the
         // no-PSRAM T-Display that tree was many times the reply, and a board
-        // reset under this method's breadcrumb.
+        // reset under this method's breadcrumb. `params.from` asks for one
+        // page instead (`mgmt::list_clients_request`); either way the list is
+        // the routed master's own table, behind the same operator gate.
         if method == "list_clients" {
             let master_slot = ctx.masters[master_idx].slot;
-            return encode_list_clients(&id, ctx.policy_engine.list_slots(master_slot))
+            let request = mgmt::list_clients_request(req.get("params")).map_err(str::to_string)?;
+            return encode_list_clients(&id, ctx.policy_engine.list_slots(master_slot), request)
                 .map(|reply| Some(MgmtReply::Encoded(reply)));
         }
         dispatch_mgmt(
@@ -9467,9 +9470,16 @@ enum MgmtReply {
 fn encode_list_clients(
     id: &str,
     slots: &[heartwood_common::policy::ConnectSlot],
+    request: mgmt::ListClientsRequest,
 ) -> Result<String, String> {
-    use heartwood_common::mgmt::{encode_list_clients_reply, ListClientsEncodeError};
-    encode_list_clients_reply(id, slots).map_err(|e| match e {
+    use heartwood_common::mgmt::{
+        encode_list_clients_page, encode_list_clients_reply, ListClientsEncodeError, ListClientsRequest,
+    };
+    let encoded = match request {
+        ListClientsRequest::Whole => encode_list_clients_reply(id, slots),
+        ListClientsRequest::Page { from } => encode_list_clients_page(id, slots, from),
+    };
+    encoded.map_err(|e| match e {
         ListClientsEncodeError::TooLarge(n) => {
             log::warn!("[relay] list_clients reply would be {n} B, over the NIP-44 limit");
             format!(
@@ -11637,7 +11647,11 @@ fn dispatch_mgmt(
                     // WiFi relay loop: each live session must have its own
                     // probe delivered back or it is redialled; get_status
                     // reports `delivery_selfcheck`.
-                    "relay_delivery_selfcheck_v1"
+                    "relay_delivery_selfcheck_v1",
+                    // Up to 32 pairings per identity, and list_clients (and
+                    // the USB slot list) answer one page at a time when
+                    // asked (`params.from`), with `next` naming the next.
+                    mgmt::LIST_CLIENTS_PAGED_CAPABILITY
             ]);
             // A delegate (per-identity operator) sees only what it needs to
             // feature-detect and manage its own identity — never the

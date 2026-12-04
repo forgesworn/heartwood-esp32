@@ -366,6 +366,39 @@ impl SerialBackend {
     }
 }
 
+/// One answer to a paged CONNSLOT_LIST request for the page at `from`:
+/// appends its slots and returns the next page's `from`, `None` at the end.
+/// A bare array is an older firmware's whole list, the only answer it
+/// gives, so it is accepted only for the first request. `next` must move
+/// forwards and stay under the cap, so a confused board cannot loop the walk.
+fn take_slot_page(payload: &[u8], from: u8, slots: &mut Vec<Value>) -> Result<Option<u8>, BackendError> {
+    let bad = |why: &str| BackendError::Internal(format!("slot list page: {why}"));
+    let reply: Value = serde_json::from_slice(payload).map_err(|e| bad(&format!("JSON parse failed: {e}")))?;
+    match reply {
+        Value::Array(whole) if from == 0 && slots.is_empty() => {
+            *slots = whole;
+            Ok(None)
+        }
+        Value::Object(mut page) => {
+            let Some(Value::Array(clients)) = page.remove("clients") else {
+                return Err(bad("no clients"));
+            };
+            slots.extend(clients);
+            match page.get("next") {
+                Some(Value::Null) => Ok(None),
+                Some(next) => match next.as_u64() {
+                    Some(n) if n > u64::from(from) && n < u64::from(heartwood_common::policy::MAX_CONNECT_SLOTS) => {
+                        Ok(Some(n as u8))
+                    }
+                    _ => Err(bad("next does not move forwards")),
+                },
+                None => Err(bad("no next")),
+            }
+        }
+        _ => Err(bad("unexpected shape")),
+    }
+}
+
 #[cfg(test)]
 mod timeout_tests {
     use super::*;
@@ -380,6 +413,38 @@ mod timeout_tests {
         assert!(backend.acquire().is_ok());
         assert!(matches!(backend.poison_on_timeout(), BackendError::DeviceTimeout));
         assert!(matches!(backend.acquire(), Err(BackendError::DeviceSessionLost)));
+    }
+
+    #[test]
+    fn the_slot_list_is_walked_page_by_page_or_taken_whole_from_older_firmware() {
+        use serde_json::json;
+        let slot = |i: u8| json!({ "slot_index": i, "label": format!("app {i}") });
+        // Pages, in order, to `next: null`.
+        let mut slots = Vec::new();
+        let page = |clients: Vec<Value>, next: Value| json!({ "clients": clients, "next": next }).to_string().into_bytes();
+        assert_eq!(take_slot_page(&page(vec![slot(0), slot(2)], json!(5)), 0, &mut slots).unwrap(), Some(5));
+        assert_eq!(take_slot_page(&page(vec![slot(5)], json!(null)), 5, &mut slots).unwrap(), None);
+        let indices: Vec<u64> = slots.iter().map(|s| s["slot_index"].as_u64().unwrap()).collect();
+        assert_eq!(indices, [0, 2, 5]);
+        // An older firmware's bare array: the whole list, the walk ends.
+        let mut slots = Vec::new();
+        let whole = Value::Array(vec![slot(3), slot(0)]).to_string().into_bytes();
+        assert_eq!(take_slot_page(&whole, 0, &mut slots).unwrap(), None);
+        assert_eq!(slots.len(), 2);
+        // A cursor that does not move forwards, or past the cap, or a bare
+        // array mid-walk, is refused rather than looped on.
+        let mut slots = vec![slot(0)];
+        for (reply, from) in [
+            (page(vec![], json!(4)), 4),
+            (page(vec![], json!(3)), 4),
+            (page(vec![], json!(32)), 4),
+            (page(vec![], json!("5")), 4),
+            (whole.clone(), 4),
+            (json!({ "clients": [] }).to_string().into_bytes(), 4),
+            (b"not json".to_vec(), 4),
+        ] {
+            assert!(take_slot_page(&reply, from, &mut slots).is_err(), "{}", String::from_utf8_lossy(&reply));
+        }
     }
 }
 
@@ -537,19 +602,24 @@ impl SigningBackend for SerialBackend {
     // -- Connection slot management ------------------------------------------
 
     fn list_slots(&self, master: u8) -> Result<Value, BackendError> {
-        let frame_bytes = frame::build_frame(FRAME_TYPE_CONNSLOT_LIST, &[master])
-            .map_err(|e| BackendError::Internal(format!("frame build failed: {e:?}")))?;
-
+        // A page at a time (`[master, from]`): one frame cannot carry a full
+        // table of 32 pairings. Firmware before paging reads only the master
+        // byte and answers with its whole bare array, which ends the walk.
         let mut port = self.acquire()?;
-        let resp = self.send_and_receive(
-            &mut port,
-            &frame_bytes,
-            &[FRAME_TYPE_CONNSLOT_LIST_RESP],
-            10,
-        )?;
-
-        serde_json::from_slice(&resp.payload)
-            .map_err(|e| BackendError::Internal(format!("JSON parse failed: {e}")))
+        let mut slots = Vec::new();
+        let mut from = Some(0u8);
+        while let Some(f) = from {
+            let frame_bytes = frame::build_frame(FRAME_TYPE_CONNSLOT_LIST, &[master, f])
+                .map_err(|e| BackendError::Internal(format!("frame build failed: {e:?}")))?;
+            let resp = self.send_and_receive(
+                &mut port,
+                &frame_bytes,
+                &[FRAME_TYPE_CONNSLOT_LIST_RESP],
+                10,
+            )?;
+            from = take_slot_page(&resp.payload, f, &mut slots)?;
+        }
+        Ok(Value::Array(slots))
     }
 
     fn create_slot(&self, master: u8, label: &str) -> Result<Value, BackendError> {

@@ -63,9 +63,11 @@
 //   sign-check       mint `bench-sign` on the bench master (approve_signing),
 //                    connect, sign a kind-1 template with --press never. PASS
 //                    only for a valid signature by the bench master, no card.
-//   fill             step 3: mint `bench-fill-NN` up to 16 with bench-sign,
-//                    expect the 17th refused for the slot cap and NOT
-//                    storage_full, read NVS after the 16th, revoke the fills.
+//   fill             step 3: mint `bench-fill-NN` up to the cap of 32 with
+//                    bench-sign, expect the next refused for the slot cap
+//                    (or, on a board with less room, record where
+//                    storage_full refused first), read NVS after the last,
+//                    revoke the fills. Lists are read a page at a time.
 //   reboot           espflash reset, wait, everything unchanged, bench-sign
 //                    still signs with no card.
 //   downgrade-cycle  steps 5 and 6: flash --old-image, expect the bench-sign
@@ -118,7 +120,7 @@ import {
   adoptPending, buildReadArgs, checkBenchMaster, checkImagePair, checkSignedEvent, childEnv,
   classifyChild, classifyCreateRefusal, confirmAnswer, createGuard, defaultPairings, diffAllClients,
   diffClients, expectCompaction, isFreshBoot, newestRunDir, nvsLine, parseAppDescriptor,
-  parseCreateReply, parseFlags, parseMasters, redact, runDirName, shortHex, summariseInfo,
+  parseCreateReply, parseFlags, parseMasters, readClientsPage, redact, runDirName, shortHex, summariseInfo,
   toIdentityHex,
 } from './lib/bench-pairing-record.mjs'
 import { NACK } from './lib/frame.mjs'
@@ -224,7 +226,7 @@ async function mgmt(ctx, spec, { attempts = 1 } = {}) {
   const common = { relays: ctx.opts.relays, keyFile: ctx.opts.keyFile ?? null, timeoutMs: 30_000 }
   const args = ctx.guard
     ? ctx.guard.mgmtArgs(spec)
-    : buildReadArgs({ method: spec.method, master: spec.master, ...common })
+    : buildReadArgs({ method: spec.method, master: spec.master, params: spec.params, ...common })
   let last
   for (let i = 0; i < attempts; i++) {
     const r = await runChild(process.execPath, [MGMT_SCRIPT, ...args], { killMs: 50_000 })
@@ -235,12 +237,22 @@ async function mgmt(ctx, spec, { attempts = 1 } = {}) {
   return last
 }
 
+/** Every pairing on `hex`, a page at a time (`from`); an older firmware
+ *  answers the first request with the whole list and no `next`. */
 async function listClients(ctx, hex, attempts = 2) {
-  const r = await mgmt(ctx, { method: 'list_clients', master: hex }, { attempts })
-  if (r.kind !== 'ok' || !Array.isArray(r.json?.clients)) {
-    throw new Error(`list_clients for ${shortHex(hex)}: ${r.kind}${r.message ? ` (${redact(r.message)})` : ''}`)
+  const clients = []
+  let from = 0
+  for (let pages = 0; from !== null; pages++) {
+    if (pages > MAX_PAIRINGS) throw new Error(`list_clients for ${shortHex(hex)}: too many pages`)
+    const r = await mgmt(ctx, { method: 'list_clients', master: hex, params: { from } }, { attempts })
+    if (r.kind !== 'ok') {
+      throw new Error(`list_clients for ${shortHex(hex)}: ${r.kind}${r.message ? ` (${redact(r.message)})` : ''}`)
+    }
+    const page = readClientsPage(r.json, from)
+    clients.push(...page.clients)
+    from = page.next
   }
-  return r.json.clients
+  return clients
 }
 
 /** Like listClients, but a failure is a value (the old image may refuse). */
@@ -697,27 +709,40 @@ async function cmdFill(ctx) {
   const steps = []
   log('step table: bytes and entries after each step')
   await stepRecord(ctx, steps, 0, 'start')
+  // Up to the cap (32), or until the storage gate refuses first, which on a
+  // board with other identities' pairings it may: that is a finding to
+  // record (how many fitted, and NVS), not a failure of the record.
   let n = 0
+  let storageFull = null
   while (ctx.ledger.size < MAX_PAIRINGS) {
     n += 1
     const label = `${FILL_PREFIX}${String(n).padStart(2, '0')}`
     if (ctx.ledger.byLabel(label)) continue
     const made = await createPairing(ctx, label)
+    if (made.refused === 'storage_full') {
+      storageFull = made
+      break
+    }
     ctx.report.check(`fill: ${label} saved`, !made.refused && !made.lost, made.message ?? '')
     await stepRecord(ctx, steps, ctx.ledger.size, label)
   }
-  const at16 = steps[steps.length - 1]
+  const atFull = steps[steps.length - 1]
+  const held = ctx.ledger.size
   const listed = await listClients(ctx, ctx.benchHex)
-  ctx.report.check('fill: the bench master holds 16', listed.length === MAX_PAIRINGS, `${listed.length} listed`)
-  ctx.report.note('fill: nvs after the 16th', nvsLine(at16))
-  writeJson(ctx, 'fill-after-16.json', at16)
+  ctx.report.check(`fill: the bench master lists all ${held}`, listed.length === held, `${listed.length} listed`)
+  ctx.report.note(`fill: nvs after pairing ${held}`, nvsLine(atFull))
+  writeJson(ctx, `fill-after-${held}.json`, atFull)
 
-  const over = await createPairing(ctx, OVERFLOW_LABEL)
-  if (over.entry) ctx.report.check('fill: the 17th is refused', false, 'it was saved; cleanup will revoke it')
-  ctx.report.check('fill: the 17th got an answer', !over.lost, over.message ?? '')
-  ctx.report.check('fill: the 17th is refused for the slot cap', over.refused === 'slot_cap', over.refused ? `refused as ${over.refused}: ${over.message}` : 'no refusal')
-  const after17 = await listClients(ctx, ctx.benchHex)
-  ctx.report.check('fill: still 16 after the refusal', after17.length === MAX_PAIRINGS, `${after17.length} listed`)
+  if (storageFull) {
+    ctx.report.note('fill: storage_full before the cap', `${held} of ${MAX_PAIRINGS} held: ${storageFull.message}`)
+  } else {
+    const over = await createPairing(ctx, OVERFLOW_LABEL)
+    if (over.entry) ctx.report.check('fill: the one past the cap is refused', false, 'it was saved; cleanup will revoke it')
+    ctx.report.check('fill: the one past the cap got an answer', !over.lost, over.message ?? '')
+    ctx.report.check('fill: the one past the cap is refused for the slot cap', over.refused === 'slot_cap', over.refused ? `refused as ${over.refused}: ${over.message}` : 'no refusal')
+  }
+  const after = await listClients(ctx, ctx.benchHex)
+  ctx.report.check(`fill: still ${held} after the refusal`, after.length === held, `${after.length} listed`)
 
   for (const entry of ctx.ledger.entries().filter((e) => e.label.startsWith(FILL_PREFIX))) {
     await revokePairing(ctx, entry)

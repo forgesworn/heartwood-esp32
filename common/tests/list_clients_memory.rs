@@ -13,6 +13,10 @@
 //! the largest slot) plus a few short-lived strings, and the two are
 //! compared again through NIP-44 encryption.
 //!
+//! Paged (phase C, the cap of 32): each page of `encode_list_clients_page`
+//! is measured the same way, against the whole list, for 32 typical slots
+//! and for 32 of the largest.
+//!
 //! Its own test binary, with one test, so the counting allocator sees nothing
 //! but the code under measurement. Host figures are 64-bit; the ESP32 is
 //! 32-bit, so its `serde_json::Value` nodes and pointers are smaller, but the
@@ -28,7 +32,8 @@ use heartwood_common::client_grants::GrantSnapshot;
 use heartwood_common::hex::hex_encode;
 use heartwood_common::nip44;
 use heartwood_common::mgmt::{
-    client_summary, encode_list_clients_reply, ListClientsEncodeError, NIP44_MAX_PLAINTEXT,
+    client_summary, encode_list_clients_page, encode_list_clients_reply, ListClientsEncodeError,
+    LIST_CLIENTS_PAGE_BUDGET, NIP44_MAX_PLAINTEXT,
 };
 use heartwood_common::policy::{identity_tag, ConnectSlot};
 
@@ -271,4 +276,58 @@ fn list_clients_reply_heap_cost() {
         report(&format!("{name}, one buffer + encrypt"), encoded.len(), &new_pipeline);
         assert!(new_pipeline.peak < old_pipeline.peak);
     }
+    paged(id);
+}
+
+/// Every page of `slots`, walked from 0 as a manager walks them: the
+/// largest page, the most pages, and the highest peak through encryption.
+fn walk_pages(id: &str, slots: &[ConnectSlot]) -> (usize, usize, Cost) {
+    let (mut pages, mut largest, mut worst) = (0, 0, Cost { peak: 0, largest: 0 });
+    let mut from = Some(0u8);
+    while let Some(f) = from {
+        let page = encode_list_clients_page(id, slots, f).expect("a page encodes");
+        let v: serde_json::Value = serde_json::from_str(&page).unwrap();
+        from = v["result"]["next"].as_u64().map(|n| n as u8);
+        let n = v["result"]["clients"].as_array().unwrap().len();
+        assert!(page.len() <= LIST_CLIENTS_PAGE_BUDGET || n == 1, "{} B, {n} slots", page.len());
+        largest = largest.max(page.len());
+        drop((page, v));
+        let (_, cost) = measure(|| encrypt(encode_list_clients_page(id, slots, f).unwrap()));
+        if cost.peak > worst.peak {
+            worst = cost;
+        }
+        pages += 1;
+    }
+    (pages, largest, worst)
+}
+
+/// The paged reply against the whole one, at the cap of 32.
+fn paged(id: &str) {
+    // One slot as large as the caps allow (64-byte label): what a page of
+    // one costs, which the budget has to hold.
+    let one_max = vec![max_slot(31)];
+    let (max_page, max_cost) = measure(|| encrypt(encode_list_clients_page(id, &one_max, 0).unwrap()));
+    let max_len = encode_list_clients_page(id, &one_max, 0).unwrap().len();
+    drop(max_page);
+    report("1 max app, one page + encrypt", max_len, &max_cost);
+    assert!(max_len <= LIST_CLIENTS_PAGE_BUDGET, "a maximum slot fits a page: {max_len}");
+
+    let typical: Vec<ConnectSlot> = (0..32).map(typical_slot).collect();
+    let whole = encode_list_clients_reply(id, &typical).expect("32 typical apps fit one NIP-44 message");
+    let whole_len = whole.len();
+    drop(whole);
+    let (_, whole_cost) = measure(|| encrypt(encode_list_clients_reply(id, &typical).unwrap()));
+    report("32 typical apps, whole + encrypt", whole_len, &whole_cost);
+    let (pages, largest, page_cost) = walk_pages(id, &typical);
+    report(&format!("32 typical apps, worst of {pages} pages + encrypt"), largest, &page_cost);
+    assert!(pages >= 3, "{pages} pages");
+    assert!(page_cost.peak * 2 < whole_cost.peak, "a page {} against the whole {}", page_cost.peak, whole_cost.peak);
+
+    let max: Vec<ConnectSlot> = (0..32).map(max_slot).collect();
+    assert!(matches!(encode_list_clients_reply(id, &max), Err(ListClientsEncodeError::TooLarge(_))));
+    let (pages, largest, page_cost) = walk_pages(id, &max);
+    report(&format!("32 max apps, worst of {pages} pages + encrypt"), largest, &page_cost);
+    // A page never costs more through encryption than about three times the
+    // budget, whatever the slots.
+    assert!(page_cost.peak <= 3 * LIST_CLIENTS_PAGE_BUDGET, "{}", page_cost.peak);
 }

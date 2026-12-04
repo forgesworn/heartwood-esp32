@@ -20,6 +20,7 @@ import {
   STORAGE_FULL_PREFIX,
   adoptPending,
   buildReadArgs,
+  readClientsPage,
   checkBenchMaster,
   checkImagePair,
   checkSignedEvent,
@@ -285,6 +286,30 @@ test('other identities are read only: list_clients and get_status, no challenge,
   assert.ok(g.mgmtArgs({ method: 'get_status', master: OTHER }).length)
   assert.throws(() => g.mgmtArgs({ method: 'list_clients', master: OWNER, challenge: true }), /read-only/)
   assert.throws(() => g.mgmtArgs({ method: 'list_clients', master: OWNER, params: { identity: BENCH } }), /unexpected/)
+  // The page cursor, and only on list_clients.
+  const paged = g.mgmtArgs({ method: 'list_clients', master: OWNER, params: { from: 7 } })
+  assert.equal(paged[paged.indexOf('--params') + 1], '{"from":7}')
+  for (const from of [-1, 32, 1.5, '3', null]) {
+    assert.throws(() => g.mgmtArgs({ method: 'list_clients', master: OWNER, params: { from } }), /not a slot index/, String(from))
+  }
+  assert.throws(() => g.mgmtArgs({ method: 'get_status', master: OWNER, params: { from: 0 } }), /unexpected/)
+  assert.throws(() => g.mgmtArgs({ method: 'list_clients', master: OWNER, params: { from: 0, identity: BENCH } }), /unexpected/)
+})
+
+test('list_clients pages are walked to next: null, and an older whole list ends the walk', () => {
+  const c = (i) => ({ slot_index: i })
+  assert.deepEqual(readClientsPage({ clients: [c(0), c(1)], next: 5 }, 0), { clients: [c(0), c(1)], next: 5 })
+  assert.deepEqual(readClientsPage({ clients: [c(5)], next: null }, 5), { clients: [c(5)], next: null })
+  assert.deepEqual(readClientsPage({ clients: [c(3), c(0)] }, 0), { clients: [c(3), c(0)], next: null }, 'older firmware')
+  assert.throws(() => readClientsPage({ clients: [] }, 4), /without next/)
+  for (const next of [4, 3, 32, '5', 5.5]) {
+    assert.throws(() => readClientsPage({ clients: [], next }, 4), /does not move forwards/, String(next))
+  }
+  assert.throws(() => readClientsPage({ next: null }, 0), /no clients/)
+  // The firmware answers this shape and advertises it.
+  assert.ok(read('common/src/mgmt.rs').includes('sink.text(",\\"next\\":");'))
+  assert.match(read('common/src/mgmt.rs'), /LIST_CLIENTS_PAGED_CAPABILITY: &str = "list_clients_paged_v1"/)
+  assert.ok(read('firmware/src/relay.rs').includes('mgmt::LIST_CLIENTS_PAGED_CAPABILITY'))
 })
 
 test('methods outside the four are refused on any identity', () => {
@@ -382,7 +407,8 @@ test('the ledger reports pairings it does not own and entries the board lacks', 
   assert.deepEqual(ledger.unknown(board).map((c) => c.slot_index), [2])
   assert.deepEqual(ledger.missing(board).map((e) => e.slot_index), [1])
   assert.deepEqual(Ledger.fromJSON(JSON.parse(JSON.stringify(ledger))).entries(), ledger.entries())
-  assert.throws(() => ledger.add({ slot_index: 16, label: 'x', fingerprint: fp('1') }), /slot_index/)
+  assert.throws(() => ledger.add({ slot_index: 32, label: 'x', fingerprint: fp('1') }), /slot_index/)
+  ledger.add({ slot_index: 31, label: 'bench-fill-31', fingerprint: fp('3') })
   assert.throws(() => ledger.add({ slot_index: 3, label: 'x', fingerprint: 'short' }), /fingerprint/)
 })
 

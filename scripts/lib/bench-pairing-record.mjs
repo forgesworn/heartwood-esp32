@@ -24,10 +24,10 @@ export const FIRMWARE_INFO_RESPONSE = 0x5a
 export const PROVISION_LIST = 0x05
 export const PROVISION_LIST_RESPONSE = 0x07
 
-/** `policy::MAX_CONNECT_SLOTS`: pairings per identity. */
-export const MAX_PAIRINGS = 16
+/** `policy::MAX_CONNECT_SLOTS`: pairings per identity (16 before phase C). */
+export const MAX_PAIRINGS = 32
 
-/** The refusal `create_client` gives when the table already holds 16
+/** The refusal `create_client` gives when the table already holds the cap
  *  (relay.rs, `create_slot` returning None), and the prefix of the NVS growth
  *  gate's refusal (`policy::PAIRING_STORAGE_FULL`). A test pins both against
  *  the firmware source. */
@@ -329,6 +329,38 @@ function sameKeys(obj, allowed, what) {
   if (extra.length) throw new SafetyRefusal(`${what}: unexpected parameter(s) ${extra.join(', ')}`)
 }
 
+/** A read's parameters: none, except a page cursor (`from`, a slot index)
+ *  on `list_clients`, which names nothing but where the page starts. */
+function readParams(method, params) {
+  sameKeys(params, method === 'list_clients' ? ['from'] : [], method)
+  if ('from' in (params ?? {})) {
+    const from = params.from
+    if (!Number.isInteger(from) || from < 0 || from >= MAX_PAIRINGS) {
+      throw new SafetyRefusal(`list_clients from ${JSON.stringify(from)} is not a slot index`)
+    }
+    return { from }
+  }
+  return {}
+}
+
+/** One `list_clients` reply to a request for the page at `from`: its
+ *  clients, and the next page's `from` (`null` at the end). A firmware
+ *  before paging ignores `from` and answers every slot with no `next`: that
+ *  is the whole list, accepted only for the first page. `next` must move
+ *  forwards and stay under the cap, so the walk cannot loop. */
+export function readClientsPage(json, from) {
+  if (!Array.isArray(json?.clients)) throw new Error('list_clients: no clients array')
+  if (!('next' in json)) {
+    if (from !== 0) throw new Error('list_clients: a page without next after the first')
+    return { clients: json.clients, next: null }
+  }
+  if (json.next === null) return { clients: json.clients, next: null }
+  if (!Number.isInteger(json.next) || json.next <= from || json.next >= MAX_PAIRINGS) {
+    throw new Error(`list_clients: next ${JSON.stringify(json.next)} does not move forwards from ${from}`)
+  }
+  return { clients: json.clients, next: json.next }
+}
+
 /** The environment a child may see: `HEARTWOOD_MASTER` is mgmt-request's
  *  fallback for `--master`, and it may name the live account. */
 export function childEnv(env) {
@@ -347,13 +379,13 @@ function relayFlags(relays) {
  * challenge and no `--target`, so it cannot change anything on any identity.
  * The start check uses it (it has to read before it can verify).
  */
-export function buildReadArgs({ method, master, relays = [], keyFile = null, timeoutMs = 30000 }) {
+export function buildReadArgs({ method, master, params = {}, relays = [], keyFile = null, timeoutMs = 30000 }) {
   if (!MGMT_READ.has(method)) throw new SafetyRefusal(`${method} is not a read-only method`)
   if (!HEX64.test(String(master))) throw new SafetyRefusal('management request without a 64-hex master')
   return [
     '--method', method,
     '--master', master,
-    '--params', '{}',
+    '--params', JSON.stringify(readParams(method, params)),
     '--timeout', String(timeoutMs),
     ...relayFlags(relays),
     ...(keyFile ? ['--key-file', keyFile] : []),
@@ -367,7 +399,8 @@ export function buildReadArgs({ method, master, relays = [], keyFile = null, tim
  * the rule:
  *
  * - reads (`list_clients`, `get_status`) may name any identity, take no
- *   parameters and never carry a challenge;
+ *   parameters but `list_clients`'s page cursor `from`, and never carry a
+ *   challenge;
  * - writes (`create_client`, `revoke_client`) name the bench master only,
  *   always carry a challenge, never carry `--target`, and take only the
  *   parameters this runner uses: a bench label with `approve_signing`, or a
@@ -393,8 +426,7 @@ export function createGuard(verified, ledger, { relays = [], keyFile = null, tim
       }
       if (!write) {
         if (challenge) throw new SafetyRefusal(`${method} is read-only and must not carry a challenge`)
-        sameKeys(params, [], method)
-        return buildReadArgs({ method, master, relays, keyFile, timeoutMs: timeout })
+        return buildReadArgs({ method, master, params, relays, keyFile, timeoutMs: timeout })
       } else {
         if (master !== bench) {
           throw new SafetyRefusal(`${method} addressed to ${shortHex(master)}, which is not the bench master`)

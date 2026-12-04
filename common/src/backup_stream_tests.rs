@@ -1404,11 +1404,11 @@ fn the_export_summary_counts_personas_only_in_version_2() {
     assert_eq!(export_summary(3, 50, None, 4, 2), "3m 50sl 4nt 2 UNREAD");
     // Version 2.
     assert_eq!(export_summary(3, 50, Some(15), 4, 0), "3m 50sl 15p 4nt+amt/mint");
-    assert_eq!(export_summary(3, 50, Some(15), 0, 0), "3m 50sl 15p 0nt");
+    assert_eq!(export_summary(3, 50, Some(15), 0, 0), "3m 50sl 15p");
+    assert_eq!(export_summary(3, 50, Some(15), 4, 3), "3m 50sl 15p 4nt 3 UNREAD");
     assert_eq!(export_summary(8, 256, Some(64), 16, 0), "8m 256sl 64p 16nt");
     assert_eq!(export_summary(8, 256, Some(64), 16, 3), "8m 256sl 64p 3 UNREAD");
-    assert_eq!(export_summary(3, 50, Some(15), 4, 3), "3m 50sl 15p 4nt 3 UNREAD");
-    assert_eq!(export_summary(8, 256, Some(64), 16, 99), "8m 256sl 64p 99 UNREAD");
+    assert_eq!(export_summary(8, 256, Some(64), 0, 99), "8m 256sl 64p 99 UNREAD");
     assert_eq!(export_summary(8, 256, Some(64), 16, 1000), "8m 256sl 64p 99+ UNREAD");
     for masters in [0, 8, 255] {
         for slots in [0, 256, 9999] {
@@ -1416,8 +1416,12 @@ fn the_export_summary_counts_personas_only_in_version_2() {
                 for notes in [0, 16] {
                     for unread in [0, 99, 1000, u32::MAX] {
                         let line = export_summary(masters, slots, personas, notes, unread);
-                        if masters <= 8 && slots <= 256 && (personas.is_some() || unread <= 99) {
-                            assert!(line.len() <= 25, "{line}");
+                        if masters <= 8 && slots <= 256 {
+                            match personas {
+                                Some(_) => assert!(line.len() <= 24, "{line}"),
+                                None if unread <= 99 => assert!(line.len() <= 25, "{line}"),
+                                None => {}
+                            }
                         }
                         if unread > 0 && personas.is_some() {
                             assert!(line.contains("UNREAD"), "{line}");

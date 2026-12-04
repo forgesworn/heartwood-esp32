@@ -253,7 +253,7 @@ pub fn firmware_info_json(
          \"max_sign_bytes\":{},\"max_sign_bytes_object\":{},\
          \"free_heap\":{},\"largest_block\":{},\"display_flip\":{},\
          \"at_rest\":\"{}\",\"unlock_phone_count\":{},\"phone_relays\":\"{}\",\
-         \"{}\":{},\"{}\":[\"{}\"]{}{}{}{}}}",
+         \"{}\":{},\"{}\":[\"{}\",\"{}\"]{}{}{}{}}}",
         env!("CARGO_PKG_VERSION"),
         board::BOARD,
         uptime_s(),
@@ -272,9 +272,11 @@ pub fn firmware_info_json(
         heartwood_common::mgmt::MAX_CLIENT_SLOTS_KEY,
         heartwood_common::policy::MAX_CONNECT_SLOTS,
         // What the cable speaks beyond the frames every firmware answers: a
-        // host streams a backup only when this lists it (`backup_stream`).
+        // host streams a backup only when this lists it (`backup_stream`),
+        // and asks for the persona registry in it only when it lists that.
         heartwood_common::backup_stream::FIRMWARE_INFO_CAPABILITIES_KEY,
         heartwood_common::backup_stream::BACKUP_STREAM_CAPABILITY,
+        heartwood_common::backup_stream::BACKUP_PERSONAS_CAPABILITY,
         crash,
         crash_detail,
         nvs_stats,
@@ -693,6 +695,13 @@ fn main() {
                 offer_removal_recovery_wipe(&mut display, &buttons);
             }
         }
+    }
+    // What a restore cut short left past the count (chunks it wrote before
+    // its one count write, or entries a failed table apply rolled back):
+    // never loaded, so clearing it is tidying, best-effort and outside the
+    // fail-closed loop above.
+    if let Err(e) = personas::trim_past_count(&mut nvs) {
+        log::warn!("Persona registry: leftovers past the count stay for now: {e}");
     }
 
     // --- Load masters ---
@@ -1704,6 +1713,7 @@ fn main() {
                     &mut usb,
                     &frame.payload,
                     &loaded_masters,
+                    &loaded_personas,
                     &policy_engine,
                     &nvs,
                     &mut display,
@@ -1722,6 +1732,7 @@ fn main() {
                     &mut usb,
                     &frame.payload,
                     &loaded_masters,
+                    &loaded_personas,
                     &policy_engine,
                     &nvs,
                     &mut display,
@@ -1759,6 +1770,7 @@ fn main() {
                     &mut usb,
                     &frame.payload,
                     &loaded_masters,
+                    &mut loaded_personas,
                     &mut policy_engine,
                     &mut nvs,
                     &mut display,
@@ -1783,6 +1795,7 @@ fn main() {
                         &mut usb,
                         &frame.payload,
                         &loaded_masters,
+                        &mut loaded_personas,
                         &mut policy_engine,
                         &mut nvs,
                         &mut display,

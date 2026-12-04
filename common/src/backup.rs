@@ -1655,30 +1655,38 @@ pub fn restore_card(restore_slots: usize, emptied: usize, added: usize) -> Optio
 /// the narrowest panel (ui-preview checks the widest).
 pub fn export_summary(masters: usize, slots: usize, personas: Option<usize>, notes: usize, unreadable: u32) -> String {
     const CARD_LINE: usize = 25;
-    if personas.is_none() && notes == 0 && unreadable == 0 {
-        return format!("{masters} masters/{slots} slots");
-    }
-    let persona_count = personas.map(|p| format!(" {p}p")).unwrap_or_default();
-    let counts = format!("{masters}m {slots}sl{persona_count} {notes}nt");
+    let Some(personas) = personas else {
+        // Version 1 and the one-frame export: the line as it always was.
+        if notes == 0 && unreadable == 0 {
+            return format!("{masters} masters/{slots} slots");
+        }
+        let counts = format!("{masters}m {slots}sl {notes}nt");
+        let locked = if unreadable > 0 { format!(" {unreadable} UNREAD") } else { String::new() };
+        let detail = format!("{counts}{locked}+amt/mint");
+        return if detail.len() <= CARD_LINE { detail } else { format!("{counts}{locked}") };
+    };
+    // Version 2: 24 glyphs, what the 128x64 panel's span holds in the small
+    // font (ui-preview). The note count only when there are notes, and it
+    // goes before the unreadable warning does.
+    const V2_LINE: usize = 24;
+    let base = format!("{masters}m {slots}sl {personas}p");
+    let notes = if notes > 0 { format!(" {notes}nt") } else { String::new() };
     let locked = match unreadable {
         0 => String::new(),
-        n if personas.is_some() && n > 99 => String::from(" 99+ UNREAD"),
+        n if n > 99 => String::from(" 99+ UNREAD"),
         n => format!(" {n} UNREAD"),
     };
     // "+amt/mint": the inventory carries amounts and mint hosts as well as
-    // commitments. A version 2 line names it only when there are notes.
-    let amounts = personas.is_none() || notes > 0;
-    let detail = format!("{counts}{locked}+amt/mint");
-    if amounts && detail.len() <= CARD_LINE {
+    // commitments; named only when there are notes.
+    let detail = format!("{base}{notes}{locked}+amt/mint");
+    if !notes.is_empty() && detail.len() <= V2_LINE {
         return detail;
     }
-    let without_amounts = format!("{counts}{locked}");
-    if personas.is_none() || without_amounts.len() <= CARD_LINE {
-        return without_amounts;
+    let counts = format!("{base}{notes}{locked}");
+    if counts.len() <= V2_LINE {
+        return counts;
     }
-    // A version 2 export at its widest: the note count goes before the
-    // unreadable warning does.
-    format!("{masters}m {slots}sl{persona_count}{locked}")
+    format!("{base}{locked}")
 }
 
 /// NACK payload when a backup is asked for without an authenticated bridge

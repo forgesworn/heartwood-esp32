@@ -4887,6 +4887,7 @@ fn poll_usb_frame(
                     usb,
                     &frame.payload,
                     ctx.masters,
+                    ctx.personas,
                     ctx.policy_engine,
                     ctx.nvs,
                     ctx.display,
@@ -4906,6 +4907,7 @@ fn poll_usb_frame(
                     usb,
                     &frame.payload,
                     ctx.masters,
+                    ctx.personas,
                     ctx.policy_engine,
                     ctx.nvs,
                     ctx.display,
@@ -4937,16 +4939,22 @@ fn poll_usb_frame(
             if !ctx.policy_engine.bridge_authenticated {
                 crate::protocol::write_frame(usb, FRAME_TYPE_NACK, heartwood_common::backup::BACKUP_NACK_AUTH);
             } else {
+                let personas_before = ctx.personas.len();
                 crate::backup::handle_import_commit(
                     usb,
                     &frame.payload,
                     ctx.masters,
+                    ctx.personas,
                     ctx.policy_engine,
                     ctx.nvs,
                     ctx.display,
                     ctx.buttons,
                     &mut ctx.backup_sessions,
                 );
+                // Restored personas join the live `#p` filters.
+                if ctx.personas.len() != personas_before {
+                    ctx.resubscribe_needed = true;
+                }
             }
         }
         FRAME_TYPE_BACKUP_IMPORT_REQUEST => {
@@ -4961,6 +4969,7 @@ fn poll_usb_frame(
                     usb,
                     &frame.payload,
                     ctx.masters,
+                    ctx.personas,
                     ctx.policy_engine,
                     ctx.nvs,
                     ctx.display,
@@ -11741,8 +11750,10 @@ fn dispatch_mgmt(
                     // asked (`params.from`), with `next` naming the next.
                     mgmt::LIST_CLIENTS_PAGED_CAPABILITY,
                     // The cable's backup as a record stream (frames 0x68 to
-                    // 0x6E), as FIRMWARE_INFO lists it.
-                    heartwood_common::backup_stream::BACKUP_STREAM_CAPABILITY
+                    // 0x6E), as FIRMWARE_INFO lists it, and its version 2,
+                    // which carries the persona registry.
+                    heartwood_common::backup_stream::BACKUP_STREAM_CAPABILITY,
+                    heartwood_common::backup_stream::BACKUP_PERSONAS_CAPABILITY
             ]);
             // A delegate (per-identity operator) sees only what it needs to
             // feature-detect and manage its own identity — never the

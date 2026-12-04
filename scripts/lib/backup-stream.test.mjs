@@ -184,8 +184,11 @@ test('the capability list chooses the version', () => {
 // this reader, so it must take exactly what the board's does.
 test('persona entries are judged as the shared fixture says', () => {
   const fixture = JSON.parse(readFileSync(new URL('../../common/tests/fixtures/persona-entry-cases.json', import.meta.url), 'utf8'))
-  assert.ok(fixture.cases.length > 20)
-  for (const { why, entry, ok } of fixture.cases) assert.equal(wellFormedPersona(entry), ok, why)
+  assert.ok(fixture.cases.length > 30)
+  for (const { why, entry, ok, pubkey_fill: fill } of fixture.cases) {
+    const e = fill ? { ...entry, pubkey: fill[0].repeat(fill[1]) } : entry
+    assert.equal(wellFormedPersona(e), ok, why)
+  }
   assert.equal(validPurpose('nostr:persona:work'), true)
   assert.equal(validPurpose(' \u3000 '), false)
 })

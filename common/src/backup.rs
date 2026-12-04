@@ -1748,8 +1748,14 @@ mod tests {
     fn persona_entries_are_judged_as_the_shared_fixture_says() {
         let fixture: serde_json::Value =
             serde_json::from_str(include_str!("../tests/fixtures/persona-entry-cases.json")).unwrap();
-        for case in fixture["cases"].as_array().unwrap() {
-            let list = serde_json::Value::Array(vec![case["entry"].clone()]);
+        let cases = fixture["cases"].as_array().unwrap();
+        assert!(cases.len() > 30);
+        for case in cases {
+            let mut entry = case["entry"].clone();
+            if let Some(fill) = case.get("pubkey_fill") {
+                entry["pubkey"] = serde_json::json!(fill[0].as_str().unwrap().repeat(fill[1].as_u64().unwrap() as usize));
+            }
+            let list = serde_json::Value::Array(vec![entry]);
             let read: super::PersonaList = serde_json::from_value(list).unwrap();
             let ok = matches!(&read, super::PersonaList::Entries(e) if e.len() == 1);
             assert_eq!(ok, case["ok"].as_bool().unwrap(), "{}", case["why"]);

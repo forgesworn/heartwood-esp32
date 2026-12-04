@@ -1541,6 +1541,43 @@ mod tests {
     // to use cheap params. We do this by calling a test-only helper that
     // creates a keyfile with low params.
 
+    #[test]
+    fn a_backup_with_a_malformed_slot_is_refused_whole_and_the_store_is_unchanged() {
+        let dir = TempDir::new().unwrap();
+        let backend = make_cheap_backend(&dir);
+        let master = backend.create_master("restore", 12).unwrap();
+        let m = master["index"].as_u64().unwrap() as u8;
+        backend.create_slot(m, "app").unwrap();
+        let passphrase_path = dir.path().join("backup-passphrase.json");
+        crate::backup::write_passphrase(&passphrase_path, "backup-pass", "").unwrap();
+        let mut export = serde_json::to_value(backend.backup_export().unwrap()).unwrap();
+        // The legacy shape, whose keys the reader once kept as text (an
+        // extended slot's were always checked).
+        export["masters"][0]["connection_slots"][0].as_object_mut().unwrap().remove("g4");
+        let seal = |payload: &Value| {
+            let plaintext = serde_json::to_vec(payload).unwrap();
+            serde_json::to_vec(&crate::backup::encrypt_backup_plaintext(&plaintext, "backup-pass", 256, 1, 1).unwrap())
+                .unwrap()
+        };
+        let keyfile = dir.path().join(KEYSTORE_FILE);
+        let file_before = std::fs::read(&keyfile).unwrap();
+        let slots_before = backend.list_slots(m).unwrap();
+        for (field, bad) in [
+            ("secret", serde_json::json!("AB".repeat(32))),
+            ("current_pubkey", serde_json::json!("CD".repeat(32))),
+            ("authorized_pubkeys", serde_json::json!(["ef"])),
+        ] {
+            let mut payload = export.clone();
+            payload["masters"][0]["connection_slots"][0][field] = bad;
+            let result = crate::api::import_backup_file(&backend, &passphrase_path, "", &seal(&payload));
+            assert!(result.is_err(), "{field}: refused");
+            assert_eq!(std::fs::read(&keyfile).unwrap(), file_before, "{field}: keyfile untouched");
+            assert_eq!(backend.list_slots(m).unwrap(), slots_before, "{field}: slots untouched");
+        }
+        // The same file with sound keys imports.
+        assert!(crate::api::import_backup_file(&backend, &passphrase_path, "", &seal(&export)).is_ok());
+    }
+
     fn make_cheap_backend(dir: &TempDir) -> SoftBackend {
         let data_dir = dir.path().to_path_buf();
         let backend = SoftBackend::new(data_dir.clone());

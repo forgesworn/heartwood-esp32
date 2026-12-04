@@ -149,14 +149,42 @@ pub fn encrypt_backup(
     getrandom::getrandom(&mut salt).map_err(|e| format!("getrandom salt: {e}"))?;
     getrandom::getrandom(&mut nonce).map_err(|e| format!("getrandom nonce: {e}"))?;
 
-    let key = derive_key(passphrase.as_bytes(), &salt, m_cost, t_cost, p_cost)?;
-
     let plaintext =
         serde_json::to_vec(payload).map_err(|e| format!("serialise backup payload: {e}"))?;
+    seal_backup(&plaintext, passphrase, m_cost, t_cost, p_cost, salt, nonce)
+}
+
+/// Encrypt backup plaintext as [`encrypt_backup`] does, from a fresh salt
+/// and nonce. For tests that need a file no `BackupPayload` can hold.
+#[cfg(test)]
+pub(crate) fn encrypt_backup_plaintext(
+    plaintext: &[u8],
+    passphrase: &str,
+    m_cost: u32,
+    t_cost: u32,
+    p_cost: u32,
+) -> Result<BackupEnvelope, String> {
+    let mut salt = [0u8; SALT_LEN];
+    let mut nonce = [0u8; NONCE_LEN];
+    getrandom::getrandom(&mut salt).map_err(|e| format!("getrandom salt: {e}"))?;
+    getrandom::getrandom(&mut nonce).map_err(|e| format!("getrandom nonce: {e}"))?;
+    seal_backup(plaintext, passphrase, m_cost, t_cost, p_cost, salt, nonce)
+}
+
+fn seal_backup(
+    plaintext: &[u8],
+    passphrase: &str,
+    m_cost: u32,
+    t_cost: u32,
+    p_cost: u32,
+    salt: [u8; SALT_LEN],
+    nonce: [u8; NONCE_LEN],
+) -> Result<BackupEnvelope, String> {
+    let key = derive_key(passphrase.as_bytes(), &salt, m_cost, t_cost, p_cost)?;
 
     let cipher = XChaCha20Poly1305::new(key.as_ref().into());
     let ciphertext = cipher
-        .encrypt(nonce.as_ref().into(), plaintext.as_slice())
+        .encrypt(nonce.as_ref().into(), plaintext)
         .map_err(|_| "encryption failed".to_string())?;
 
     Ok(BackupEnvelope {

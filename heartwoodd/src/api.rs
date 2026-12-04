@@ -607,18 +607,38 @@ async fn post_backup_import(
 ) -> Response {
     let data = body.to_vec();
     let result = join_backend(tokio::task::spawn_blocking(move || {
-        let envelope: crate::backup::BackupEnvelope = serde_json::from_slice(&data)
+        let token = state.api_token.as_deref().map(|s| s.as_str()).unwrap_or("");
+        import_backup_file(state.backend.as_ref(), &state.passphrase_path, token, &data)
+    })).await;
+
+    match result {
+        Ok(report) => Json(report).into_response(),
+        Err(e) => backend_to_http(e),
+    }
+}
+
+/// The work of `POST /api/backup/import`: decrypt the uploaded file and hand
+/// the masters this backend holds to `backup_import`. A file that does not
+/// read whole (a slot whose secret or client key is not lowercase 64-hex
+/// included) is refused here, before the backend is touched.
+pub(crate) fn import_backup_file(
+    backend: &dyn SigningBackend,
+    passphrase_path: &std::path::Path,
+    token: &str,
+    data: &[u8],
+) -> Result<serde_json::Value, BackendError> {
+    {
+        let envelope: crate::backup::BackupEnvelope = serde_json::from_slice(data)
             .map_err(|e| BackendError::Internal(format!("parse backup: {e}")))?;
 
-        let token = state.api_token.as_deref().map(|s| s.as_str()).unwrap_or("");
-        let passphrase = crate::backup::read_passphrase(&state.passphrase_path, token)
+        let passphrase = crate::backup::read_passphrase(passphrase_path, token)
             .map_err(|e| BackendError::Internal(format!("read passphrase: {e}")))?;
 
         let payload = crate::backup::decrypt_backup(&envelope, &passphrase)
             .map_err(|e| BackendError::Internal(e))?;
 
         // Match backup masters against device masters.
-        let device_masters = state.backend.list_masters()?;
+        let device_masters = backend.list_masters()?;
         let mut matched_payload = payload.clone();
         let mut match_report = Vec::new();
 
@@ -635,17 +655,12 @@ async fn post_backup_import(
             matched
         });
 
-        state.backend.backup_import(&matched_payload)?;
+        backend.backup_import(&matched_payload)?;
 
         Ok::<_, BackendError>(serde_json::json!({
             "ok": true,
             "masters": match_report,
         }))
-    })).await;
-
-    match result {
-        Ok(report) => Json(report).into_response(),
-        Err(e) => backend_to_http(e),
     }
 }
 

@@ -2066,6 +2066,27 @@ mod tests {
 
     // --- 4.1 room rows ---
 
+    /// A held registry (its restart hold set, or its count unreadable) fits
+    /// no name: a press that would register one is told to restart, at the
+    /// storage full row and with its code, and nothing else changes.
+    #[test]
+    fn a_held_registry_refuses_a_derive_with_the_restart_words() {
+        let slot = everything_slot();
+        let deriving = [Value::String(create_bundle())];
+        let lookup_only = [Value::String(r#"{"v":1,"personas":["persona"],"act_as":["persona"],"create":true}"#.to_string())];
+        let held = BundleBoard { has_tree: true, registry_free: 0, registry_held: true };
+        let full = BundleBoard { has_tree: true, registry_free: 0, registry_held: false };
+        let check = |params: &[Value], slot: Option<&ConnectSlot>, board| {
+            validate_bundle(params, slot, CLIENT, board, || Ok(()), |_, _| Ok(()), persona_only).map(|_| ())
+        };
+        assert_eq!(check(&deriving, Some(&slot), held), Err(BundleError::RegistryNeedsRestart));
+        assert_eq!(BundleError::RegistryNeedsRestart.code(), -4);
+        assert_eq!(BundleError::RegistryNeedsRestart.message(), crate::persona_pack::REGISTRY_NEEDS_RESTART);
+        assert_eq!(check(&lookup_only, Some(&slot), held), Ok(()), "a press deriving nothing");
+        assert_eq!(check(&deriving, Some(&slot), full), Err(BundleError::StorageFull), "not held: storage full");
+        assert_eq!(check(&deriving, None, held), Err(BundleError::Unauthorised), "the slot checks come first");
+    }
+
     #[test]
     fn the_room_rows_refuse_when_the_press_would_not_fit() {
         let slot = everything_slot();

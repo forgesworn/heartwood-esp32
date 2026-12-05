@@ -5672,6 +5672,10 @@ fn a_load_that_misses_entries_holds_derives_until_a_restart() {
         assert_eq!(personas::capacity_check(&nvs, Drop), Err(personas::REGISTRY_NEEDS_RESTART), "{case}");
         assert_eq!(personas::registrations_that_fit(&nvs, 4), 0, "{case}");
         assert!(personas::registry_held(&nvs), "{case}");
+        assert!(personas::retry_needs_restart(&nvs, &persona_additions(&[0])), "{case}");
+        // A restore with no personas never touches the registry, so a code 8
+        // from its tables says "Storage error", not restart.
+        assert!(!personas::retry_needs_restart(&nvs, &[]), "{case}: no additions");
         let (m, purpose, index, name, pubkey) = &held[0];
         assert_eq!(
             personas::add(&mut nvs, *m, purpose, *index, name.as_deref(), pubkey, Drop),

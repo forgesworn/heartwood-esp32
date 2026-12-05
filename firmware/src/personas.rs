@@ -1056,6 +1056,11 @@ pub const RESTORE_RESTART_FIRST: &str = "a persona restore could not read back i
 /// write of it over one NVS chunk failed (`nvs::write_blocked`; every write
 /// refuses such a key until a restart). Read-only.
 pub fn retry_needs_restart(nvs: &EspNvs<NvsDefault>, additions: &[(u8, heartwood_common::backup::StagedPersona)]) -> bool {
+    // A restore adding no persona never touches the registry
+    // (`restore_with`), so nothing there can make its retry wait.
+    if additions.is_empty() {
+        return false;
+    }
     if registry_waits_for_restart() {
         return true;
     }

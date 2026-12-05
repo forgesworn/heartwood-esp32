@@ -1137,7 +1137,10 @@ top of the chunked backup's contract (chunked design 13.6):
       check, took the card and failed the same way (the reviewer's S4).
       `restore_failure_screen` now shows "Restart board / then retry" for
       code 8 too when `retry_needs_restart` is true; the wire keeps code 8,
-      and an unblocked code 8 still shows "Storage error".
+      and an unblocked code 8 still shows "Storage error". A restore that
+      adds no persona never touches the registry, so `retry_needs_restart`
+      is false for it and its code 8 keeps "Storage error" even while the
+      registry is held.
     - *A key could still be stored twice* (pre-existing). An `add` whose
       `pcnt` write lands but reports an error returns an error, so RAM is
       not told and no hold is set, and a retried derive stored the key a
@@ -1172,5 +1175,7 @@ top of the chunked backup's contract (chunked design 13.6):
     `a_count_written_with_an_error_never_stores_a_key_twice`; S2 and S3 in
     `a_load_that_misses_entries_holds_derives_until_a_restart`; S4 and the
     unblocked code 8 in `ending_a_with_a_blocked_key_says_restart_then_retry`;
+    the bundle's refusal in
+    `owner_pairing::a_held_registry_refuses_a_derive_with_the_restart_words`;
     the code 8 and code 9 screens over every end with both values of
     `retry_blocked` in `backup::a_restore_answer_follows_what_is_on_flash`.

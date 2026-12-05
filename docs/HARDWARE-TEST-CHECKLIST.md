@@ -3490,6 +3490,24 @@ connect, holds a REQ about 5 s for a sign-in, and answers `auth-required:` /
 
 ## 39. LUD-26 shares and address proofs (added 2026-11-04; items 1-4 and 6-9 run in part 2026-11-05 on a T-Display)
 
+For current LUD-26 mints (conformance 0.19.0), send `proof_format: "tagged"`
+in the `heartwood_note_address_proof` parameters and check for the same
+field in the reply. An omitted format preserves the legacy proof, including
+for Moneyer's NIP-98 `/names` route. On a bench signer linked to Notecase and a
+loopback Moneyer 0.24.0 with fake Lightning, register a share-owned name,
+move it and unregister it. Confirm each action still needs one address
+proof card, both PUT signatures are accepted, and declining the card sends
+no mutation. A signer that ignores the format should get a firmware update
+message in Notecase before it sends the address mutation.
+
+Pay the test name through the fake Lightning backend and check the key note
+has a timed `cs1`. Accept its RECEIVE card and check the note lists with its
+certificate intact. Pay again and scan from Notecase before the second wrap
+reaches the signer. The scan should claim the second note with its certificate
+intact. Export a key note and redeem it at the test mint. Use a separate
+signer or restore a backup taken before this test when downgrading to firmware
+that only reads legacy certificates.
+
 **Run 2026-11-05, on the owner's live T-Display, not the bench V4.** CI's
 `app-tdisplay` artifact from `01e2b5f`, app-only at 0x10000 (partitions-4mb:
 factory 0x10000, 3 MB) after a full 4 MB read-back kept as the rollback; the

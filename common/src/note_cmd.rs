@@ -851,6 +851,9 @@ fn dispatch(ctx: &mut NoteCmdContext<'_>, cmd: &Value) -> Value {
             // the card is where the owner checks it.
             let mut obj = Map::new();
             obj.insert("ok".into(), Value::Bool(true));
+            if ask.format == crate::cash_key::ProofFormat::Tagged {
+                obj.insert("proof_format".into(), json!("tagged"));
+            }
             if let (Some(share), Some(cx1)) = (ask.share, proofs.cx1) {
                 obj.insert("share".into(), json!(share));
                 obj.insert("cx1".into(), json!(cx1));
@@ -1201,7 +1204,7 @@ fn gated_by_id(
     }
 }
 
-// ---- LUD-25 address proofs ----
+// ---- LUD-26 address proofs ----
 
 /// A `cash_address_proof` request this device can sign, checked whole.
 #[cfg(feature = "cash")]
@@ -1212,6 +1215,7 @@ pub struct AddressProofAsk<'a> {
     /// The lightning-address username, exactly as the proof signs it.
     pub name: &'a str,
     pub action: crate::cash_key::AddressAction,
+    pub format: crate::cash_key::ProofFormat,
     /// The share the name is bound to: register and update only.
     pub share: Option<u32>,
     /// The key that signs `sig`: for register the share itself, for update
@@ -1224,6 +1228,7 @@ impl AddressProofAsk<'_> {
     pub fn request(&self) -> crate::cash_key::ProofRequest<'_> {
         crate::cash_key::ProofRequest {
             action: self.action,
+            format: self.format,
             host: self.host,
             username: self.name,
             share: self.share,
@@ -1238,7 +1243,8 @@ impl AddressProofAsk<'_> {
 /// for a `bad_request`.
 ///
 /// Fields: `host`, `name`, `action` (`register`, `update` or `unregister`),
-/// and then by action:
+/// and optional `proof_format` (`tagged` for current LUD-26, `legacy` by
+/// default for older clients). The fields specific to each action are:
 ///
 /// - register: `cx1` and `share`, the share being registered, which also
 ///   signs. A 64-byte whole-branch `cx1` is refused: no mint registers one.
@@ -1256,7 +1262,7 @@ impl AddressProofAsk<'_> {
 /// is known: a legacy branch on file keeps the rule it was handed out under.
 #[cfg(feature = "cash")]
 pub fn address_proof_ask<'a>(cmd: &'a Value, identity: &[u8; 32]) -> Result<AddressProofAsk<'a>, &'static str> {
-    use crate::cash_key::{AddressAction, ProofKey};
+    use crate::cash_key::{AddressAction, ProofFormat, ProofKey};
     let host = str_field(cmd, "host").ok_or("host is required")?;
     if !crate::cash_key::valid_stored_mint_host(host) {
         return Err(BAD_MINT_HOST);
@@ -1271,6 +1277,12 @@ pub fn address_proof_ask<'a>(cmd: &'a Value, identity: &[u8; 32]) -> Result<Addr
     let action = str_field(cmd, "action")
         .and_then(AddressAction::parse)
         .ok_or("action must be register, update or unregister")?;
+    let format = match cmd.get("proof_format") {
+        None => ProofFormat::Legacy,
+        Some(Value::String(format)) if format == "legacy" => ProofFormat::Legacy,
+        Some(Value::String(format)) if format == "tagged" => ProofFormat::Tagged,
+        _ => return Err("proof_format must be tagged or legacy"),
+    };
     let present = |key: &str| !matches!(cmd.get(key), None | Some(Value::Null));
     let binds = action.binds_cx1();
     let on_file_taken = action != AddressAction::Register;
@@ -1308,7 +1320,7 @@ pub fn address_proof_ask<'a>(cmd: &'a Value, identity: &[u8; 32]) -> Result<Addr
     if !matches!(signer, ProofKey::Branch(_)) && !crate::cash_key::valid_mint_host(host) {
         return Err(BAD_MINT_HOST);
     }
-    Ok(AddressProofAsk { host, name, action, share, signer })
+    Ok(AddressProofAsk { host, name, action, format, share, signer })
 }
 
 #[cfg(feature = "cash")]
@@ -3412,7 +3424,8 @@ mod tests {
         let mut h = Harness::new();
         let key = share_key(0, 12);
         let cp1 = crate::encoding::encode_cp1(&key.pubkey);
-        let res = h.run(&claim(Some(&key.pubkey), 12, ""));
+        let certificate = crate::encoding::TIMED_CS1_VECTOR;
+        let res = h.run(&claim(Some(&key.pubkey), 12, &format!(r#","c":"{certificate}""#)));
         assert_eq!(res["ok"], true, "{res}");
         assert_eq!((res["created"].clone(), res["p"].clone()), (json!(true), json!(cp1)));
         let id = res["id"].as_str().unwrap().to_string();
@@ -3423,6 +3436,7 @@ mod tests {
         let note = &listed["notes"][0];
         assert_eq!((note["p"].clone(), note["index"].clone()), (json!(cp1), json!(12)));
         assert_eq!(note["state"], "confirmed");
+        assert_eq!(note["sig"], certificate);
         assert!(note.get("from").is_none());
 
         let res = h.run(&format!(r#"{{"cmd":"export_secret","id":"{id}"}}"#));
@@ -3500,6 +3514,32 @@ mod tests {
 
     fn unregister_cmd(on_file: &str) -> String {
         proof_cmd(&format!(r#""action":"unregister","on_file":"{on_file}""#))
+    }
+
+    #[test]
+    fn tagged_address_proof_requests_keep_the_same_approval_card() {
+        let mut h = Harness::new();
+        let share = share_cx1(&[7u8; 32], "moneyer.dev", 0);
+        for cmd in [register_cmd(0), update_cmd(1, &share), unregister_cmd(&share)] {
+            let legacy = h.run(&cmd);
+            let mut request: Value = serde_json::from_str(&cmd).unwrap();
+            request["proof_format"] = json!("tagged");
+            let tagged = h.run(&request.to_string());
+            assert_eq!(tagged["ok"], true, "{tagged}");
+            assert_eq!(tagged["proof_format"], "tagged");
+            assert_ne!(tagged["sig"], legacy["sig"]);
+            assert_eq!(tagged["pubkey"], legacy["pubkey"]);
+            if request["action"] == "update" {
+                assert_ne!(tagged["newsig"], legacy["newsig"]);
+                assert_eq!(tagged["newpubkey"], legacy["newpubkey"]);
+            }
+            let cards = &h.proof_asked[h.proof_asked.len() - 2..];
+            assert_eq!(cards[0], cards[1]);
+        }
+        let mut request: Value = serde_json::from_str(&register_cmd(0)).unwrap();
+        request["proof_format"] = json!("unknown");
+        assert_eq!(h.run(&request.to_string())["error"], "bad_request");
+        assert_eq!(h.proof_asked.len(), 6);
     }
 
     /// Check a proof reply against the proof made directly.
@@ -3697,7 +3737,7 @@ mod tests {
         let long_name = "z".repeat(32);
         let top = SHARE_LIMIT - 1;
         let asks = |host, name| {
-            let ask = |action, share, signer| AddressProofAsk { host, name, action, share, signer };
+            let ask = |action, share, signer| AddressProofAsk { host, name, action, format: crate::cash_key::ProofFormat::Legacy, share, signer };
             let mut all = Vec::new();
             for n in [0, top] {
                 all.push(ask(AddressAction::Register, Some(n), ProofKey::Share(n)));
@@ -3741,6 +3781,7 @@ mod tests {
             host,
             name,
             action: AddressAction::Register,
+            format: crate::cash_key::ProofFormat::Legacy,
             share: Some(0),
             signer: ProofKey::Share(0),
         };

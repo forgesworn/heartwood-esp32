@@ -275,7 +275,9 @@ fn parse_any(
                 None => String::new(),
                 Some(v) => {
                     let lowered = v.to_ascii_lowercase();
-                    crate::encoding::decode_cs1(&lowered).ok_or("c is not a cs1")?;
+                    if !crate::encoding::is_cs1(&lowered) {
+                        return Err("c is not a cs1");
+                    }
                     lowered
                 }
             };
@@ -560,6 +562,21 @@ mod tests {
             assert_eq!(note.host, "moneyer.dev/w");
             assert_eq!(note.amount_msat, 21_000);
             assert_eq!(note.sig, CS1);
+        }
+
+        #[test]
+        fn a_wrap_with_a_timed_certificate_opens() {
+            let (_, pubkey) = key_at(5);
+            let mut rumor = moneyer_wrap(&pubkey, 5);
+            let certificate = crate::encoding::TIMED_CS1_VECTOR;
+            rumor.content = format!(
+                "https://moneyer.dev/w?p={}&c={certificate}&i=5",
+                encode_cp1(&pubkey)
+            );
+            let note = open_note_rumor(&rumor, &IDENTITY).unwrap();
+            assert_eq!(note.key, Some(KeyNote { index: 5, pubkey }));
+            assert_eq!(note.amount_msat, 21_000);
+            assert_eq!(note.sig, certificate);
         }
 
         #[test]

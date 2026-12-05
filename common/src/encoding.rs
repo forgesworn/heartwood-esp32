@@ -6,6 +6,11 @@ use alloc::{format, string::{String, ToString}, vec, vec::Vec};
 
 
 use bech32::{Bech32, Bech32m, Hrp};
+use bech32::primitives::decode::CheckedHrpstring;
+
+// The 21,000 msat certificate from lnurlcash-conformance v0.19.0 vectors/part2.json.
+#[cfg(test)]
+pub(crate) const TIMED_CS1_VECTOR: &str = "cs210n17v95u7kcnwlkqrq5he48c9c27tut9dtfh5uq7vcxhy8lyfylzrnr0rnpfjk7flud5lxyskpx0rs6f5f85z84euydww4fmtz0qehds2spddyayqql743jj";
 
 /// Encode a 32-byte public key as a Nostr `npub1...` bech32 string.
 pub fn encode_npub(public_key: &[u8; 32]) -> String {
@@ -31,9 +36,10 @@ pub fn decode_npub(value: &str) -> Option<[u8; 32]> {
 //
 // Four bech32m strings, each a fixed payload: `cp1` a note's x-only output
 // key Q, `ck1` its key-path spend (Q then a 64-byte BIP-340 signature, the
-// note's bearer credential), `cs1` a mint's 65-byte certificate, whose hrp
-// also carries the amount as a BOLT11 suffix (`cs210n1...` certifies
-// 21,000 msat), and `cx1` a watch-only key: since LUD-26 a share's chain
+// note's bearer credential), `cs1` a mint's 65-byte signature, followed by
+// a 4-byte signing time on current mints. Its hrp carries the amount as a
+// BOLT11 suffix (`cs210n1...` certifies 21,000 msat). The fourth, `cx1`,
+// is a watch-only key: since LUD-26 a share's chain
 // code then compressed point (65 bytes), before it a whole branch's x-only
 // key then chain code (64 bytes), told apart by length.
 // Graded against lnurlcash-conformance's `part2.json`.
@@ -83,20 +89,34 @@ pub fn decode_ck1(value: &str) -> Option<[u8; 96]> {
     decode_fixed::<96>("ck", value)
 }
 
-/// A mint certificate. Its hrp is `cs` and, from LUD-25 `50d740a`, the
-/// amount it certifies as a BOLT11 suffix (`cs10n`, `cs210n`); a bare `cs`
-/// is the older spelling. The suffix is checked for shape only: the wallet
-/// that verifies the certificate is the one that compares the amount.
+/// Decode a legacy mint certificate, whose payload is only the signature.
 pub fn decode_cs1(value: &str) -> Option<[u8; 65]> {
-    let checked = bech32::primitives::decode::CheckedHrpstring::new::<Bech32m>(value.trim()).ok()?;
+    let (checked, _) = checked_cs1(value)?;
+    let bytes: Vec<u8> = checked.byte_iter().collect();
+    bytes.try_into().ok()
+}
+
+/// Accept legacy and timed certificates in the locker. The wallet verifies
+/// the signature and compares the amount.
+pub(crate) fn is_cs1(value: &str) -> bool {
+    let Some((checked, has_amount)) = checked_cs1(value) else { return false };
+    let mut bytes = checked.byte_iter();
+    match bytes.len() {
+        65 => true,
+        69 => has_amount && matches!(bytes.nth(64), Some(0..=3)),
+        _ => false,
+    }
+}
+
+fn checked_cs1(value: &str) -> Option<(CheckedHrpstring<'_>, bool)> {
+    let checked = CheckedHrpstring::new::<Bech32m>(value.trim()).ok()?;
     let hrp = checked.hrp();
     let suffix = hrp.as_str().strip_prefix("cs")?;
     if !(suffix.is_empty() || bolt11_amount_suffix(suffix)) {
         return None;
     }
     checked.validate_segwit_padding().ok()?;
-    let bytes: Vec<u8> = checked.byte_iter().collect();
-    bytes.try_into().ok()
+    Some((checked, !suffix.is_empty()))
 }
 
 /// BOLT11's amount: digits without a leading zero, then at most one of the
@@ -371,6 +391,18 @@ mod tests {
         let chain = unhex::<32>(text(branch, "chainCode"));
         assert_eq!(encode_cx1(&pubkey, &chain), text(branch, "cx1"));
         assert_eq!(decode_cx1(text(branch, "cx1")), Some((pubkey, chain)));
+    }
+
+    #[test]
+    fn timed_certificates_require_an_amount_and_a_valid_recovery_id() {
+        assert!(is_cs1(TIMED_CS1_VECTOR));
+        assert_eq!(decode_cs1(TIMED_CS1_VECTOR), None);
+        let (checked, _) = checked_cs1(TIMED_CS1_VECTOR).unwrap();
+        let mut payload: Vec<_> = checked.byte_iter().collect();
+        assert!(!is_cs1(&encode_fixed("cs", &payload)));
+        assert!(!is_cs1(&encode_fixed("cs210n", &payload[..68])));
+        payload[64] = 4;
+        assert!(!is_cs1(&encode_fixed("cs210n", &payload)));
     }
 
     #[test]

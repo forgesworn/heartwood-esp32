@@ -252,8 +252,24 @@ fn read_entry(nvs: &EspNvs<NvsDefault>, entry: u8) -> Result<PackedPersona, &'st
 ///
 /// The chunks are the authority, not the count: `write_chunk` and
 /// `write_packed_count` both verify by read-back and the chunk is written
-/// first, so a claimed entry that cannot be read never reached flash and
+/// first, so a claimed entry that is not there never reached flash and
 /// dropping it loses nothing that was ever durable.
+///
+/// "Not there" is decided from what was read, never from a failed read: a
+/// chunk that is absent (NVS answers not found) or decodes to fewer entries
+/// than claimed lowers the count; a read that fails is returned as an
+/// error, and the count is left alone, since a count lowered on a one-off
+/// error let the next `add` cut the chunk back over the personas it held
+/// (review of #333: ten became one). Boot retries on the error
+/// (`main.rs`). A chunk that reads but does not decode is damage, not a
+/// transient, once a second read agrees: the count is lowered to the start
+/// of that chunk as #74 intended, so removal and rename of the personas
+/// before it work and boot stops failing, and the chunk's bytes stay on
+/// flash for a raw-dump recovery: the boot trim never cuts a chunk the
+/// count ends at the start of, `add` reads that chunk and refuses, and a
+/// restore refuses one past its count (`past_count_check`). Derives then
+/// fail until the chunk is repaired or erased, and readable chunks after it
+/// are out of service, as before this change.
 ///
 /// Callers must have confirmed the packed layout (and resumed any pending
 /// removal) first — reconciling underneath a live journal would invalidate the
@@ -266,8 +282,22 @@ pub(crate) fn reconcile_count(nvs: &mut EspNvs<NvsDefault>) -> Result<u8, &'stat
     }
     let claimed = read_count_strict(nvs)?;
     let mut actual = 0u8;
-    while actual < claimed && read_entry(nvs, actual).is_ok() {
-        actual += 1;
+    while actual < claimed {
+        let chunk = chunk_index(actual);
+        let span = usize::from(claimed - actual).min(CHUNK_CAPACITY);
+        let held = match chunk_as_stored(nvs, chunk)? {
+            StoredChunk::Absent => 0,
+            StoredChunk::Entries(entries) => entries.len().min(span),
+            StoredChunk::Damaged => match chunk_as_stored(nvs, chunk)? {
+                // A second read decodes: the first was a one-off.
+                StoredChunk::Entries(entries) => entries.len().min(span),
+                StoredChunk::Absent | StoredChunk::Damaged => 0,
+            },
+        };
+        actual += u8::try_from(held).unwrap_or(0);
+        if held < span {
+            break;
+        }
     }
     if actual != claimed {
         log::warn!(
@@ -277,6 +307,32 @@ pub(crate) fn reconcile_count(nvs: &mut EspNvs<NvsDefault>) -> Result<u8, &'stat
         write_packed_count(nvs, actual)?;
     }
     Ok(actual)
+}
+
+/// A chunk as [`reconcile_count`] judges it.
+enum StoredChunk {
+    /// NVS has no such key.
+    Absent,
+    Entries(Vec<PackedPersona>),
+    /// Read whole, but larger than any chunk or not a chunk.
+    Damaged,
+}
+
+/// Read one chunk, telling absence and damage from a read that failed
+/// (`Err`).
+fn chunk_as_stored(nvs: &EspNvs<NvsDefault>, chunk: u8) -> Result<StoredChunk, &'static str> {
+    let key = chunk_key(chunk);
+    let len = match nvs.blob_len(&key) {
+        Ok(None) => return Ok(StoredChunk::Absent),
+        Ok(Some(len)) if len > MAX_CHUNK_LEN => return Ok(StoredChunk::Damaged),
+        Ok(Some(len)) => len,
+        Err(_) => return Err("failed to inspect persona state"),
+    };
+    let mut value = vec![0u8; core::cmp::max(len, 1)];
+    match nvs.get_blob(&key, &mut value) {
+        Ok(Some(bytes)) if bytes.len() == len => Ok(decode_chunk(bytes).map_or(StoredChunk::Damaged, StoredChunk::Entries)),
+        _ => Err("failed to read persona state"),
+    }
 }
 
 /// Write one entry in place via a chunk read-modify-write.

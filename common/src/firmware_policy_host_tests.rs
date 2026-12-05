@@ -5520,6 +5520,103 @@ fn the_restart_hold_stops_a_derive_storing_a_key_twice() {
     assert_eq!(full(&boot_registry(&mut nvs)), held);
 }
 
+/// Boot's recovery steps before `reconcile_count`, as `boot_registry` runs
+/// them, with power back and the write blocks cleared.
+fn boot_until_reconcile(nvs: &mut EspNvs<NvsDefault>) {
+    nvs.backend.restore_power();
+    restart();
+    personas::migrate_if_needed(nvs).unwrap();
+    personas::resume_pending_removal(nvs).unwrap();
+}
+
+/// A one-off read error during boot's `reconcile_count` leaves the count
+/// alone (#333 review, S6). It used to read as an absent entry: count 10 in
+/// pc0 and one failed `blob_len` set `pcnt` to 0, the next `add` cut pc0 back
+/// to its new entry, and after a restart the board held one persona of ten.
+/// Lowered mid-chunk instead (10 to 5), the boot trim cut the chunk with no
+/// add at all. Now the error goes back to boot's retry loop and nothing is
+/// written.
+#[test]
+fn a_one_off_read_error_never_lowers_the_count() {
+    // (seeded, chunk that fails, op)
+    let cases: [(u8, &str, NvsOp); 4] =
+        [(10, "pc0", NvsOp::BlobLen), (10, "pc0", NvsOp::GetBlob), (26, "pc1", NvsOp::BlobLen), (26, "pc1", NvsOp::GetBlob)];
+    for (seeded, key, op) in cases {
+        let why = format!("{seeded} seeded, {key} {op:?}");
+        let (mut nvs, _engine, _) = three_saved_tables(1);
+        let held = seed_registry(&mut nvs, Base::Entries(seeded));
+        let before = (chunks(&nvs), nvs.backend.get("pcnt"));
+        boot_until_reconcile(&mut nvs);
+        nvs.backend.fail_once(op, key, FaultKind::ReadError);
+        assert!(personas::reconcile_count(&mut nvs).is_err(), "{why}: the error is returned");
+        nvs.backend.clear_faults();
+        assert_eq!((chunks(&nvs), nvs.backend.get("pcnt")), before, "{why}: written on a read error");
+        // Boot's loop tries again; the trim, the load and an add follow.
+        assert_eq!(personas::reconcile_count(&mut nvs), Ok(seeded), "{why}: the retry");
+        personas::trim_past_count(&mut nvs).unwrap();
+        assert_eq!((chunks(&nvs), nvs.backend.get("pcnt")), before, "{why}: the trim cut");
+        assert_eq!(full(&personas::load_all(&nvs)), held, "{why}: loaded");
+        let mut want = held.clone();
+        let extra = (0u8, "nostr:persona:new".to_string(), 1u32, Some("new".to_string()), persona_key(0xee));
+        personas::add(&mut nvs, extra.0, &extra.1, extra.2, extra.3.as_deref(), &extra.4, Drop).unwrap();
+        want.push(extra);
+        assert_eq!(full(&boot_registry(&mut nvs)), want, "{why}: after a restart");
+    }
+
+    // The reviewer's S6 chain as boot ran it before: the failed reconcile
+    // is now an error the loop retries, never a count of 0, so the add
+    // appends and the restart loads all eleven.
+    let (mut nvs, _engine, _) = three_saved_tables(1);
+    let held = seed_registry(&mut nvs, Base::Entries(10));
+    boot_until_reconcile(&mut nvs);
+    nvs.backend.fail_once(NvsOp::BlobLen, "pc0", FaultKind::ReadError);
+    let _ = personas::reconcile_count(&mut nvs);
+    nvs.backend.clear_faults();
+    assert_eq!(nvs.backend.get("pcnt"), Some(vec![10]));
+    personas::trim_past_count(&mut nvs).unwrap();
+    assert_eq!(personas::load_all(&nvs).len(), 10);
+    personas::add(&mut nvs, 1, "nostr:persona:new", 1, Some("new"), &persona_key(0xee), Drop).unwrap();
+    let after = boot_registry(&mut nvs);
+    assert_eq!(full(&after[..10]), held);
+    assert_eq!(after.len(), 11);
+}
+
+/// A chunk read whole but undecodable once (flipped bytes, an absurd
+/// length) is read again: a second read that decodes leaves the count
+/// alone. Damage both reads agree on lowers the count to the start of the
+/// chunk, as #74 intended, with its bytes kept for a raw-dump recovery and a
+/// readable chunk after it untouched.
+#[test]
+fn reconcile_lowers_the_count_only_over_damage_read_twice() {
+    let one_off = [FaultKind::CorruptReadBackOnce, FaultKind::OversizeLen(usize::MAX)];
+    for kind in one_off {
+        let (mut nvs, _engine, _) = three_saved_tables(1);
+        let held = seed_registry(&mut nvs, Base::Entries(10));
+        let before = (chunks(&nvs), nvs.backend.get("pcnt"));
+        boot_until_reconcile(&mut nvs);
+        let op = if matches!(kind, FaultKind::OversizeLen(_)) { NvsOp::BlobLen } else { NvsOp::GetBlob };
+        nvs.backend.fail_once(op, "pc0", kind);
+        assert_eq!(personas::reconcile_count(&mut nvs), Ok(10), "{op:?}: a one-off");
+        nvs.backend.clear_faults();
+        personas::trim_past_count(&mut nvs).unwrap();
+        assert_eq!((chunks(&nvs), nvs.backend.get("pcnt")), before, "{op:?}: written");
+        assert_eq!(full(&personas::load_all(&nvs)), held, "{op:?}");
+    }
+
+    // Damage both reads see, in pc0 under 26: the count falls to 0, pc0's
+    // reported length and pc1's bytes stay, and the boot trim cuts nothing.
+    let (mut nvs, _engine, _) = three_saved_tables(1);
+    seed_registry(&mut nvs, Base::Entries(26));
+    let before = chunks(&nvs);
+    boot_until_reconcile(&mut nvs);
+    nvs.backend.push_fault(Fault { op: NvsOp::BlobLen, key: Some("pc0".into()), remaining_calls: 2, kind: FaultKind::OversizeLen(usize::MAX) });
+    assert_eq!(personas::reconcile_count(&mut nvs), Ok(0));
+    nvs.backend.clear_faults();
+    personas::trim_past_count(&mut nvs).unwrap();
+    assert_eq!(chunks(&nvs), before, "a chunk changed");
+    assert_eq!(nvs.backend.get("pcnt"), Some(vec![0]));
+}
+
 /// What code 8 promises, stated precisely (reviewer's R2): every entry the
 /// board loads is as it was and nothing past the count is loaded, but an
 /// empty chunk blob past the count (a removal to a chunk boundary leaves

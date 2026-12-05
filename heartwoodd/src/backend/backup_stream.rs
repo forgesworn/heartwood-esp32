@@ -386,6 +386,33 @@ pub(crate) fn restore_may_add_keys(payload: &BackupPayload, outcome: ImportOutco
             .any(|key: [u8; 32]| !known.contains(&key))
 }
 
+/// Whether to read the identity list again after an import that answered
+/// `result`: a restore that succeeded and may have added keys
+/// ([`restore_may_add_keys`]), and also one the board refused code 9 after
+/// personas went to it. Code 9 covers a restore whose count could not be put
+/// back, where the board serves the additions (firmware
+/// `backup::restore_answer`, ending (c)); without the read the relay loop
+/// would not subscribe for them until heartwoodd restarted. Any other
+/// refusal changed no registry.
+pub(crate) fn reread_identities(
+    payload: &BackupPayload,
+    board: BoardBackup,
+    result: &Result<ImportOutcome, BackendError>,
+    known: &[[u8; 32]],
+) -> bool {
+    let outcome = match result {
+        Ok(outcome) => *outcome,
+        Err(BackendError::Refused(words))
+            if board.personas && *words == import_refusal_words(ImportRefusal::StorageFault as u8) =>
+        {
+            let personas_sent = payload.masters.iter().filter_map(|m| m.personas.as_ref()).map(|l| l.entries().len()).sum();
+            ImportOutcome { personas_left_out: 0, personas_sent }
+        }
+        Err(_) => return false,
+    };
+    restore_may_add_keys(payload, outcome, known)
+}
+
 #[cfg(test)]
 #[path = "backup_stream_tests.rs"]
 mod tests;

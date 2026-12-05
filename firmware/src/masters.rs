@@ -244,6 +244,7 @@ pub fn add_master(
 /// idempotent step. Boot calls `resume_pending_removal` before loading any
 /// signer state, so a power cut can never expose a half-shifted authority map.
 pub fn remove_master(nvs: &mut EspNvs<NvsDefault>, slot: u8) -> Result<(), &'static str> {
+    crate::personas::require_mutable_registry()?;
     resume_pending_removal(nvs)?;
     let count = read_master_count_strict(nvs)?;
     let persona_count = crate::personas::read_count_strict(nvs)?;

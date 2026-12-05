@@ -175,7 +175,7 @@ test('the capability list chooses the version', () => {
   assert.deepEqual(boardBackup('{"capabilities":["backup_personas_v1"]}'), { streams: false, personas: false })
   assert.deepEqual(boardBackup('nonsense'), { streams: false, personas: false })
   assert.match(importAnswer(Buffer.from([0, 12])).words, /restore without personas$/)
-  assert.equal(importAnswer(Buffer.from([0, 13])).words, 'board has no room for the backup\'s personas, or its persona storage needs repair; restore without personas')
+  assert.equal(importAnswer(Buffer.from([0, 13])).words, 'board has no room for the backup\'s personas, or its persona storage needs repair or a restart (follow the board\'s screen); restore without personas')
   assert.match(importAnswer(Buffer.from([0, 13])).words, /restore without personas$/)
 })
 

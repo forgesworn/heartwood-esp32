@@ -12,6 +12,14 @@
 //! format and the resumable migration/removal models used on-device, in the
 //! same way `persistent_state` covers master removal.
 
+/// The refusal while persona registrations wait for a restart: the board's
+/// persona count, or a chunk under it, could not be read (at boot, or when a
+/// restore read back what it wrote), so RAM may lack personas flash holds
+/// and a derive could store one twice. Cause-neutral: the boot read and a
+/// restore both set it. A derive answers it with code -4, as does a setup
+/// bundle that would register a name.
+pub const REGISTRY_NEEDS_RESTART: &str = "persona storage could not be read; restart the board, then try again";
+
 /// Entries per packed chunk. A change to one entry rewrites one chunk, so this
 /// bounds the copy-on-write cost (about 1.5 KB worst case with maximum-length
 /// purposes and names).

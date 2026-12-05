@@ -140,19 +140,28 @@ pub fn read_count(nvs: &EspNvs<NvsDefault>) -> u8 {
     }
 }
 
-/// Strict count read for transactional paths (master removal, persona
-/// removal): storage errors and out-of-range values are errors, absence is 0.
+/// Strict count read for every path that sizes or places a write (master
+/// removal, persona removal, `add`, the restore): storage errors and
+/// out-of-range values are errors, and a fresh registry reads 0. [`read_count`] stays loose
+/// for the reads that only load or report.
 pub fn read_count_strict(nvs: &EspNvs<NvsDefault>) -> Result<u8, &'static str> {
     let key = if packed_format(nvs)? {
         COUNT_KEY
     } else {
         LEGACY_COUNT_KEY
     };
+    read_count_key_strict(nvs, key)
+}
+
+/// A packed count must exist after choosing the packed layout or writing
+/// the key. An absent legacy count on a fresh board is zero.
+fn read_count_key_strict(nvs: &EspNvs<NvsDefault>, key: &str) -> Result<u8, &'static str> {
     let mut buf = [0u8; 1];
     match nvs.get_blob(key, &mut buf) {
         Ok(Some(bytes)) if bytes.len() == 1 && bytes[0] <= MAX_PERSONAS => Ok(bytes[0]),
         Ok(Some(_)) => Err("invalid persona count"),
-        Ok(None) => Ok(0),
+        Ok(None) if key == LEGACY_COUNT_KEY => Ok(0),
+        Ok(None) => Err("packed persona count missing"),
         Err(_) => Err("failed to read persona count"),
     }
 }
@@ -180,7 +189,7 @@ pub(crate) fn write_registry_count(
 fn write_packed_count(nvs: &mut EspNvs<NvsDefault>, count: u8) -> Result<(), &'static str> {
     nvs.replace_blob(COUNT_KEY, &[count])
         .map_err(|_| "failed to write persona count")?;
-    if read_count_key(nvs, COUNT_KEY) == count {
+    if read_count_key_strict(nvs, COUNT_KEY)? == count {
         Ok(())
     } else {
         Err("persona count verification failed")
@@ -245,8 +254,24 @@ fn read_entry(nvs: &EspNvs<NvsDefault>, entry: u8) -> Result<PackedPersona, &'st
 ///
 /// The chunks are the authority, not the count: `write_chunk` and
 /// `write_packed_count` both verify by read-back and the chunk is written
-/// first, so a claimed entry that cannot be read never reached flash and
+/// first, so a claimed entry that is not there never reached flash and
 /// dropping it loses nothing that was ever durable.
+///
+/// "Not there" is decided from what was read, never from a failed read: a
+/// chunk that is absent (NVS answers not found) or decodes to fewer entries
+/// than claimed lowers the count; a read that fails is returned as an
+/// error, and the count is left alone, since a count lowered on a one-off
+/// error let the next `add` cut the chunk back over the personas it held
+/// (review of #333: ten became one). Boot holds registry changes on the error.
+/// A chunk that reads but does not decode is damage, not a
+/// transient, once a second read agrees: the count is lowered to the start
+/// of that chunk as #74 intended, so removal and rename of the personas
+/// before it work and boot stops failing, and the chunk's bytes stay on
+/// flash for a raw-dump recovery: the boot trim never cuts a chunk the
+/// count ends at the start of, `add` reads that chunk and refuses, and a
+/// restore refuses one past its count (`past_count_check`). Derives then
+/// fail until the chunk is repaired or erased, and readable chunks after it
+/// are out of service, as before this change.
 ///
 /// Callers must have confirmed the packed layout (and resumed any pending
 /// removal) first — reconciling underneath a live journal would invalidate the
@@ -257,10 +282,25 @@ pub(crate) fn reconcile_count(nvs: &mut EspNvs<NvsDefault>) -> Result<u8, &'stat
         // chunk/count divergence to repair and `read_entry` would not apply.
         return read_count_strict(nvs);
     }
-    let claimed = read_count_strict(nvs)?;
+    let claimed = read_count_key_strict(nvs, COUNT_KEY)?;
     let mut actual = 0u8;
-    while actual < claimed && read_entry(nvs, actual).is_ok() {
-        actual += 1;
+    while actual < claimed {
+        let chunk = chunk_index(actual);
+        let span = usize::from(claimed - actual).min(CHUNK_CAPACITY);
+        let held = match chunk_as_stored(nvs, chunk)? {
+            StoredChunk::Absent => 0,
+            StoredChunk::Entries(entries) => entries.len().min(span),
+            StoredChunk::Damaged => match chunk_as_stored(nvs, chunk)? {
+                // A second read decodes: the first was a one-off.
+                StoredChunk::Entries(entries) => entries.len().min(span),
+                StoredChunk::Damaged => 0,
+                StoredChunk::Absent => return Err("persona chunk disappeared during reconciliation"),
+            },
+        };
+        actual += u8::try_from(held).unwrap_or(0);
+        if held < span {
+            break;
+        }
     }
     if actual != claimed {
         log::warn!(
@@ -270,6 +310,63 @@ pub(crate) fn reconcile_count(nvs: &mut EspNvs<NvsDefault>) -> Result<u8, &'stat
         write_packed_count(nvs, actual)?;
     }
     Ok(actual)
+}
+
+/// Reconcile after all journals have completed. A registry read failure on
+/// its own does not make the master-slot mapping unsafe. Keep USB and
+/// readable identities available, skip the trim and hold registry changes
+/// until the next boot can check the count against its chunks again.
+pub(crate) fn prepare_after_journal_recovery(nvs: &mut EspNvs<NvsDefault>) {
+    if let Err(e) = reconcile_count(nvs) {
+        log::error!("Persona registry could not be reconciled: {e}; changes wait for a restart");
+        hold_registry_until_restart();
+    } else if let Err(e) = trim_past_count(nvs) {
+        log::warn!("Persona registry: leftovers past the count stay for now: {e}");
+    }
+}
+
+/// A chunk as [`reconcile_count`] judges it.
+enum StoredChunk {
+    /// NVS has no such key.
+    Absent,
+    Entries(Vec<PackedPersona>),
+    /// Read whole, but larger than any chunk or not a chunk.
+    Damaged,
+}
+
+/// Read one chunk, telling absence and damage from a read that failed
+/// (`Err`).
+fn chunk_as_stored(nvs: &EspNvs<NvsDefault>, chunk: u8) -> Result<StoredChunk, &'static str> {
+    let key = chunk_key(chunk);
+    let len = match nvs.blob_len(&key) {
+        Ok(None) => return Ok(StoredChunk::Absent),
+        Ok(Some(len)) if len > MAX_CHUNK_LEN => return Ok(StoredChunk::Damaged),
+        Ok(Some(len)) => len,
+        Err(_) => return Err("failed to inspect persona state"),
+    };
+    let mut value = vec![0u8; core::cmp::max(len, 1)];
+    match nvs.get_blob(&key, &mut value) {
+        Ok(Some(bytes)) if bytes.len() == len => Ok(decode_chunk(bytes).map_or(StoredChunk::Damaged, StoredChunk::Entries)),
+        _ => Err("failed to read persona state"),
+    }
+}
+
+/// Whether `pubkey` is stored under the count, read from flash.
+fn stored_under_count(nvs: &EspNvs<NvsDefault>, pubkey: &[u8; 32]) -> Result<bool, &'static str> {
+    let count = usize::from(read_count_key_strict(nvs, COUNT_KEY)?);
+    let mut chunk = 0u8;
+    while usize::from(chunk) * CHUNK_CAPACITY < count {
+        let span = (count - usize::from(chunk) * CHUNK_CAPACITY).min(CHUNK_CAPACITY);
+        let entries = read_chunk(nvs, chunk)?;
+        if entries.len() < span {
+            return Err("persona chunk shorter than count");
+        }
+        if entries[..span].iter().any(|p| &p.pubkey == pubkey) {
+            return Ok(true);
+        }
+        chunk += 1;
+    }
+    Ok(false)
 }
 
 /// Write one entry in place via a chunk read-modify-write.
@@ -296,15 +393,29 @@ fn write_entry(
 /// error log (its personas stop being served until re-derived); this mirrors
 /// the per-entry skip the legacy loader did.
 pub fn load_all(nvs: &EspNvs<NvsDefault>) -> Vec<LoadedPersona> {
+    // Any read that fails from here leaves RAM without personas flash
+    // holds, and a derive of one would store it twice: hold derives and
+    // persona restores until a restart loads the registry again.
     match packed_format(nvs) {
         Ok(true) => {}
         Ok(false) => return legacy_load_all(nvs),
         Err(e) => {
-            log::error!("Persona registry unreadable: {e}");
+            log::error!("Persona registry unreadable: {e}; derives wait for a restart");
+            hold_registry_until_restart();
             return Vec::new();
         }
     }
-    let count = read_count_key(nvs, COUNT_KEY) as usize;
+    // Strict: a count that cannot be read loads nothing, and then RAM lacks
+    // personas flash holds, so a derive of one would store it twice. Hold
+    // derives and persona restores until a restart reads it again.
+    let count = match read_count_key_strict(nvs, COUNT_KEY) {
+        Ok(count) => usize::from(count),
+        Err(e) => {
+            log::error!("Persona registry count unreadable ({e}); derives wait for a restart");
+            hold_registry_until_restart();
+            return Vec::new();
+        }
+    };
     let mut out = Vec::with_capacity(count);
     let mut chunk = 0u8;
     while (chunk as usize) * CHUNK_CAPACITY < count {
@@ -319,8 +430,12 @@ pub fn load_all(nvs: &EspNvs<NvsDefault>) -> Vec<LoadedPersona> {
                     entries.len()
                 );
                 out.extend(entries.into_iter().take(span).map(to_loaded));
+                hold_registry_until_restart();
             }
-            Err(e) => log::error!("Failed to load persona chunk {chunk}: {e}"),
+            Err(e) => {
+                log::error!("Failed to load persona chunk {chunk}: {e}; derives wait for a restart");
+                hold_registry_until_restart();
+            }
         }
         chunk += 1;
     }
@@ -368,11 +483,19 @@ pub enum AvatarRoom {
 /// persona. `Err` carries the actionable refusal — the "storage full" NACK
 /// text the design doc requires — so callers can pre-check before deriving.
 pub fn capacity_check(nvs: &EspNvs<NvsDefault>, room: AvatarRoom) -> Result<(), &'static str> {
-    if read_count(nvs) >= MAX_PERSONAS {
+    // While a restore's count could not be read back, flash may hold
+    // personas RAM does not serve: a derive would add a second copy.
+    if registry_waits_for_restart() {
+        return Err(REGISTRY_NEEDS_RESTART);
+    }
+    // Strict: a count read as 0 on an error would place the next persona at
+    // the start of pc0 (`add` cuts the chunk back to the count).
+    let count = read_count_strict(nvs).map_err(|_| REGISTRY_NEEDS_RESTART)?;
+    if count >= MAX_PERSONAS {
         return Err("identity storage full: this device holds its maximum number of personas — remove an unused one first");
     }
     // The chunk the next persona lands in grows by at most one entry.
-    let key = chunk_key(chunk_index(read_count(nvs)));
+    let key = chunk_key(chunk_index(count));
     let grown = nvs.blob_len(&key).ok().flatten().unwrap_or(0) + MAX_ENTRY_LEN;
     // With `AvatarRoom::Drop` cached avatars count as room: `add` drops
     // them if that is what lets the persona through (`nvs::make_room_to_grow`).
@@ -396,7 +519,12 @@ pub fn capacity_check(nvs: &EspNvs<NvsDefault>, room: AvatarRoom) -> Result<(), 
 /// pairing table, judged with the avatars counted, and they can be dropped
 /// only once, so the press registers with [`AvatarRoom::Keep`].
 pub fn registrations_that_fit(nvs: &EspNvs<NvsDefault>, wanted: usize) -> usize {
-    let count = read_count(nvs);
+    if registry_waits_for_restart() {
+        return 0;
+    }
+    let Ok(count) = read_count_strict(nvs) else {
+        return 0;
+    };
     let room = usize::from(MAX_PERSONAS.saturating_sub(count)).min(wanted);
     let mut steps = Vec::with_capacity(room);
     // The chunk the previous name grew, and the length it left it at.
@@ -435,19 +563,37 @@ pub fn add(
     pubkey: &[u8; 32],
     room: AvatarRoom,
 ) -> Result<(), &'static str> {
+    require_mutable_registry()?;
     resume_pending_removal(nvs)?;
+    // RAM is not the only authority: a count write that landed but reported
+    // an error, or a load that missed entries, leaves a key on flash that
+    // RAM lacks. Storing it again would serve one key twice and make the
+    // board's export refuse to import; it is already registered, so answer
+    // as for one RAM knows, and the caller puts it in RAM.
+    let on_flash = match packed_format(nvs) {
+        Ok(true) => stored_under_count(nvs, pubkey).map_err(|_| REGISTRY_NEEDS_RESTART)?,
+        Ok(false) => false,
+        Err(_) => return Err(REGISTRY_NEEDS_RESTART),
+    };
+    if on_flash {
+        log::warn!("persona already stored on flash, not in RAM: not stored again");
+        return Ok(());
+    }
     capacity_check(nvs, room)?;
 
     if !packed_format(nvs)? {
         // First persona on a fresh (or freshly-wiped) device adopts the packed
         // layout directly; a legacy registry has already been migrated at boot.
-        if read_count_key(nvs, LEGACY_COUNT_KEY) != 0 {
+        // Strict: a legacy count read as 0 on an error would put `pcnt` over
+        // a legacy registry and hide it.
+        if read_count_key_strict(nvs, LEGACY_COUNT_KEY)? != 0 {
             return Err("persona registry migration has not run");
         }
         write_packed_count(nvs, 0)?;
     }
 
-    let count = read_count_key(nvs, COUNT_KEY);
+    // Strict, as in `capacity_check`: the count places the write.
+    let count = read_count_key_strict(nvs, COUNT_KEY)?;
     let chunk = chunk_index(count);
     let mut entries = read_chunk(nvs, chunk)?;
     // Entries at or beyond the count are stale leftovers from an interrupted
@@ -490,9 +636,9 @@ const RESTORE_TOO_MANY: &str = "the persona registry cannot hold the personas th
 /// [`add`] refuses it.
 fn restore_base(nvs: &EspNvs<NvsDefault>) -> Result<(u8, bool), &'static str> {
     if packed_format(nvs)? {
-        return Ok((read_count_strict(nvs)?, true));
+        return Ok((read_count_key_strict(nvs, COUNT_KEY)?, true));
     }
-    if read_count_key(nvs, LEGACY_COUNT_KEY) != 0 {
+    if read_count_key_strict(nvs, LEGACY_COUNT_KEY)? != 0 {
         return Err("persona registry migration has not run");
     }
     Ok((0, false))
@@ -634,7 +780,7 @@ pub fn restore_room(
     if additions.is_empty() {
         return Ok(());
     }
-    if restores_wait_for_restart() {
+    if registry_waits_for_restart() {
         return Err(RESTORE_RESTART_FIRST);
     }
     let (base, had_count) = restore_base(nvs)?;
@@ -737,7 +883,7 @@ pub fn restore_with<T, E: TableRollback>(
     let Some(total) = u8::try_from(usize::from(base) + additions.len()).ok().filter(|t| *t <= MAX_PERSONAS) else {
         return RegistryRestore::RegistryFailed { end: RegistryEnd::UNCHANGED };
     };
-    if restores_wait_for_restart() {
+    if registry_waits_for_restart() {
         log::error!("persona restore: {RESTORE_RESTART_FIRST}; nothing written");
         return RegistryRestore::RegistryFailed { end: RegistryEnd::UNCHANGED };
     }
@@ -896,7 +1042,7 @@ fn clear_restored(nvs: &mut EspNvs<NvsDefault>, base: u8, wrote: Option<u8>, pri
 fn registry_end(nvs: &EspNvs<NvsDefault>, base: u8, total: u8, prior: &PriorPast) -> RegistryEnd {
     let count = match packed_format(nvs) {
         Ok(false) => Some(0),
-        Ok(true) => read_count_strict(nvs).ok(),
+        Ok(true) => read_count_key_strict(nvs, COUNT_KEY).ok(),
         Err(_) => None,
     };
     let count = match count {
@@ -910,45 +1056,84 @@ fn registry_end(nvs: &EspNvs<NvsDefault>, base: u8, total: u8, prior: &PriorPast
     }
     let end = RegistryEnd { count, left_behind };
     if end.wait_for_restart() {
-        log::error!("persona restore: the count cannot be read; persona restores wait for a restart");
-        hold_restores_until_restart();
+        log::error!("persona restore: the count cannot be read; persona restores and derives wait for a restart");
+        hold_registry_until_restart();
     }
     end
 }
 
-/// Refusal while a restore's count could not be read back (`RegistryEnd`'s
-/// [`RegistryCount::Unknown`]): flash may hold the additions under a new
-/// count that RAM does not serve, so a retry would plan and write them
-/// again. Lifted by a restart, whose boot reads the registry afresh.
-pub const RESTORE_RESTART_FIRST: &str = "a persona restore could not read back its count; restart the board first";
+/// Refusal while RAM may lack personas already on flash. Restarting reads
+/// the registry afresh before permitting another restore.
+pub const RESTORE_RESTART_FIRST: &str = REGISTRY_NEEDS_RESTART;
+
+/// Whether a retry of these `additions` must wait for a restart: the
+/// registry is held ([`REGISTRY_NEEDS_RESTART`]), its base cannot be read,
+/// or a key that retry writes (each chunk of its batch, from
+/// `persona_pack::batch_layout`, and `pcnt`) is blocked this boot because a
+/// write of it over one NVS chunk failed (`nvs::write_blocked`; every write
+/// refuses such a key until a restart). Read-only.
+pub fn retry_needs_restart(nvs: &EspNvs<NvsDefault>, additions: &[(u8, heartwood_common::backup::StagedPersona)]) -> bool {
+    // A restore adding no persona never touches the registry
+    // (`restore_with`), so nothing there can make its retry wait.
+    if additions.is_empty() {
+        return false;
+    }
+    if registry_waits_for_restart() {
+        return true;
+    }
+    let Ok((base, _)) = restore_base(nvs) else {
+        return true;
+    };
+    crate::nvs::write_blocked(COUNT_KEY)
+        || heartwood_common::persona_pack::batch_layout(base, additions.len())
+            .any(|batch| crate::nvs::write_blocked(&chunk_key(batch.chunk)))
+}
+
+/// A reload is needed before a write can use the registry again.
+pub const REGISTRY_NEEDS_RESTART: &str = heartwood_common::persona_pack::REGISTRY_NEEDS_RESTART;
+
+pub(crate) fn require_mutable_registry() -> Result<(), &'static str> {
+    if registry_waits_for_restart() {
+        Err(REGISTRY_NEEDS_RESTART)
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether persona registrations wait for a restart: the hold is set, or
+/// the count cannot be read. A bundle's pre-card check uses it to answer
+/// with [`REGISTRY_NEEDS_RESTART`] rather than storage full.
+pub fn registry_held(nvs: &EspNvs<NvsDefault>) -> bool {
+    registry_waits_for_restart() || read_count_strict(nvs).is_err()
+}
 
 #[cfg(not(test))]
-static RESTORES_WAIT_FOR_RESTART: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static REGISTRY_WAITS_FOR_RESTART: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 // The host harness runs its tests on parallel threads, one simulated board
 // each, and models a restart by clearing this.
 #[cfg(test)]
 thread_local! {
-    static RESTORES_WAIT_FOR_RESTART: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    static REGISTRY_WAITS_FOR_RESTART: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
-fn hold_restores_until_restart() {
+fn hold_registry_until_restart() {
     #[cfg(not(test))]
-    RESTORES_WAIT_FOR_RESTART.store(true, core::sync::atomic::Ordering::Relaxed);
+    REGISTRY_WAITS_FOR_RESTART.store(true, core::sync::atomic::Ordering::Relaxed);
     #[cfg(test)]
-    RESTORES_WAIT_FOR_RESTART.with(|w| w.set(true));
+    REGISTRY_WAITS_FOR_RESTART.with(|w| w.set(true));
 }
 
-fn restores_wait_for_restart() -> bool {
+fn registry_waits_for_restart() -> bool {
     #[cfg(not(test))]
-    return RESTORES_WAIT_FOR_RESTART.load(core::sync::atomic::Ordering::Relaxed);
+    return REGISTRY_WAITS_FOR_RESTART.load(core::sync::atomic::Ordering::Relaxed);
     #[cfg(test)]
-    return RESTORES_WAIT_FOR_RESTART.with(|w| w.get());
+    return REGISTRY_WAITS_FOR_RESTART.with(|w| w.get());
 }
 
 /// The harness's restart: RAM starts afresh.
 #[cfg(test)]
 pub fn forget_restart_wait() {
-    RESTORES_WAIT_FOR_RESTART.with(|w| w.set(false));
+    REGISTRY_WAITS_FOR_RESTART.with(|w| w.set(false));
 }
 
 /// `pcnt`, written in place or not at all, then read back: the commit point
@@ -1007,7 +1192,7 @@ pub fn trim_past_count(nvs: &mut EspNvs<NvsDefault>) -> Result<(), &'static str>
     if read_migration_journal(nvs)?.is_some() || read_removal_journal(nvs)?.is_some() {
         return Ok(());
     }
-    let count = read_count_strict(nvs)?;
+    let count = read_count_key_strict(nvs, COUNT_KEY)?;
     let kept = chunk_offset(count);
     if kept == 0 {
         // The count ends on a chunk boundary: every chunk at or past it is
@@ -1031,6 +1216,7 @@ pub fn rename_by_pubkey(
     pubkey: &[u8; 32],
     name: Option<&str>,
 ) -> Result<bool, &'static str> {
+    require_mutable_registry()?;
     resume_pending_removal(nvs)?;
     if !packed_format(nvs)? {
         return Err("persona registry migration has not run");
@@ -1069,6 +1255,7 @@ pub fn remove_by_pubkey(
     nvs: &mut EspNvs<NvsDefault>,
     pubkey: &[u8; 32],
 ) -> Result<bool, &'static str> {
+    require_mutable_registry()?;
     resume_pending_removal(nvs)?;
     if !packed_format(nvs)? {
         return Err("persona registry migration has not run");

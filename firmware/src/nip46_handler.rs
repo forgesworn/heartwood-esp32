@@ -230,9 +230,15 @@ fn register_bundle_persona(
         // `Keep`: the pre-card check counted the cached pictures as room for
         // the slot table this press saves next, not for these names.
         let room = crate::personas::AvatarRoom::Keep;
-        if crate::personas::capacity_check(nvs, room).is_err() {
+        if let Err(e) = crate::personas::capacity_check(nvs, room) {
             undo(cache);
-            return Err(bundle_err(BundleError::StorageFull));
+            // The restart hold says so; anything else is the storage-full
+            // refusal the bundle contract names.
+            return Err(if e == crate::personas::REGISTRY_NEEDS_RESTART {
+                (-4, e.to_string())
+            } else {
+                bundle_err(BundleError::StorageFull)
+            });
         }
         if let Err(e) = crate::personas::add(nvs, master_slot, &purpose, 0, Some(name), &pubkey, room) {
             undo(cache);
@@ -428,6 +434,7 @@ fn approve_bundle(
         // Every name the press could register, each through the gate
         // `personas::add` applies, as if the names before it were written.
         registry_free: crate::personas::registrations_that_fit(nvs, op::MAX_BUNDLE_PERSONAS),
+        registry_held: crate::personas::registry_held(nvs),
     };
     let slot = policy_engine.find_slot_by_pubkey(master_slot, client_hex);
     // The one-card rule on the passes that may raise the card. Never on the

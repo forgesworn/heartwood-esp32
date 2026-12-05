@@ -178,6 +178,11 @@ pub enum BundleError {
     NoPersonaTree,
     /// `-4 storage full`
     StorageFull,
+    /// `-4` with [`crate::persona_pack::REGISTRY_NEEDS_RESTART`]: in
+    /// `StorageFull`'s place when the press would register a name and the
+    /// registry waits for a restart ([`BundleBoard::registry_held`]), so the
+    /// owner is told to restart rather than to make room.
+    RegistryNeedsRestart,
     /// `-4 approval list full`
     ApprovalListFull,
     /// `-4 method list full`
@@ -217,6 +222,7 @@ impl BundleError {
             | Self::QueueBusy => -1,
             Self::NoPersonaTree
             | Self::StorageFull
+            | Self::RegistryNeedsRestart
             | Self::ApprovalListFull
             | Self::MethodListFull
             | Self::NoRoomToSave => -4,
@@ -236,6 +242,7 @@ impl BundleError {
             Self::HasKindsList => "unauthorised: pairing has a kinds list",
             Self::NoPersonaTree => "no persona tree on this master",
             Self::StorageFull => "storage full",
+            Self::RegistryNeedsRestart => crate::persona_pack::REGISTRY_NEEDS_RESTART,
             Self::ApprovalListFull => "approval list full",
             Self::MethodListFull => "method list full",
             Self::NoRoomToSave => "no room to save this pairing",
@@ -1055,6 +1062,10 @@ pub struct BundleBoard {
     pub has_tree: bool,
     /// How many more personas the registry can register.
     pub registry_free: usize,
+    /// The registry waits for a restart (its hold is set, or its count
+    /// cannot be read): `registry_free` is then 0, and a press that would
+    /// register a name is refused with the restart words, not storage full.
+    pub registry_held: bool,
 }
 
 /// Every check of spec 4.1, before any card, in the order that leaks least:
@@ -1106,7 +1117,13 @@ pub fn validate_bundle(
     let slot = slot.ok_or(BundleError::Unauthorised)?;
     admission()?;
     let plan = resolve_bundle(&request, lookup);
-    check_bundle_room(slot, client_hex, &request, &plan, board.has_tree, board.registry_free)?;
+    check_bundle_room(slot, client_hex, &request, &plan, board.has_tree, board.registry_free).map_err(|e| {
+        if e == BundleError::StorageFull && board.registry_held {
+            BundleError::RegistryNeedsRestart
+        } else {
+            e
+        }
+    })?;
     save_room(&request, &plan)?;
     check_bundle_registry(&request, &plan)?;
     Ok((request, plan))
@@ -1747,7 +1764,7 @@ mod tests {
         let slot = everything_slot();
         let before = slot.clone();
         let params = [Value::String(json)];
-        let board = BundleBoard { has_tree: true, registry_free: 8 };
+        let board = BundleBoard { has_tree: true, registry_free: 8, registry_held: false };
         assert_eq!(
             validate_bundle(&params, Some(&slot), CLIENT, board, || Ok(()), |_, _| Ok(()), persona_only).unwrap_err(),
             BundleError::PersonaMissing
@@ -1801,7 +1818,7 @@ mod tests {
                 hex(&key)
             ))]
         };
-        let board = BundleBoard { has_tree: true, registry_free: 8 };
+        let board = BundleBoard { has_tree: true, registry_free: 8, registry_held: false };
         let mut full = everything_slot();
         for i in 0..16u8 {
             assert!(record_client_identity(&mut full, CLIENT, &[0x40 + i; 32]));
@@ -1846,7 +1863,7 @@ mod tests {
                 hex(&key)
             ))]
         };
-        let board = BundleBoard { has_tree: true, registry_free: 8 };
+        let board = BundleBoard { has_tree: true, registry_free: 8, registry_held: false };
         let slot = everything_slot();
         let unread = |_: &str| -> Option<[u8; 32]> { panic!("registry read before the one-card rule") };
         let closed = 1_000_000u64;
@@ -2030,7 +2047,7 @@ mod tests {
             r#"{{"v":1,"personas":["persona"],"act_as":["persona"],"expect":{{"persona":"{}"}},"create":false}}"#,
             hex(&[0x99; 32])
         ))];
-        let board = BundleBoard { has_tree: true, registry_free: 8 };
+        let board = BundleBoard { has_tree: true, registry_free: 8, registry_held: false };
         let lookup = |_: &str| -> Option<[u8; 32]> { panic!("registry consulted before the slot checks") };
         // Nor does the one-card rule run first: an unbound client must not
         // close the owner's waiting card (review round 2, S3).
@@ -2048,6 +2065,27 @@ mod tests {
     }
 
     // --- 4.1 room rows ---
+
+    /// A held registry (its restart hold set, or its count unreadable) fits
+    /// no name: a press that would register one is told to restart, at the
+    /// storage full row and with its code, and nothing else changes.
+    #[test]
+    fn a_held_registry_refuses_a_derive_with_the_restart_words() {
+        let slot = everything_slot();
+        let deriving = [Value::String(create_bundle())];
+        let lookup_only = [Value::String(r#"{"v":1,"personas":["persona"],"act_as":["persona"],"create":true}"#.to_string())];
+        let held = BundleBoard { has_tree: true, registry_free: 0, registry_held: true };
+        let full = BundleBoard { has_tree: true, registry_free: 0, registry_held: false };
+        let check = |params: &[Value], slot: Option<&ConnectSlot>, board| {
+            validate_bundle(params, slot, CLIENT, board, || Ok(()), |_, _| Ok(()), persona_only).map(|_| ())
+        };
+        assert_eq!(check(&deriving, Some(&slot), held), Err(BundleError::RegistryNeedsRestart));
+        assert_eq!(BundleError::RegistryNeedsRestart.code(), -4);
+        assert_eq!(BundleError::RegistryNeedsRestart.message(), crate::persona_pack::REGISTRY_NEEDS_RESTART);
+        assert_eq!(check(&lookup_only, Some(&slot), held), Ok(()), "a press deriving nothing");
+        assert_eq!(check(&deriving, Some(&slot), full), Err(BundleError::StorageFull), "not held: storage full");
+        assert_eq!(check(&deriving, None, held), Err(BundleError::Unauthorised), "the slot checks come first");
+    }
 
     #[test]
     fn the_room_rows_refuse_when_the_press_would_not_fit() {
@@ -2325,7 +2363,7 @@ mod tests {
                 hex(&key)
             ))]
         };
-        let board = BundleBoard { has_tree: true, registry_free: 8 };
+        let board = BundleBoard { has_tree: true, registry_free: 8, registry_held: false };
         let table = table_of(5);
         let slot = &table[0];
         let table = table.as_slice();

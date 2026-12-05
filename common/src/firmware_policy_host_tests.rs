@@ -5424,8 +5424,17 @@ fn ending_b_with_a_blocked_key_says_restart_then_retry() {
         let blocked = personas::retry_needs_restart(&nvs, &additions);
         assert!(blocked, "{case}: pc1 is blocked");
         assert_eq!(restore_failure_screen(tables, end, blocked), Some(RestoreFailureScreen::RestartThenRetry), "{case}");
-        // A same-boot retry fails, as the screen says it would.
-        assert_ne!(personas::restore_with(&mut nvs, &additions, |_| Ok::<(), ()>(())), RegistryRestore::Applied(()), "{case}");
+        // A same-boot retry fails, as the screen says it would, and says so
+        // again: code 8, "Restart board / then retry".
+        let again = personas::restore_with(&mut nvs, &additions, |_| Ok::<(), ()>(()));
+        let again_end = end_of(&again).unwrap_or_else(|| panic!("{case}: a same-boot retry applied"));
+        assert_eq!(restore_answer(RestoreTables::NotRun, again_end).refusal, Some(ImportRefusal::StorageFailed), "{case}: code 8");
+        let blocked = personas::retry_needs_restart(&nvs, &additions);
+        assert_eq!(
+            restore_failure_screen(RestoreTables::NotRun, again_end, blocked),
+            Some(RestoreFailureScreen::RestartThenRetry),
+            "{case}: the retry's screen"
+        );
         // After the restart it clears.
         let _ = boot_tolerant(&mut nvs);
         assert!(!personas::retry_needs_restart(&nvs, &additions), "{case}: a restart unblocks");
@@ -5681,6 +5690,51 @@ fn a_load_that_misses_entries_holds_derives_until_a_restart() {
     assert!(personas::registry_held(&nvs));
     assert_eq!(personas::capacity_check(&nvs, Drop), Err(personas::REGISTRY_NEEDS_RESTART));
     nvs.backend.clear_faults();
+}
+
+/// Ending (a), code 8, with a key the retry must write blocked until a
+/// restart (#333 review, S4): a fresh pc1 over one NVS chunk failed before
+/// commit. "Storage error" sent the owner round the same refusal; the
+/// screen now says to restart, and after the restart the same backup
+/// restores. Unblocked, ending (a) still says "Storage error", and a
+/// same-boot retry succeeds.
+#[test]
+fn ending_a_with_a_blocked_key_says_restart_then_retry() {
+    use heartwood_common::backup::{restore_answer, restore_failure_screen, ImportRefusal, RestoreFailureScreen, RestoreTables};
+    // (additions, over one NVS chunk)
+    for (adding, blocks) in [(12usize, true), (2, false)] {
+        let why = format!("adding {adding}");
+        let (mut nvs, _engine, _) = three_saved_tables(1);
+        let held = seed_one_identity(&mut nvs, 16);
+        let additions = persona_additions(&vec![0; adding]);
+        let _ = boot_tolerant(&mut nvs);
+        let before = (chunks(&nvs), nvs.backend.get("pcnt"));
+        nvs.backend.fail_once(NvsOp::SetBlob, "pc1", FaultKind::WriteFailBeforeCommit);
+        let outcome = personas::restore_with(&mut nvs, &additions, |_| Ok::<(), ()>(()));
+        nvs.backend.clear_faults();
+        let end = end_of(&outcome).unwrap();
+        assert_eq!(end, RegistryEnd::UNCHANGED, "{why}");
+        assert_eq!((chunks(&nvs), nvs.backend.get("pcnt")), before, "{why}: code 8 changed flash");
+        let tables = RestoreTables::NotRun;
+        assert_eq!(restore_answer(tables, end).refusal, Some(ImportRefusal::StorageFailed), "{why}: code 8");
+        let blocked = personas::retry_needs_restart(&nvs, &additions);
+        assert_eq!(blocked, blocks, "{why}");
+        let screen = restore_failure_screen(tables, end, blocked);
+        if blocks {
+            assert_eq!(screen, Some(RestoreFailureScreen::RestartThenRetry), "{why}");
+            // A same-boot retry fails the same way, and shows the same.
+            let again = personas::restore_with(&mut nvs, &additions, |_| Ok::<(), ()>(()));
+            let again_end = end_of(&again).unwrap_or_else(|| panic!("{why}: a same-boot retry applied"));
+            assert_eq!(restore_answer(tables, again_end).refusal, Some(ImportRefusal::StorageFailed), "{why}: code 8");
+            let blocked = personas::retry_needs_restart(&nvs, &additions);
+            assert_eq!(restore_failure_screen(tables, again_end, blocked), Some(RestoreFailureScreen::RestartThenRetry), "{why}");
+            let _ = boot_tolerant(&mut nvs);
+            assert!(!personas::retry_needs_restart(&nvs, &additions), "{why}: a restart unblocks");
+        } else {
+            assert_eq!(screen, Some(RestoreFailureScreen::StorageError), "{why}");
+        }
+        retry_succeeds(&mut nvs, &held, &additions, &why);
+    }
 }
 
 /// What code 8 promises, stated precisely (reviewer's R2): every entry the

@@ -1394,17 +1394,19 @@ pub fn export_selection(entries: &[(u8, [u8; 32], bool)], loaded: &[u8]) -> Vec<
 /// The board's screen for a restore that failed after the hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestoreFailureScreen {
-    /// Code 8: the board is exactly as it was.
+    /// Code 8: the board is exactly as it was, and a retry of the same
+    /// backup can be tried now.
     StorageError,
     /// Code 9, ending (b): the count is back and the tables are back or
     /// never written, but entries this restore wrote stay past the count.
     /// They are exactly a prefix of what the same backup writes there, so
     /// retrying it clears them (firmware `personas::past_count_check`).
     RetryRestore,
-    /// Ending (b) when a key the retry must write cannot be written again
-    /// until a restart (a failed write over one NVS chunk blocks its key,
-    /// `nvs_budget::FailedWrites`): a retry before then fails, after it the
-    /// same retry clears the entries.
+    /// Ending (a) or (b) when a key the retry must write cannot be written
+    /// again until a restart (a failed write over one NVS chunk blocks its
+    /// key, `nvs_budget::FailedWrites`), or the registry is held: a retry
+    /// before then fails the same way, after it the same retry can succeed
+    /// (and, after (b), clears the entries). Code 8 or 9 stays on the wire.
     RestartThenRetry,
     /// Every other code 9: the count not back or unreadable, or tables
     /// that could not be put back.
@@ -1420,7 +1422,9 @@ pub fn restore_failure_screen(tables: RestoreTables, registry: RegistryEnd, retr
     let leftovers_only = registry == RegistryEnd { count: RegistryCount::Base, left_behind: true };
     match restore_answer(tables, registry).refusal {
         None => None,
-        Some(ImportRefusal::StorageFailed) => Some(RestoreFailureScreen::StorageError),
+        Some(ImportRefusal::StorageFailed) => {
+            Some(if retry_blocked { RestoreFailureScreen::RestartThenRetry } else { RestoreFailureScreen::StorageError })
+        }
         Some(_) if leftovers_only && matches!(tables, RestoreTables::NotRun | RestoreTables::RolledBack) => {
             Some(if retry_blocked { RestoreFailureScreen::RestartThenRetry } else { RestoreFailureScreen::RetryRestore })
         }
@@ -1946,7 +1950,7 @@ mod tests {
                         _ => ok(Some(R::StorageFault), false),
                     };
                     assert_eq!(got, want, "{tables:?} {count:?} left behind {left_behind}");
-                    // The screen: code 8, ending (b) (retry the same
+                    // The screen: code 8 or ending (b) (retry the same
                     // backup, after a restart when the retry's keys are
                     // blocked), or every other code 9.
                     use super::RestoreFailureScreen as S;
@@ -1954,6 +1958,7 @@ mod tests {
                         let screen = super::restore_failure_screen(tables, end(count, left_behind), blocked);
                         let want_screen = match (want.refusal, tables, count, left_behind) {
                             (None, ..) => None,
+                            (Some(R::StorageFailed), ..) if blocked => Some(S::RestartThenRetry),
                             (Some(R::StorageFailed), ..) => Some(S::StorageError),
                             (_, T::NotRun | T::RolledBack, C::Base, true) if blocked => Some(S::RestartThenRetry),
                             (_, T::NotRun | T::RolledBack, C::Base, true) => Some(S::RetryRestore),

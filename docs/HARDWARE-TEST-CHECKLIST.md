@@ -4715,9 +4715,15 @@ and `largest_block` before and after each transfer.
    (entries left past the count) is cleared the same way at once; one that
    shows "Restart board / then retry" (a key the retry writes failed over
    one NVS chunk this boot and is blocked until a restart) is cleared only
-   after a restart: retry first without one and expect code 8 (host-tested
-   only, `ending_b_with_a_blocked_key_says_restart_then_retry`; the bench
-   cannot aim that fault). Design 7.9 items 14 and 15; host tests `the_same_backup_retried_after_a_cut_restore_succeeds`
+   after a restart: retry first without one and expect code 8 and the
+   board showing "Restart board / then retry" again, not "Restore failed /
+   Storage error"; then restart and retry, and expect the restore. A code
+   8 that shows "Restart board / then retry" (ending (a) with such a key)
+   behaves the same way, and one that shows "Restore failed / Storage
+   error" can be retried at once (host-tested only,
+   `ending_b_with_a_blocked_key_says_restart_then_retry` and
+   `ending_a_with_a_blocked_key_says_restart_then_retry`; the bench cannot
+   aim that fault). Design 7.9 items 14 to 16; host tests `the_same_backup_retried_after_a_cut_restore_succeeds`
    and its neighbours in `firmware_policy_host_tests.rs`.
 10. A beta.45 board (or a board flashed with it): `info`, `export`,
     `import --in <file>` with a version 2 file. Expected: version 1 both

@@ -801,7 +801,8 @@ top of the chunked backup's contract (chunked design 13.6):
    past the count (the board shows "Retry the restore") it clears them at
    once, and where it shows "Restart board / then retry" (a key the retry
    writes is blocked this boot, 7.9 item 15) it clears them after a
-   restart;
+   restart; code 8 shows the same words when such a key is blocked (7.9
+   item 16), and the same file then restores after a restart;
    where the count stayed new the personas are already served and nothing
    is added; where the count could not be read the board refuses persona
    restores until it restarts (code 13 before the card, "Restart board /
@@ -1017,8 +1018,8 @@ top of the chunked backup's contract (chunked design 13.6):
     "Restore failed / Retry the restore" in place of "Storage fault / Use
     USB recovery", which named no procedure (`backup::restore_failure_screen`,
     host-tested over every end), or "Restart board / then retry" when a
-    key the retry writes is blocked until a restart (item 15); the other
-    code 9 endings keep it. Host tests: a blank
+    key the retry writes is blocked until a restart (item 15; since item
+    16, ending (a) too); the other code 9 endings keep it. Host tests: a blank
     board (no count, and `pcnt` = 0) cut after pc0 and after pc0 and pc1,
     five personas cut restoring 15 and fourteen restoring 17, each retried
     and loaded exactly; end state (b) retried; a different backup after a
@@ -1050,18 +1051,19 @@ top of the chunked backup's contract (chunked design 13.6):
       with both). A blocked key also dooms a same-boot retry after ending
       (a), which still answers code 8 after the hold; refusing such a
       restore before the card would turn code 8 into code 13 for hosts, so
-      it is left as it is.
+      it is left as it is, and since item 16 its screen says to restart.
     - *The restart hold now stops derives.* After an Unknown end, flash can
       hold the new total while RAM lacks the additions, and a derive of
       one stored it a second time; the board's own export then carried the
       key twice and its import refused it (code 1). `capacity_check`
-      refuses while the hold is set (`personas::REGISTRY_NEEDS_RESTART`,
-      "identity storage needs a restart: ..."), so every `add` path does:
+      refuses while the hold is set (`personas::REGISTRY_NEEDS_RESTART`;
+      words made cause-neutral in item 16), so every `add` path does:
       NIP-46 derives over relay and USB (`heartwood_derive`,
       `heartwood_derive_persona`, the bundle press, which forwards the
       words), and the post-request sweep in `transport.rs`;
       `registrations_that_fit` fits none, so a bundle's pre-card check
-      refuses it as storage full. A boot whose count read fails
+      refused it as storage full (the restart words since item 16). A boot
+      whose count read fails
       (`load_all`) now sets the same hold, since it loads nothing and the
       same duplicate would follow. Export carries each key once
       (`backup::export_selection`, one selection for the card, the header
@@ -1104,3 +1106,71 @@ top of the chunked backup's contract (chunked design 13.6):
     the audit's cases in `an_unreadable_count_never_places_a_write`; R2 in
     `code_8_keeps_every_entry_but_may_drop_an_empty_chunk`;
     `backup::an_export_carries_each_key_once`.
+16. **Follow-ups from the review of #333.**
+    - *A one-off read error at boot lowered the count* (pre-existing, #74's
+      reconcile). `reconcile_count` took any failed entry read for an
+      absent entry and wrote the lower count, so one failed `blob_len` of
+      pc0 under ten personas set `pcnt` to 0, the next `add` cut pc0 back to
+      its own entry, and the board held one persona of ten after a restart
+      (the reviewer's S6); lowered mid-chunk, the boot trim cut the chunk
+      with no add at all. It now reads each chunk once and lowers the count
+      only over what it read: a chunk NVS reports absent, or one that
+      decodes to fewer entries than the count claims there. A read that
+      fails is returned as an error and nothing is written; boot's
+      recovery loop (`main.rs`) tries again, with its hold-to-wipe offer as
+      before. A chunk that is read whole but does not decode, or reports a
+      length larger than any chunk, is read again: a second read that
+      decodes is used, and damage both reads see lowers the count to that
+      chunk's start, as #74 intended. Kept, not stricter, because the
+      alternative, refusing to boot past a damaged chunk, is #74's
+      deadlock: every scan and removal fails and the owner reaches the
+      wipe. Lowering over it loses nothing that was durable and writes
+      nothing to the chunk: its bytes stay for a raw-dump recovery, the
+      boot trim cuts nothing at a chunk boundary, `add` reads that chunk
+      and refuses, and a restore refuses it as data past the count.
+      Removal and rename of the personas before it work; derives fail, and
+      readable chunks after it stay out of service, until it is repaired
+      or erased, as before.
+    - *Ending (a) with a blocked key looped.* A fresh pc1 over one NVS
+      chunk that failed before commit answered code 8 with "Restore failed
+      / Storage error", and every same-boot retry passed the pre-card
+      check, took the card and failed the same way (the reviewer's S4).
+      `restore_failure_screen` now shows "Restart board / then retry" for
+      code 8 too when `retry_needs_restart` is true; the wire keeps code 8,
+      and an unblocked code 8 still shows "Storage error".
+    - *A key could still be stored twice* (pre-existing). An `add` whose
+      `pcnt` write lands but reports an error returns an error, so RAM is
+      not told and no hold is set, and a retried derive stored the key a
+      second time; `heartwood_remove_persona` then removed one copy and the
+      other loaded after a restart (S1). `add` now reads the registry under
+      the count on flash (at most four chunks) and answers a key already
+      there as stored, writing nothing; every caller then puts it in RAM,
+      as for a new one, so the derive returns the identity. `load_all` now
+      sets the restart hold on any read that fails after the count, the
+      layout probe or a chunk read (S2, S3), not only the count read, since
+      RAM then lacks personas flash holds. A derive at the cap of a key
+      already on flash but not in RAM is still refused as storage full by
+      the callers' own capacity check, which runs before `add`: no
+      duplicate, but no adoption either.
+    - *A held registry refused a bundle as storage full.* `BundleBoard`
+      gains `registry_held` (`personas::registry_held`: the hold set, or
+      the count unreadable), and a press that would register a name, the
+      only press `registrations_that_fit`'s 0 refuses, is answered with the
+      restart words (`BundleError::RegistryNeedsRestart`) at the storage
+      full row, code -4 as before. A bundle that derives nothing is not
+      affected, and the slot checks still come first. `capacity_check`
+      answers an unreadable count with the same words.
+    - *The restart words* no longer blame a restore, since the boot read
+      sets the hold too: `REGISTRY_NEEDS_RESTART` is "persona storage could
+      not be read; restart the board, then try again"
+      (`persona_pack::REGISTRY_NEEDS_RESTART`, shared by the firmware and
+      the bundle's refusal).
+    Host tests: S6, both read ops on pc0 under 10 and on pc1 under 26, in
+    `a_one_off_read_error_never_lowers_the_count`; a one-off corrupt read
+    and a one-off absurd length, then damage read twice, in
+    `reconcile_lowers_the_count_only_over_damage_read_twice`; S1 in
+    `a_count_written_with_an_error_never_stores_a_key_twice`; S2 and S3 in
+    `a_load_that_misses_entries_holds_derives_until_a_restart`; S4 and the
+    unblocked code 8 in `ending_a_with_a_blocked_key_says_restart_then_retry`;
+    the code 8 and code 9 screens over every end with both values of
+    `retry_blocked` in `backup::a_restore_answer_follows_what_is_on_flash`.

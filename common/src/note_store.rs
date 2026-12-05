@@ -45,9 +45,11 @@ pub const ID_LEN: usize = 8;
 pub const MAX_NOTES: usize = 16;
 pub const MAX_LABEL_LEN: usize = 32;
 pub const MAX_HOST_LEN: usize = 64;
-/// LUD-25 offline-verification signature, hex. A recoverable signature is 65
-/// bytes = 130 hex chars; allow a little slack for format drift upstream.
-pub const MAX_SIG_LEN: usize = 132;
+/// Timed certificate: 111 data characters for 69 bytes, a 24-character HRP
+/// for the largest u64 millisatoshi amount in pico-bitcoin, and 7 framing
+/// characters (separator and checksum). The record uses a u8 length.
+pub const MAX_SIG_LEN: usize = 142;
+const MAX_HEX_SIG_LEN: usize = 132;
 pub const MAX_PARENTS: usize = 16;
 /// Cap on notes that arrived by Nostr gift wrap from a sender the owner has
 /// NOT trusted, and have not yet been rotated by a wallet. A letterbox, not
@@ -503,9 +505,9 @@ fn is_lower_hex_or_empty(s: &str) -> bool {
 /// lowercase `cs1` (Part 2). Checked, not interpreted: the wallet verifies it.
 fn valid_sig(s: &str) -> bool {
     s.len() <= MAX_SIG_LEN
-        && (is_lower_hex_or_empty(s)
+        && ((s.len() <= MAX_HEX_SIG_LEN && is_lower_hex_or_empty(s))
             || (!s.bytes().any(|b| b.is_ascii_uppercase())
-                && crate::encoding::decode_cs1(s).is_some()))
+                && crate::encoding::is_cs1(s)))
 }
 
 /// `sha256(secret)` as lowercase hex — the `h` a wallet registers with the
@@ -1747,15 +1749,21 @@ mod tests {
     #[test]
     fn a_certificate_is_hex_or_a_lowercase_cs1() {
         let mut note = sample_note();
-        for good in ["", "ab01", CS1] {
+        let longest_hrp = format!("cs{}p", u128::from(u64::MAX) * 10);
+        let max_length_cs1 =
+            bech32::encode::<bech32::Bech32m>(bech32::Hrp::parse(&longest_hrp).unwrap(), &[0; 69]).unwrap();
+        assert_eq!(max_length_cs1.len(), MAX_SIG_LEN);
+        for good in ["", "ab01", CS1, crate::encoding::TIMED_CS1_VECTOR, &max_length_cs1] {
             note.sig = good.to_string();
-            assert!(encode_note(&note).is_ok(), "{good}");
+            let blob = encode_note(&note).unwrap();
+            assert_eq!(decode_note(&blob).unwrap().sig, good);
         }
         for bad in [
             CS1.to_uppercase(),
             format!("{}q", &CS1[..CS1.len() - 1]), // checksum broken
             "cs1notreally".to_string(),
             "AB01".to_string(),
+            "a".repeat(MAX_HEX_SIG_LEN + 1),
         ] {
             note.sig = bad.clone();
             assert!(encode_note(&note).is_err(), "{bad}");

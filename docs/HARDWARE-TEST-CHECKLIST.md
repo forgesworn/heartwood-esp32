@@ -3500,6 +3500,14 @@ proof card, both PUT signatures are accepted, and declining the card sends
 no mutation. A signer that ignores the format should get a firmware update
 message in Notecase before it sends the address mutation.
 
+Pay the test name through the fake Lightning backend and check the key note
+has a timed `cs1`. Accept its RECEIVE card and check the note lists with its
+certificate intact. Pay again and scan from Notecase before the second wrap
+reaches the signer. The scan should claim the second note with its certificate
+intact. Export a key note and redeem it at the test mint. Use a separate
+signer or restore a backup taken before this test when downgrading to firmware
+that only reads legacy certificates.
+
 **Run 2026-11-05, on the owner's live T-Display, not the bench V4.** CI's
 `app-tdisplay` artifact from `01e2b5f`, app-only at 0x10000 (partitions-4mb:
 factory 0x10000, 3 MB) after a full 4 MB read-back kept as the rollback; the

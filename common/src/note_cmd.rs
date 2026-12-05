@@ -3424,7 +3424,8 @@ mod tests {
         let mut h = Harness::new();
         let key = share_key(0, 12);
         let cp1 = crate::encoding::encode_cp1(&key.pubkey);
-        let res = h.run(&claim(Some(&key.pubkey), 12, ""));
+        let certificate = crate::encoding::TIMED_CS1_VECTOR;
+        let res = h.run(&claim(Some(&key.pubkey), 12, &format!(r#","c":"{certificate}""#)));
         assert_eq!(res["ok"], true, "{res}");
         assert_eq!((res["created"].clone(), res["p"].clone()), (json!(true), json!(cp1)));
         let id = res["id"].as_str().unwrap().to_string();
@@ -3435,6 +3436,7 @@ mod tests {
         let note = &listed["notes"][0];
         assert_eq!((note["p"].clone(), note["index"].clone()), (json!(cp1), json!(12)));
         assert_eq!(note["state"], "confirmed");
+        assert_eq!(note["sig"], certificate);
         assert!(note.get("from").is_none());
 
         let res = h.run(&format!(r#"{{"cmd":"export_secret","id":"{id}"}}"#));

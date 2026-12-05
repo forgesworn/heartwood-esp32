@@ -875,16 +875,18 @@ impl SigningBackend for SerialBackend {
         let mut port = self.acquire()?;
         let mut exchange = PortExchange { backend: self, port: &mut port };
         let board = super::backup_stream::board_backup(&mut exchange)?;
-        let outcome = super::backup_stream::import(&mut exchange, payload, board)?;
+        let result = super::backup_stream::import(&mut exchange, payload, board);
         // Restored personas are new signing keys: read the list again so
         // the relay loop subscribes to them, but only when personas went to
         // the board and one of them is not a key it already listed (not
         // `without_personas`, not an older board, not a restore that added
         // nothing): a timed-out read poisons the session, so it is not
-        // spent where nothing can have changed. The restore is done
-        // whatever this does, so a failure is logged, never answered as one.
+        // spent where nothing can have changed. A code 9 refusal after
+        // personas went is read for too: the board may serve them
+        // (`reread_identities`). The restore is done whatever this does,
+        // so a failure is logged, never answered as one.
         let known = self.listed.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        if super::backup_stream::restore_may_add_keys(payload, outcome, &known) {
+        if super::backup_stream::reread_identities(payload, board, &result, &known) {
             match super::backup_stream::signing_pubkeys(&mut exchange) {
                 Ok(keys) => {
                     *self.listed.lock().unwrap_or_else(|p| p.into_inner()) = keys.clone();
@@ -893,6 +895,7 @@ impl SigningBackend for SerialBackend {
                 Err(e) => log::warn!("identity list not re-read after the restore: {e}; restart heartwoodd to serve new personas"),
             }
         }
+        let outcome = result?;
         Ok(super::BackupImportReport { personas_left_out: outcome.personas_left_out })
     }
 

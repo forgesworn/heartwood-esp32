@@ -1240,8 +1240,11 @@ pub enum ImportRefusal {
     /// Writing the pairings failed (in practice: storage full) and the board
     /// is back exactly as it was.
     StorageFailed = 8,
-    /// Writing failed and putting the old pairings (or the persona
-    /// registry's count) back could not be verified either.
+    /// Writing failed and the board is not exactly as it was: putting the
+    /// old pairings or the persona registry's count back could not be
+    /// verified, or the count is back but restored entries stayed on flash
+    /// past it (`restore_answer`; later persona restores are then refused
+    /// code 13 until ordinary adds grow over them).
     StorageFault = 9,
     /// A streamed restore (frames 0x6B to 0x6E) did not arrive whole: the
     /// records, bytes or SHA-256 differ from what BEGIN declared, or COMMIT
@@ -1270,6 +1273,95 @@ impl ImportRefusal {
     pub fn response(self) -> [u8; 2] {
         [0x00, self as u8]
     }
+}
+
+/// How the pairing tables ended in a restore's hold (firmware
+/// `restore_staged`, from `PolicyEngine::apply_backup_restore`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreTables {
+    /// Saved, or none to write.
+    Applied,
+    /// Never run: the persona registry failed before its commit.
+    NotRun,
+    /// A save failed and every table is back, verified.
+    RolledBack,
+    /// A save failed and the tables' rollback could not be verified.
+    Unverified,
+}
+
+/// The persona registry count as read back from flash after a restore's
+/// registry write and any rollback (firmware `personas::restore_with`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistryCount {
+    /// The count before the restore. On a board that had no `pcnt`, that
+    /// is `pcnt` absent or `pcnt` = 0 (which reads the same): a restore
+    /// writes 0 first there, and its rollback leaves that 0.
+    Base,
+    /// The count with every addition: the registry is new.
+    Total,
+    /// Neither, or unreadable. Flash may hold the new total, which the
+    /// board does not serve, so persona restores wait for a restart
+    /// ([`RegistryEnd::wait_for_restart`]).
+    Unknown,
+}
+
+/// What a restore left in the persona registry, read from flash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegistryEnd {
+    pub count: RegistryCount,
+    /// Entries this restore wrote that a failed rollback left in a chunk
+    /// wholly past the count. Never loaded, but until ordinary adds grow
+    /// over them every later persona restore is refused code 13.
+    pub left_behind: bool,
+}
+
+impl RegistryEnd {
+    /// Nothing written, or everything undone.
+    pub const UNCHANGED: RegistryEnd = RegistryEnd { count: RegistryCount::Base, left_behind: false };
+    /// Every addition committed.
+    pub const NEW: RegistryEnd = RegistryEnd { count: RegistryCount::Total, left_behind: false };
+
+    /// The registry is as it was before the restore, chunks included.
+    pub fn unchanged(&self) -> bool {
+        *self == Self::UNCHANGED
+    }
+
+    /// Whether persona restores must wait for a restart (firmware
+    /// `personas::RESTORE_RESTART_FIRST`, code 13 before the card): the
+    /// count could not be read as base or total, so flash may hold the
+    /// additions under a count RAM does not serve, and a retry would plan
+    /// and write them again. A restore without personas is not held.
+    pub fn wait_for_restart(&self) -> bool {
+        self.count == RegistryCount::Unknown
+    }
+}
+
+/// A restore's answer and whether the restored personas are served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoreAnswer {
+    /// `None`: restored. Code 8 only when the board is exactly as it was
+    /// (tables back or never written, the count back, nothing left past
+    /// it); every other failure is code 9, whose words do not claim
+    /// nothing changed.
+    pub refusal: Option<ImportRefusal>,
+    /// Join the additions to `loaded_personas`: exactly when the count on
+    /// flash is the new total, whatever the outcome (a count that could not
+    /// be put back serves what flash holds, so a retry before a reboot
+    /// cannot add them twice).
+    pub registry_new: bool,
+}
+
+/// The answer to a restore's hold, from how its tables ended and what the
+/// registry holds on flash afterwards. Pure: the firmware glue only reads
+/// the flash and draws the screen.
+pub fn restore_answer(tables: RestoreTables, registry: RegistryEnd) -> RestoreAnswer {
+    let registry_new = registry.count == RegistryCount::Total;
+    let refusal = match tables {
+        RestoreTables::Applied if registry_new => None,
+        RestoreTables::NotRun | RestoreTables::RolledBack if registry.unchanged() => Some(ImportRefusal::StorageFailed),
+        _ => Some(ImportRefusal::StorageFault),
+    };
+    RestoreAnswer { refusal, registry_new }
 }
 
 /// A restore as the board holds it between receiving it and the hold, from
@@ -1744,6 +1836,35 @@ pub(crate) fn lenient_count<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u3
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_restore_answer_follows_what_is_on_flash() {
+        use super::{restore_answer, ImportRefusal as R, RegistryCount as C, RegistryEnd, RestoreTables as T};
+        let end = |count, left_behind| RegistryEnd { count, left_behind };
+        let ok = |refusal: Option<R>, registry_new| super::RestoreAnswer { refusal, registry_new };
+        for tables in [T::Applied, T::NotRun, T::RolledBack, T::Unverified] {
+            for count in [C::Base, C::Total, C::Unknown] {
+                for left_behind in [false, true] {
+                    let got = restore_answer(tables, end(count, left_behind));
+                    let want = match (tables, count, left_behind) {
+                        // Restored.
+                        (T::Applied, C::Total, _) => ok(None, true),
+                        // (a) exactly as before: code 8.
+                        (T::NotRun | T::RolledBack, C::Base, false) => ok(Some(R::StorageFailed), false),
+                        // (c) the count stayed new: code 9, and the
+                        // personas flash holds are served.
+                        (_, C::Total, _) => ok(Some(R::StorageFault), true),
+                        // (b) leftovers past a count that is back, a count
+                        // that is neither, tables not verified, or a
+                        // committed registry with tables that claim to be
+                        // saved but no new count: code 9, nothing served.
+                        _ => ok(Some(R::StorageFault), false),
+                    };
+                    assert_eq!(got, want, "{tables:?} {count:?} left behind {left_behind}");
+                }
+            }
+        }
+    }
+
     /// The fixture `scripts/lib/backup-stream.test.mjs` also reads, so the
     /// JS reader (which Sapwood copies) and this one cannot drift.
     #[test]

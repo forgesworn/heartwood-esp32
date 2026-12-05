@@ -781,6 +781,7 @@ fn restore_staged(
     // (`verify_staged_personas`), so no answer depends on it without a
     // press. Nothing is written either way.
     let room = usize::from(crate::personas::MAX_PERSONAS.saturating_sub(crate::personas::read_count(nvs)));
+    let mut restart_first = false;
     let checked = plan
         .plan_personas(|key| crate::personas::contains_pubkey(loaded_personas, key), room)
         .and_then(|()| {
@@ -788,6 +789,7 @@ fn restore_staged(
             let floor = if writes_tables { plan.largest_table_record() } else { 0 };
             crate::personas::restore_room(nvs, &plan.additions, floor).map_err(|e| {
                 log::warn!("Backup import: the registry cannot take the personas: {e}");
+                restart_first = e == crate::personas::RESTORE_RESTART_FIRST;
                 ImportRefusal::PersonaRoom
             })
         })
@@ -796,6 +798,13 @@ fn restore_staged(
         .and_then(|()| loaded_personas.try_reserve(plan.additions.len()).map_err(|_| ImportRefusal::LowMemory));
     if let Err(code) = checked {
         log::warn!("Backup import refused before the card: {code:?}");
+        if restart_first {
+            // Code 13's words cannot say it, so the board does: an earlier
+            // restore's count could not be read back, and only a restart
+            // settles what the registry holds. Pairings alone still restore.
+            crate::oled::show_error(display, "Restart board\nthen restore");
+            esp_idf_hal::delay::FreeRtos::delay_ms(2500);
+        }
         protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &code.response());
         return;
     }
@@ -853,18 +862,24 @@ fn restore_staged(
                 failed => Err(failed),
             }
         });
-        // `verified`: the board is as it was before the hold. A double fault
-        // (the tables' rollback failed too) keeps the registry new on flash
-        // (`personas::TableRollback`), so it is served now as well.
-        let (failed, registry_new) = match outcome {
-            crate::personas::RegistryRestore::Applied(()) => (None, true),
-            crate::personas::RegistryRestore::RegistryFailed { clean } => (Some(clean), false),
-            crate::personas::RegistryRestore::ThenFailed { value: BackupApply::StorageFault, .. } => (Some(false), true),
-            crate::personas::RegistryRestore::ThenFailed { value, clean } => {
-                (Some(value == BackupApply::StorageFailed && clean), false)
-            }
+        // The answer and whether the additions are served come from what
+        // flash holds after the attempt (`backup::restore_answer`, pure and
+        // host-tested): code 8 only when the board is exactly as it was,
+        // and the personas served exactly when the count on flash is new.
+        use heartwood_common::backup::{RegistryEnd, RestoreTables};
+        let (tables, registry) = match outcome {
+            crate::personas::RegistryRestore::Applied(()) => (RestoreTables::Applied, RegistryEnd::NEW),
+            crate::personas::RegistryRestore::RegistryFailed { end } => (RestoreTables::NotRun, end),
+            crate::personas::RegistryRestore::ThenFailed { value, end } => (
+                match value {
+                    BackupApply::StorageFault => RestoreTables::Unverified,
+                    _ => RestoreTables::RolledBack,
+                },
+                end,
+            ),
         };
-        if registry_new {
+        let answer = heartwood_common::backup::restore_answer(tables, registry);
+        if answer.registry_new {
             // Served from now on: into RAM only once flash holds them, so
             // the relay loop's next re-subscribe adds them to its `#p` filter.
             // The places were reserved before the card.
@@ -876,11 +891,11 @@ fn restore_staged(
                 pubkey: p.pubkey,
             }));
         }
-        if let Some(verified) = failed {
+        if let Some(code) = answer.refusal {
+            let verified = code == ImportRefusal::StorageFailed;
             crate::oled::show_error(display, if verified { "Restore failed\nStorage error" } else { "Storage fault\nUse USB recovery" });
             // Long enough to read: it flashed past before Sapwood repainted.
             esp_idf_hal::delay::FreeRtos::delay_ms(2500);
-            let code = if verified { ImportRefusal::StorageFailed } else { ImportRefusal::StorageFault };
             protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &code.response());
             return;
         }

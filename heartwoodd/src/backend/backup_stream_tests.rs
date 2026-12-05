@@ -677,3 +677,30 @@ fn a_restore_of_personas_alone_is_a_restore() {
     import(&mut b, &backup, board).unwrap();
     assert_eq!(b.registry[0].len(), 2);
 }
+
+/// Code 9 after personas went to the board may leave them served (the count
+/// could not be put back), so the identity list is read again then too; no
+/// other refusal, nor code 9 without personas sent, nor one whose keys were
+/// all listed, spends the read (#331 review).
+#[test]
+fn a_storage_fault_after_personas_reads_the_identities_again() {
+    let backup = export_from(&mut Board::current(&[3, 2], &[4, 2])).unwrap();
+    let mut b = Board::current(&[0, 0], &[0, 0]);
+    let board = board_backup(&mut b).unwrap();
+    let refused = |code: ImportRefusal| Err(BackendError::Refused(import_refusal_words(code as u8)));
+    assert!(reread_identities(&backup, board, &refused(ImportRefusal::StorageFault), &[]), "code 9 with personas sent");
+    for code in [ImportRefusal::StorageFailed, ImportRefusal::PersonaRoom, ImportRefusal::PersonaMismatch, ImportRefusal::Declined] {
+        assert!(!reread_identities(&backup, board, &refused(code), &[]), "{code:?}");
+    }
+    assert!(!reread_identities(&backup, board, &Err(BackendError::UserCancelled), &[]));
+    let older = BoardBackup { streams: true, personas: false };
+    assert!(!reread_identities(&backup, older, &refused(ImportRefusal::StorageFault), &[]), "no personas went");
+    let (bare, _) = backup.without_personas();
+    assert!(!reread_identities(&bare, board, &refused(ImportRefusal::StorageFault), &[]), "a bare file");
+    let every: Vec<[u8; 32]> = Board::current(&[3, 2], &[4, 2]).registry.iter().flatten().map(|p| p.pubkey).collect();
+    assert!(!reread_identities(&backup, board, &refused(ImportRefusal::StorageFault), &every), "every key listed");
+    // A success still follows `restore_may_add_keys`.
+    let sent = Ok(ImportOutcome { personas_left_out: 0, personas_sent: 6 });
+    assert!(reread_identities(&backup, board, &sent, &[]));
+    assert!(!reread_identities(&backup, board, &sent, &every));
+}

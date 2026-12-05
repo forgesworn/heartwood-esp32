@@ -501,39 +501,75 @@ fn restore_base(nvs: &EspNvs<NvsDefault>) -> Result<(u8, bool), &'static str> {
 /// Refusal when the registry holds data a restore would start afresh.
 pub const RESTORE_NEEDS_REPAIR: &str = "the persona registry holds entries past its count and needs repair first";
 
-/// Whether any chunk wholly past `base` (the count, or 0 with no `pcnt`)
-/// holds data: at least one entry, or bytes that do not decode
-/// ([`chunk_holds_data`]). A restore starts such a chunk afresh without
-/// reading it, so one that holds data is refused: it may be personas made
-/// the ordinary way under a count that an erase-first rewrite lost or
-/// `reconcile_count` lowered over a damaged chunk, and the bytes are kept
-/// for a raw-dump recovery. Reads only the chunks past the count and
-/// derives nothing. (Leftovers look the same and are refused too, until an
-/// ordinary `add` grows the count over them: a cut restore's, a cut `add`'s
-/// at a chunk boundary (count 16, cut after it wrote pc1 and before
-/// `pcnt`, one entry past the count), or a rollback's clear that failed.)
-fn data_past_count(nvs: &EspNvs<NvsDefault>, base: u8) -> Result<bool, &'static str> {
-    let first_fresh = chunk_index(base) + u8::from(chunk_offset(base) > 0);
-    for chunk in first_fresh..heartwood_common::persona_pack::MAX_CHUNKS {
-        if chunk_holds_data(nvs, chunk) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+/// The entries each chunk wholly past the count held when a restore began
+/// (0 for one absent or empty), by chunk. RAM only, for that restore's
+/// rollback and its report: no NVS key records it.
+type PriorPast = [u8; heartwood_common::persona_pack::MAX_CHUNKS as usize];
+
+/// The first chunk wholly past `base` entries.
+fn first_past(base: u8) -> u8 {
+    chunk_index(base) + u8::from(chunk_offset(base) > 0)
 }
 
-/// Whether a chunk holds at least one entry. An absent chunk, or one that
-/// decodes to none, does not: an ordinary removal to a chunk boundary
-/// (`resume_pending_removal`'s truncate, 17 to 16, or the only persona 1 to
-/// 0) leaves the chunk as an empty blob, and starting that afresh loses
-/// nothing. A chunk that cannot be read or does not decode counts as data,
-/// so whatever it was is kept.
-fn chunk_holds_data(nvs: &EspNvs<NvsDefault>, chunk: u8) -> bool {
-    match read_blob_bounded(nvs, &chunk_key(chunk), MAX_CHUNK_LEN) {
-        Ok(None) => false,
-        Ok(Some(bytes)) => decode_chunk(&bytes).is_none_or(|entries| !entries.is_empty()),
-        Err(_) => true,
+/// The check on the chunks wholly past the count (`base`, or 0 with no
+/// `pcnt`) that a restore of `additions` runs before the card and again at
+/// the hold, reading only those chunks and deriving nothing. The batch
+/// starts such a chunk afresh without reading it, so one that holds entries
+/// is refused ([`RESTORE_NEEDS_REPAIR`]) unless its entries are exactly a
+/// prefix of what this batch writes there
+/// (`persona_pack::retry_rewrites_identically` over
+/// `persona_pack::fresh_batch_chunk`, the layout the writer follows, and
+/// [`packed`], the entries it writes): then the write rewrites them
+/// identically and adds to them, and nothing is lost. That is what a retry
+/// of the same backup finds after a power cut part-way through its first
+/// try, or after a rollback whose clear failed; a lost count over chunks
+/// that hold exactly what the backup writes passes too, and is repaired.
+/// Anything else is refused: entries that differ or go beyond the batch (a
+/// different backup, personas newer than it, a cut `add` at a chunk
+/// boundary, count 16 with one entry in pc1, unless the batch writes that
+/// very entry there), entries in a chunk the batch does not start afresh
+/// (past its last), and a chunk that cannot be read or decoded. They may be
+/// personas made the ordinary way under a count that an erase-first rewrite
+/// lost or `reconcile_count` lowered, kept for a raw-dump recovery. An
+/// empty chunk, which a removal to a chunk boundary leaves, is not data.
+/// `Ok` carries what each chunk held ([`PriorPast`]).
+fn past_count_check(
+    nvs: &EspNvs<NvsDefault>,
+    base: u8,
+    additions: &[(u8, heartwood_common::backup::StagedPersona)],
+) -> Result<PriorPast, &'static str> {
+    let mut prior = [0u8; heartwood_common::persona_pack::MAX_CHUNKS as usize];
+    for chunk in first_past(base)..heartwood_common::persona_pack::MAX_CHUNKS {
+        let stored = match read_blob_bounded(nvs, &chunk_key(chunk), MAX_CHUNK_LEN) {
+            Ok(None) => continue,
+            Ok(Some(bytes)) => decode_chunk(&bytes).ok_or(RESTORE_NEEDS_REPAIR)?,
+            Err(_) => return Err(RESTORE_NEEDS_REPAIR),
+        };
+        if stored.is_empty() {
+            continue;
+        }
+        let fresh = heartwood_common::persona_pack::fresh_batch_chunk(base, additions.len(), chunk)
+            .ok_or(RESTORE_NEEDS_REPAIR)?;
+        let planned: Vec<PackedPersona> = additions[fresh.additions].iter().map(|(slot, p)| packed(*slot, p)).collect();
+        if !heartwood_common::persona_pack::retry_rewrites_identically(&stored, &planned) {
+            return Err(RESTORE_NEEDS_REPAIR);
+        }
+        prior[usize::from(chunk)] = u8::try_from(stored.len()).unwrap_or(u8::MAX);
     }
+    Ok(prior)
+}
+
+/// Whether a chunk wholly past `base` holds more entries than it did before
+/// the restore (`prior`), or cannot be read or decoded: what a rollback
+/// failed to clear. With `prior` all zero, any entry past the count.
+fn entries_beyond(nvs: &EspNvs<NvsDefault>, base: u8, prior: &PriorPast) -> bool {
+    (first_past(base)..heartwood_common::persona_pack::MAX_CHUNKS).any(|chunk| {
+        match read_blob_bounded(nvs, &chunk_key(chunk), MAX_CHUNK_LEN) {
+            Ok(None) => false,
+            Ok(Some(bytes)) => decode_chunk(&bytes).is_none_or(|entries| entries.len() > usize::from(prior[usize::from(chunk)])),
+            Err(_) => true,
+        }
+    })
 }
 
 fn packed(master_slot: u8, p: &heartwood_common::backup::StagedPersona) -> PackedPersona {
@@ -546,18 +582,18 @@ fn packed(master_slot: u8, p: &heartwood_common::backup::StagedPersona) -> Packe
     }
 }
 
-/// The chunks a restore's batch writes, one at a time, from the chunk its
-/// first addition lands in: each with the entries it will hold (what is
-/// stored before the base, then the additions). A chunk the batch starts
-/// afresh is not read, so a stray left by an earlier cut is never in the way.
+/// The chunks a restore's batch writes, one at a time, in the layout of
+/// `persona_pack::batch_layout` (the one [`past_count_check`] follows): each
+/// with the entries it will hold, those stored below the base kept, then
+/// the additions. A chunk the batch starts afresh is not read; the check
+/// before it has made sure that loses nothing.
 struct BatchCursor {
-    next: usize,
-    at: u8,
+    layout: heartwood_common::persona_pack::BatchLayout,
 }
 
 impl BatchCursor {
-    fn new(base: u8) -> Self {
-        BatchCursor { next: 0, at: base }
+    fn new(base: u8, additions: &[(u8, heartwood_common::backup::StagedPersona)]) -> Self {
+        BatchCursor { layout: heartwood_common::persona_pack::batch_layout(base, additions.len()) }
     }
 
     fn next_chunk(
@@ -565,25 +601,18 @@ impl BatchCursor {
         nvs: &EspNvs<NvsDefault>,
         additions: &[(u8, heartwood_common::backup::StagedPersona)],
     ) -> Result<Option<(u8, Vec<PackedPersona>)>, &'static str> {
-        if self.next >= additions.len() {
+        let Some(batch) = self.layout.next() else {
             return Ok(None);
-        }
-        let chunk = chunk_index(self.at);
-        let kept = chunk_offset(self.at);
-        let mut entries = if kept == 0 { Vec::new() } else { read_chunk(nvs, chunk)? };
+        };
+        let mut entries = if batch.kept == 0 { Vec::new() } else { read_chunk(nvs, batch.chunk)? };
         // Entries past the count are leftovers of a cut (`trim_past_count`);
         // fewer than the count is a registry `reconcile_count` would shrink.
-        if entries.len() < kept {
+        if entries.len() < batch.kept {
             return Err("persona chunk shorter than its count");
         }
-        entries.truncate(kept);
-        while entries.len() < CHUNK_CAPACITY && self.next < additions.len() {
-            let (slot, p) = &additions[self.next];
-            entries.push(packed(*slot, p));
-            self.next += 1;
-            self.at += 1;
-        }
-        Ok(Some((chunk, entries)))
+        entries.truncate(batch.kept);
+        entries.extend(additions[batch.additions].iter().map(|(slot, p)| packed(*slot, p)));
+        Ok(Some((batch.chunk, entries)))
     }
 }
 
@@ -593,8 +622,9 @@ impl BatchCursor {
 /// `pcnt`) passes the growth gate in turn with the hot-blob floor raised to
 /// `table_floor`, the largest pairing record the restore writes next, so the
 /// personas cannot take the room its tables need (`nvs::growth_run_over`).
-/// Avatars are not counted as room. A registry holding data past its count
-/// ([`data_past_count`]) is refused too ([`RESTORE_NEEDS_REPAIR`]). Read-only.
+/// Avatars are not counted as room. A registry holding entries past its
+/// count that this batch would not rewrite identically
+/// ([`past_count_check`]) is refused too ([`RESTORE_NEEDS_REPAIR`]). Read-only.
 /// `Err` is a refusal before the card (code 13).
 pub fn restore_room(
     nvs: &EspNvs<NvsDefault>,
@@ -608,9 +638,7 @@ pub fn restore_room(
         return Err(RESTORE_RESTART_FIRST);
     }
     let (base, had_count) = restore_base(nvs)?;
-    if data_past_count(nvs, base)? {
-        return Err(RESTORE_NEEDS_REPAIR);
-    }
+    past_count_check(nvs, base, additions)?;
     if usize::from(base) + additions.len() > usize::from(MAX_PERSONAS) {
         return Err(RESTORE_TOO_MANY);
     }
@@ -621,7 +649,7 @@ pub fn restore_room(
     if !had_count {
         steps.push((count_len, 1));
     }
-    let mut cursor = BatchCursor::new(base);
+    let mut cursor = BatchCursor::new(base, additions);
     while let Some((chunk, entries)) = cursor.next_chunk(nvs, additions)? {
         let new_len = encode_chunk(&entries)?.len();
         let old_len = nvs.blob_len(&chunk_key(chunk)).map_err(|_| "failed to inspect persona state")?;
@@ -713,30 +741,31 @@ pub fn restore_with<T, E: TableRollback>(
         log::error!("persona restore: {RESTORE_RESTART_FIRST}; nothing written");
         return RegistryRestore::RegistryFailed { end: RegistryEnd::UNCHANGED };
     }
-    // Every chunk the cursor starts afresh is empty before the restore
-    // (refused before the card otherwise, `restore_room`), so a rollback's
-    // `clear_restored` only ever removes chunks this restore created.
-    match data_past_count(nvs, base) {
-        Ok(false) => {}
-        Ok(true) | Err(_) => {
-            log::error!("persona restore: {RESTORE_NEEDS_REPAIR}; nothing written");
+    // Every chunk the cursor starts afresh holds nothing, or exactly a
+    // prefix of what it writes there (refused before the card otherwise,
+    // `restore_room`); `prior` records how much, so a rollback puts each
+    // back as it was rather than removing it.
+    let prior = match past_count_check(nvs, base, additions) {
+        Ok(prior) => prior,
+        Err(e) => {
+            log::error!("persona restore: {e}; nothing written");
             return RegistryRestore::RegistryFailed { end: RegistryEnd::UNCHANGED };
         }
-    }
+    };
     if !had_count {
         // A count of 0 reads as no count everywhere, so this changes nothing
         // the board serves, and a cut on either side of it is clean.
         if let Err(e) = write_count_in_place(nvs, 0) {
             log::error!("persona restore: count write failed: {e}");
-            put_count_back(nvs, base, None, had_count);
-            return RegistryRestore::RegistryFailed { end: registry_end(nvs, base, total) };
+            put_count_back(nvs, base, None, had_count, &prior);
+            return RegistryRestore::RegistryFailed { end: registry_end(nvs, base, total, &prior) };
         }
     }
     // The last chunk known to hold what this restore wrote: a rollback
     // clears up to it and never further, so a chunk it did not reach keeps
     // what it held.
     let mut wrote = None;
-    let mut cursor = BatchCursor::new(base);
+    let mut cursor = BatchCursor::new(base, additions);
     loop {
         let written = match cursor.next_chunk(nvs, additions) {
             Ok(Some((chunk, entries))) => {
@@ -751,25 +780,25 @@ pub fn restore_with<T, E: TableRollback>(
         };
         if let Err(e) = written {
             log::error!("persona restore: chunk write failed: {e}");
-            put_count_back(nvs, base, wrote, had_count);
-            return RegistryRestore::RegistryFailed { end: registry_end(nvs, base, total) };
+            put_count_back(nvs, base, wrote, had_count, &prior);
+            return RegistryRestore::RegistryFailed { end: registry_end(nvs, base, total, &prior) };
         }
     }
     if let Err(e) = write_count_in_place(nvs, total) {
         log::error!("persona restore: count write failed: {e}");
-        put_count_back(nvs, base, wrote, had_count);
-        return RegistryRestore::RegistryFailed { end: registry_end(nvs, base, total) };
+        put_count_back(nvs, base, wrote, had_count, &prior);
+        return RegistryRestore::RegistryFailed { end: registry_end(nvs, base, total, &prior) };
     }
     log::info!("persona restore: registered {} persona(s) after entry {base}", additions.len());
     match then(nvs) {
         Ok(value) => RegistryRestore::Applied(value),
         Err(value) => {
             if value.rolled_back() {
-                put_count_back(nvs, base, wrote, had_count);
+                put_count_back(nvs, base, wrote, had_count, &prior);
             } else {
                 log::error!("persona restore: the tables could not be put back; the restored personas stay registered");
             }
-            RegistryRestore::ThenFailed { value, end: registry_end(nvs, base, total) }
+            RegistryRestore::ThenFailed { value, end: registry_end(nvs, base, total, &prior) }
         }
     }
 }
@@ -780,7 +809,7 @@ pub fn restore_with<T, E: TableRollback>(
 /// ([`clear_restored`]). With the count not back, nothing is cleared: those
 /// chunks may be what the count serves. What it achieved is read back from
 /// flash afterwards ([`registry_end`]), not reported from here.
-fn put_count_back(nvs: &mut EspNvs<NvsDefault>, base: u8, wrote: Option<u8>, had_count: bool) {
+fn put_count_back(nvs: &mut EspNvs<NvsDefault>, base: u8, wrote: Option<u8>, had_count: bool, prior: &PriorPast) {
     let restored = match (had_count, blob_present(nvs, COUNT_KEY)) {
         (false, Ok(false)) => true,
         // A write that reported failure, or whose read-back failed, may
@@ -794,7 +823,7 @@ fn put_count_back(nvs: &mut EspNvs<NvsDefault>, base: u8, wrote: Option<u8>, had
         log::error!("persona restore: the registry count could not be put back to {base}");
         return;
     }
-    clear_restored(nvs, base, wrote);
+    clear_restored(nvs, base, wrote, prior);
 }
 
 /// Whether flash holds the count `base` once more: `pcnt` reads `base`, or,
@@ -811,10 +840,12 @@ fn count_reads_back(nvs: &EspNvs<NvsDefault>, base: u8, had_count: bool) -> bool
 /// The chunks wholly past the count go first, highest first, each tried
 /// whatever became of the one before (a failure is logged and the walk goes
 /// on); the count's own chunk is cut back to `base` last, since the boot
-/// trim cuts that one back anyway. A chunk removed here held no entry
-/// before the restore began (`restore_with` refuses a registry with data
-/// past its count), so no data that was on the board is ever removed.
-fn clear_restored(nvs: &mut EspNvs<NvsDefault>, base: u8, wrote: Option<u8>) {
+/// trim cuts that one back anyway. A wholly-past chunk that held entries
+/// before the restore began (`prior`: a prefix of what it wrote, the only
+/// kind [`past_count_check`] lets through) is cut back to them in place,
+/// the same entries in the same encoding; one that held none is removed.
+/// So no data that was on the board is ever removed.
+fn clear_restored(nvs: &mut EspNvs<NvsDefault>, base: u8, wrote: Option<u8>, prior: &PriorPast) {
     let Some(last) = wrote else {
         return;
     };
@@ -823,10 +854,23 @@ fn clear_restored(nvs: &mut EspNvs<NvsDefault>, base: u8, wrote: Option<u8>) {
     let lowest_whole = if kept == 0 { first } else { first + 1 };
     for chunk in (lowest_whole..=last).rev() {
         let key = chunk_key(chunk);
+        let had = usize::from(prior.get(usize::from(chunk)).copied().unwrap_or(0));
         // `clear_blob` removes and then checks the key is gone, so an absent
         // chunk passes and no separate presence read can strand one.
-        if let Err(e) = clear_blob(nvs, &key) {
-            log::warn!("persona restore: {key} stays past the count: {e}");
+        let cleared = if had == 0 {
+            clear_blob(nvs, &key)
+        } else {
+            read_chunk(nvs, chunk).and_then(|mut entries| {
+                if entries.len() > had {
+                    entries.truncate(had);
+                    write_chunk_in_place(nvs, chunk, &entries)
+                } else {
+                    Ok(())
+                }
+            })
+        };
+        if let Err(e) = cleared {
+            log::warn!("persona restore: {key} keeps entries past the count: {e}");
         }
     }
     if kept > 0 && first <= last {
@@ -846,9 +890,10 @@ fn clear_restored(nvs: &mut EspNvs<NvsDefault>, base: u8, wrote: Option<u8>) {
 
 /// Where a restore left the registry, read from flash: the count (no `pcnt`
 /// reads as 0) against `base` and `total`, and, with the count at `base`,
-/// whether a chunk wholly past it still holds entries ([`data_past_count`];
-/// the count's own chunk is the boot trim's).
-fn registry_end(nvs: &EspNvs<NvsDefault>, base: u8, total: u8) -> RegistryEnd {
+/// whether a chunk wholly past it holds more than it did before the
+/// restore ([`entries_beyond`] against `prior`; the count's own chunk is the
+/// boot trim's).
+fn registry_end(nvs: &EspNvs<NvsDefault>, base: u8, total: u8, prior: &PriorPast) -> RegistryEnd {
     let count = match packed_format(nvs) {
         Ok(false) => Some(0),
         Ok(true) => read_count_strict(nvs).ok(),
@@ -859,7 +904,7 @@ fn registry_end(nvs: &EspNvs<NvsDefault>, base: u8, total: u8) -> RegistryEnd {
         Some(n) if n == total => RegistryCount::Total,
         _ => RegistryCount::Unknown,
     };
-    let left_behind = count == RegistryCount::Base && data_past_count(nvs, base).unwrap_or(true);
+    let left_behind = count == RegistryCount::Base && entries_beyond(nvs, base, prior);
     if left_behind {
         log::error!("persona restore: entries this restore wrote stay past the count");
     }
@@ -950,9 +995,10 @@ fn write_chunk_in_place(nvs: &mut EspNvs<NvsDefault>, chunk: u8, entries: &[Pack
 /// `reconcile_count` lowered over a damaged chunk, can sit below entries
 /// made the ordinary way, which then stay on flash where a raw NVS dump can
 /// still recover them. Such a chunk costs flash, and while it holds an
-/// entry every persona restore is refused before the card
-/// ([`data_past_count`]) until [`add`] grows the count into it, truncating
-/// it then. Nothing is done with no `pcnt`, under a migration or removal
+/// entry a persona restore is refused before the card unless it would
+/// rewrite that chunk identically ([`past_count_check`]: a retry of the
+/// backup whose cut try left it), until [`add`] grows the count into it,
+/// truncating it then. Nothing is done with no `pcnt`, under a migration or removal
 /// journal, or over a legacy registry. Idempotent and best-effort.
 pub fn trim_past_count(nvs: &mut EspNvs<NvsDefault>) -> Result<(), &'static str> {
     if !packed_format(nvs)? {

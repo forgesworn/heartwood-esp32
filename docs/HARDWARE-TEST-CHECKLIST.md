@@ -4701,6 +4701,19 @@ and `largest_block` before and after each transfer.
    the code. Code 8 only when the board is exactly as it was; entries its
    rollback could not clear, or a count that could not be put back,
    answer code 9.)
+9a. Retry after a cut (HOST-TESTED ONLY so far: a hand-timed pull cannot
+   be aimed between the chunk writes and the count, so the bench may never
+   land one; record whether it did). After any step 9 pull, before any
+   ordinary derive, `import --in <file>` with the SAME file. Expected: no
+   code 13; the RESTORE card as in step 3; hold; PROVISION_LIST lists every
+   persona once, with its label, and nothing twice. Then, on a board left
+   the same way, a DIFFERENT file whose personas differ: code 13 before
+   any card, nothing changed (FIRMWARE_INFO's `nvs` figures as before),
+   and `--without-personas` still restores its pairings. A restore that
+   answers code 9 with "Restore failed / Retry the restore" on the board
+   (entries left past the count) is cleared the same way. Design 7.9 item
+   14; host tests `the_same_backup_retried_after_a_cut_restore_succeeds`
+   and its neighbours in `firmware_policy_host_tests.rs`.
 10. A beta.45 board (or a board flashed with it): `info`, `export`,
     `import --in <file>` with a version 2 file. Expected: version 1 both
     ways, "N personas left out (the board does not list

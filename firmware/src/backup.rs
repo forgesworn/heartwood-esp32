@@ -892,8 +892,15 @@ fn restore_staged(
             }));
         }
         if let Some(code) = answer.refusal {
-            let verified = code == ImportRefusal::StorageFailed;
-            crate::oled::show_error(display, if verified { "Restore failed\nStorage error" } else { "Storage fault\nUse USB recovery" });
+            // Ending (b), entries this restore wrote left past a count that
+            // is back, is cleared by retrying the same backup (design 7.9
+            // item 14); every other code 9 keeps its screen.
+            use heartwood_common::backup::RestoreFailureScreen as Screen;
+            crate::oled::show_error(display, match heartwood_common::backup::restore_failure_screen(tables, registry) {
+                Some(Screen::StorageError) => "Restore failed\nStorage error",
+                Some(Screen::RetryRestore) => "Restore failed\nRetry the restore",
+                _ => "Storage fault\nUse USB recovery",
+            });
             // Long enough to read: it flashed past before Sapwood repainted.
             esp_idf_hal::delay::FreeRtos::delay_ms(2500);
             protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &code.response());

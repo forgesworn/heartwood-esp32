@@ -617,8 +617,10 @@ documentation.
   logged) cuts back only the chunk the count ends inside, does nothing
   with no `pcnt`, and nothing while a removal journal is pending or the
   registry is still in the legacy layout. A chunk wholly past the count
-  may stay: it is never loaded, and while it holds an entry every persona
-  restore is refused (7.9 item 12) until `add` grows the count into it.
+  may stay: it is never loaded, and while it holds an entry a persona
+  restore is refused (7.9 item 12) until `add` grows the count into it,
+  unless the restore would rewrite it identically (7.9 item 14: a retry of
+  the backup whose cut try left it).
 - **Heap before the card.** The list of additions, and their places in
   `loaded_personas`, are reserved fallibly before the card (code 11 if the
   heap cannot), so nothing proportional to the backup is allocated
@@ -789,7 +791,17 @@ top of the chunked backup's contract (chunked design 13.6):
    words end in "restore without personas" is the cue to offer that
    restore: the same file with every persona list dropped. Code 12 now
    arrives after the owner has held the RESTORE card, code 13 before any
-   card.
+   card. Code 13 can also follow a restore that did not finish (the board
+   lost power during it, or answered code 9): retrying the SAME file is
+   then the first thing to offer, since the board accepts a retry whose
+   personas land exactly where the cut try put them (7.9 item 14). Only if
+   that is refused too, offer the restore without personas. After code 9,
+   too, a retry of the same file is safe to offer: where entries were left
+   past the count (the board shows "Retry the restore") it clears them;
+   where the count stayed new the personas are already served and nothing
+   is added; where the count could not be read the board refuses persona
+   restores until it restarts (code 13 before the card, "Restart board /
+   then restore" on the board).
 8. Read persona entries exactly as the board does: `wellFormedPersona` in
    `scripts/lib/backup-stream.mjs` (the purpose rules of
    `validate::validate_purpose` within 128 bytes, `name: null` as no
@@ -879,7 +891,8 @@ top of the chunked backup's contract (chunked design 13.6):
     chunk afresh without reading it, and a rollback removed it while
     answering code 8. A restore that adds personas is now refused before
     the card, code 13, when any chunk wholly past the count (every chunk,
-    with no `pcnt`) holds data (`personas::data_past_count`,
+    with no `pcnt`) holds data (`personas::data_past_count`, since
+    replaced by `personas::past_count_check`, item 14;
     `RESTORE_NEEDS_REPAIR`), so the bytes stay for a raw-dump recovery;
     it reads only those chunks and derives nothing. `restore_with` refuses
     the same registry with nothing written, so `clear_restored` only ever
@@ -897,7 +910,8 @@ top of the chunked backup's contract (chunked design 13.6):
     restore without personas". `add` is unchanged. The cost: a cut
     restore's chunk past the count looks the same, so persona restores are
     refused after such a cut until ordinary adds grow the count over it
-    (the pairings still restore without personas). `restore_room` now also
+    (the pairings still restore without personas); item 14 lifts this for
+    a retry of the same backup. `restore_room` now also
     plans the `pcnt` = 0 write a board with no count gets first (it was
     planned as one count write).
 13. **The rollback is truthful and complete** (post-merge review of #327).
@@ -917,8 +931,9 @@ top of the chunked backup's contract (chunked design 13.6):
     served. Three end states: (a) count back, nothing past it: code 8,
     "board could not save the pairings; nothing was changed", not served;
     (b) count back, entries left past it: code 9, "board storage fault;
-    the restore could not be undone", not served (a later persona restore
-    is refused code 13 until adds grow over them); (c) count not back:
+    the restore could not be undone", not served (a retry of the same
+    backup goes through, item 14; any other persona restore is refused
+    code 13 until adds grow over them); (c) count not back:
     code 9, served exactly when the count on flash is the new total, so a
     count that could not be put back no longer leaves the additions on
     flash and out of `loaded_personas`, where a retry before a reboot would
@@ -941,3 +956,68 @@ top of the chunked backup's contract (chunked design 13.6):
     review's repro, and a fault at each write of the rollback (the count's
     return, each removal, the truncate, writes that report failure but
     land) from three registries, each checked against flash read raw.
+14. **A retry of the same backup clears what its cut try left** (follow-up
+    to item 13). A restore cut by power after writing chunks and before its
+    count, item 13's end state (b), and a cut `add` at a chunk boundary all
+    leave entries wholly past the count, and item 12 refused every later
+    persona restore until ordinary adds grew over them: 17 adds on a blank
+    board restoring 20 cut after pc0 and pc1, 12 on five personas
+    restoring 15. Now a chunk wholly past the count may be started afresh
+    when its decoded entries are exactly a prefix of what this restore
+    writes there, compared as whole entries (identity slot, index, key,
+    purpose, label) position by position
+    (`persona_pack::retry_rewrites_identically`): the write then rewrites
+    them identically and adds to them. Fewer entries than planned is fine;
+    any that differ, or any beyond the planned content, is refused as
+    before, as is data in a chunk the batch does not start afresh (past the
+    new total's chunk) and a chunk that cannot be read or decoded. The
+    count's own chunk is unchanged (the boot trim and the cursor cut it
+    back). The planned content comes from the writer's own layout:
+    `persona_pack::batch_layout` (the count's chunk first, then whole
+    chunks, from the base) drives `BatchCursor`,
+    `persona_pack::fresh_batch_chunk` picks the chunk the batch starts
+    afresh, and the entries go through the writer's `packed()`, so the
+    check cannot drift from what is written. The check
+    (`personas::past_count_check`) runs in `restore_room` before the card
+    and again in `restore_with` before any write. Stateless: no new key, no
+    boot-time clearing, nothing persisted.
+    With no `pcnt` (base 0) the same rule applies from pc0, so a lost count
+    over chunks holding exactly what the backup writes is repaired, and the
+    registry ends byte for byte as it was before the count was lost. The
+    limit: the backup lists personas identity by identity, so this holds
+    only where the registry was made in that order (one identity, or
+    identities created one after another); interleaved identities, and
+    personas newer than the backup, are still refused.
+    Since a chunk can now hold entries before the restore begins, the
+    rollback records in RAM what each chunk wholly past the count held at
+    the check and cuts it back to those entries in place instead of
+    removing it (removing only a chunk that held none), and
+    `RegistryEnd::left_behind` means more past the count than before. So
+    code 8 still means every chunk is byte for byte as it was. One
+    difference stays from item 1: a board that had no `pcnt` and rolls back
+    keeps the `pcnt` = 0 the restore wrote first, which reads the same.
+    Before the card, the only new signal is whether uncounted plaintext
+    entries past the count equal what the host sent: those entries hold no
+    secret, any USB host can already read them from flash ("USB is
+    physical"), and the comparison derives nothing; the re-derivation that
+    proves a key belongs to the master stays after the hold (item 3) for
+    every addition, these included. Code 13's words are unchanged: "needs
+    repair" is still true where this rule refuses. Code 9's are unchanged
+    too, but the board's screen for item 13's ending (b) (count back,
+    tables back or never written, entries left past the count) now reads
+    "Restore failed / Retry the restore" in place of "Storage fault / Use
+    USB recovery", which named no procedure (`backup::restore_failure_screen`,
+    host-tested over every end); the other code 9 endings keep it. Host tests: a blank
+    board (no count, and `pcnt` = 0) cut after pc0 and after pc0 and pc1,
+    five personas cut restoring 15 and fourteen restoring 17, each retried
+    and loaded exactly; end state (b) retried; a different backup after a
+    cut (each field, shifted, shorter, a plan short of pc1, an undecodable
+    chunk, data past the new total's chunk) refused with every chunk and
+    the count byte for byte; a lost count repaired by an identical backup
+    and refused for newer personas and for interleaved identities; a cut
+    `add` at a boundary allowed only when the restore plans that entry
+    there; and a rolled-back retry under a fault at each rollback write,
+    answering code 8 exactly when every chunk is as it was. The layout
+    across the count's chunk, the next whole chunk and the one after in
+    part is tested on the pure function only, since the harness caps at 32
+    personas.

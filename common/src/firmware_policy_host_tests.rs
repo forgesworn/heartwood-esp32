@@ -4637,9 +4637,10 @@ fn a_rollback_clears_only_the_chunks_it_wrote() {
 
 /// The boot trim leaves a cut restore's chunk wholly past the count on
 /// flash. Ordinary adds grow over it, up to the cap, and load exactly what
-/// they should; a restore is refused while it is there (it cannot be told
-/// from an owner's chunk under a lost count) and allowed once adds have
-/// grown the count over it.
+/// they should; a different backup's restore is refused while it is there
+/// (it would not rewrite the chunk identically) and allowed once adds have
+/// grown the count over it. The same backup's is allowed at once
+/// (`the_same_backup_retried_after_a_cut_restore_succeeds`).
 #[test]
 fn a_stale_chunk_past_the_count_is_never_in_the_way() {
     let additions = persona_additions(&[0, 1, 2, 0, 1, 2, 0]);
@@ -4953,4 +4954,371 @@ fn registry_end_reads_that_fail_are_never_reported_clean() {
     assert_eq!(personas::restore_room(&nvs, &persona_additions(&[2]), 0), Err(personas::RESTORE_RESTART_FIRST));
     let _ = boot_registry(&mut nvs);
     assert!(personas::restore_room(&nvs, &persona_additions(&[2]).into_iter().map(|(m, mut p)| { p.pubkey[0] ^= 0x77; (m, p) }).collect::<Vec<_>>(), 0).is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// A retry of the same backup over what a cut left (PR B): chunks wholly past
+// the count are started afresh only when they hold exactly a prefix of what
+// the restore writes there (`persona_pack::retry_rewrites_identically`).
+// ---------------------------------------------------------------------------
+
+/// The additions a backup of `entries` plans on a board that counts none of
+/// them, in the order given.
+fn additions_of(entries: &[Entry]) -> Vec<(u8, StagedPersona)> {
+    entries
+        .iter()
+        .map(|(m, purpose, index, name, key)| {
+            (*m, StagedPersona { purpose: purpose.clone(), index: *index, name: name.clone(), pubkey: *key })
+        })
+        .collect()
+}
+
+/// `n` personas of one identity, added the ordinary way: the order an
+/// export (identity by identity) lists them in, too.
+fn seed_one_identity(nvs: &mut EspNvs<NvsDefault>, n: u8) -> Vec<Entry> {
+    let held: Vec<Entry> = (0..n)
+        .map(|i| (0u8, format!("nostr:persona:one-{i}"), u32::from(i), (i % 3 != 1).then(|| format!("one {i}")), persona_key(0x40 + i)))
+        .collect();
+    for (m, purpose, index, name, key) in &held {
+        personas::add(nvs, *m, purpose, *index, name.as_deref(), key, Drop).unwrap();
+    }
+    held
+}
+
+/// The same backup again: allowed before the card, applied, and the board
+/// loads exactly `held` then the additions, then takes an ordinary add.
+fn retry_succeeds(nvs: &mut EspNvs<NvsDefault>, held: &[Entry], additions: &[(u8, StagedPersona)], why: &str) {
+    assert_eq!(personas::restore_room(nvs, additions, 0), Ok(()), "{why}: refused before the card");
+    assert_eq!(personas::restore_with(nvs, additions, |_| Ok::<_, ()>(())), RegistryRestore::Applied(()), "{why}");
+    let mut want = held.to_vec();
+    want.extend(added_entries(additions));
+    assert_eq!(full(&boot_registry(nvs)), want, "{why}: loaded");
+    assert!(nothing_past_the_count(nvs, want.len()), "{why}: leftovers past the new count");
+    adds_after(nvs, &want, why);
+}
+
+/// Refused before the card and at the hold, nothing written, every chunk
+/// and the count byte for byte as they were, across boots.
+fn retry_refused(nvs: &mut EspNvs<NvsDefault>, additions: &[(u8, StagedPersona)], why: &str) {
+    let before = (chunks(nvs), nvs.backend.get("pcnt"));
+    assert_eq!(personas::restore_room(nvs, additions, 0), Err(personas::RESTORE_NEEDS_REPAIR), "{why}: before the card");
+    nvs.backend.take_log();
+    let mut ran = false;
+    let outcome = personas::restore_with(nvs, additions, |_| {
+        ran = true;
+        Ok::<_, ()>(())
+    });
+    assert!(!ran, "{why}: the tables ran");
+    assert_eq!(outcome, RegistryRestore::RegistryFailed { end: RegistryEnd::UNCHANGED }, "{why}");
+    assert!(nvs.backend.take_log().iter().all(|(_, op)| *op != NvsOp::SetBlob && *op != NvsOp::Remove), "{why}: wrote");
+    assert_eq!((chunks(nvs), nvs.backend.get("pcnt")), before, "{why}: changed");
+    for boot in 0..2 {
+        let _ = boot_tolerant(nvs);
+        assert_eq!((chunks(nvs), nvs.backend.get("pcnt")), before, "{why} boot {boot}: changed");
+    }
+}
+
+/// Cut a restore of `additions` after `cut` writes, from `base`: `Some`
+/// with what is held when the cut left the registry old with entries
+/// wholly past the count, `None` otherwise.
+fn cut_restore(nvs: &mut EspNvs<NvsDefault>, base: Base, additions: &[(u8, StagedPersona)], cut: usize) -> Option<Vec<Entry>> {
+    let held = seed_registry(nvs, base);
+    nvs.backend.cut_after_writes(cut);
+    let _ = personas::restore_with(nvs, additions, |_| Ok::<_, ()>(()));
+    let loaded = full(&boot_registry(nvs));
+    (loaded == held && raw_entries_past(nvs, held.len())).then_some(held)
+}
+
+/// A board on which a cut restore of `additions` from a blank registry
+/// (no count) left entries in pc0 and pc1 past the count.
+fn cut_after_pc1(additions: &[(u8, StagedPersona)]) -> EspNvs<NvsDefault> {
+    for cut in 0..8 {
+        let (mut nvs, _engine, _) = three_saved_tables(1);
+        if cut_restore(&mut nvs, Base::NoCount, additions, cut).is_some() && nvs.backend.contains("pc1") {
+            return nvs;
+        }
+    }
+    panic!("no cut left pc0 and pc1 past the count");
+}
+
+/// The review's measured dead ends, swept: a restore cut after every write,
+/// from a blank board (no count, or `pcnt` = 0) restoring 20 (pc0 then pc1),
+/// five personas restoring 15 (pc0's tail then pc1), and 14 restoring 17
+/// (pc0's tail, then all but one of pc1, leaving room for the add after:
+/// the harness caps at 32, so a third chunk stands in the pure layout
+/// test). Wherever the cut leaves entries past the count, the same backup
+/// retried succeeds at once and loads exactly; it used to take 17, 12 and
+/// 16 ordinary adds to clear.
+#[test]
+fn the_same_backup_retried_after_a_cut_restore_succeeds() {
+    let mut reached = Vec::new();
+    for (base, adding) in [(Base::NoCount, 20usize), (Base::Empty, 20), (Base::Entries(5), 15), (Base::Entries(14), 17)] {
+        let additions = persona_additions(&(0..adding).map(|i| (i % 3) as u8).collect::<Vec<_>>());
+        for cut in 0..=6 {
+            let (mut nvs, _engine, _) = three_saved_tables(1);
+            let Some(held) = cut_restore(&mut nvs, base, &additions, cut) else { continue };
+            let past: Vec<bool> = chunks(&nvs).iter().map(Option::is_some).collect();
+            reached.push((format!("{base:?}"), past.clone()));
+            retry_succeeds(&mut nvs, &held, &additions, &format!("{base:?} +{adding} cut {cut}, chunks {past:?}"));
+        }
+    }
+    // A blank board cut after pc0 alone, and after pc0 and pc1.
+    for blank in ["NoCount", "Empty"] {
+        assert!(reached.contains(&(blank.into(), vec![true, false, false, false])), "{blank}: pc0 alone {reached:?}");
+        assert!(reached.contains(&(blank.into(), vec![true, true, false, false])), "{blank}: pc0 and pc1 {reached:?}");
+    }
+    assert!(reached.iter().any(|(b, _)| b == "Entries(5)"), "{reached:?}");
+    assert!(reached.iter().any(|(b, _)| b == "Entries(14)"), "{reached:?}");
+}
+
+/// A different backup after a cut is refused and changes nothing: a
+/// persona that differs in any field, the leftovers shifted by one, a plan
+/// shorter than the leftovers, and one whose last chunk stops short of a
+/// chunk the cut left behind (data past the new total's chunk).
+#[test]
+fn a_different_backup_after_a_cut_restore_is_refused() {
+    let additions = persona_additions(&(0..20).map(|i| (i % 3) as u8).collect::<Vec<_>>());
+    let tweaks: [(&str, fn(&mut Vec<(u8, StagedPersona)>)); 9] = [
+        ("identity", |a| a[17].0 ^= 1),
+        ("index", |a| a[17].1.index += 1),
+        ("key", |a| a[17].1.pubkey[0] ^= 1),
+        ("purpose", |a| a[17].1.purpose.push('x')),
+        ("label", |a| a[16].1.name = Some("changed".into())),
+        ("label gone", |a| a[16].1.name = None),
+        ("shifted", |a| {
+            let first = a.remove(0);
+            a.push(first);
+        }),
+        ("one fewer", |a| {
+            a.pop();
+        }),
+        ("short of pc1", |a| a.truncate(16)),
+    ];
+    for (why, tweak) in tweaks {
+        let mut nvs = cut_after_pc1(&additions);
+        let mut other = additions.clone();
+        tweak(&mut other);
+        retry_refused(&mut nvs, &other, why);
+    }
+    // A chunk past the plan's last chunk that holds data, after a cut that
+    // left the plan's own chunk a true prefix: still refused.
+    let (mut nvs, _engine, _) = three_saved_tables(1);
+    let held = seed_registry(&mut nvs, Base::Entries(3));
+    nvs.backend.seed("pc1", &heartwood_common::persona_pack::encode_chunk(&[PackedPersona {
+        master_slot: 2,
+        index: 9,
+        pubkey: persona_key(0x99),
+        purpose: "nostr:persona:stray".into(),
+        name: None,
+    }]).unwrap());
+    assert_eq!(full(&boot_registry(&mut nvs)), held);
+    retry_refused(&mut nvs, &persona_additions(&[0, 1]), "data past the new total's chunk");
+    // And an undecodable chunk after a prefix.
+    let mut nvs = cut_after_pc1(&additions);
+    nvs.backend.seed("pc1", &[0xff, 0x00, 0x13]);
+    retry_refused(&mut nvs, &additions, "undecodable pc1");
+}
+
+use heartwood_common::persona_pack::PackedPersona;
+
+/// A's end state (b): a rollback whose clear failed leaves the restore's
+/// entries past the count (code 9, `left_behind`). The same backup retried
+/// once the board has booted succeeds.
+#[test]
+fn the_same_backup_retried_after_a_failed_rollback_clear_succeeds() {
+    for (base, adding, key) in [(Base::Entries(5), 20usize, "pc1"), (Base::NoCount, 20, "pc1"), (Base::NoCount, 20, "pc0")] {
+        let why = format!("{base:?} +{adding}, {key} not removed");
+        let (mut nvs, _engine, _) = three_saved_tables(1);
+        let held = seed_registry(&mut nvs, base);
+        let additions = persona_additions(&vec![1; adding]);
+        let outcome = personas::restore_with(&mut nvs, &additions, |nvs| {
+            nvs.backend.fail_once(NvsOp::Remove, key, FaultKind::RemoveFail);
+            Err::<(), ()>(())
+        });
+        nvs.backend.clear_faults();
+        assert_eq!(outcome, RegistryRestore::ThenFailed { value: (), end: RegistryEnd { count: RegistryCount::Base, left_behind: true } }, "{why}");
+        assert_eq!(full(&boot_registry(&mut nvs)), held, "{why}");
+        retry_succeeds(&mut nvs, &held, &additions, &why);
+    }
+}
+
+/// A lost `pcnt` (base 0) over chunks holding exactly what an identical
+/// backup writes is repaired: the retry passes, and the board ends with the
+/// same chunks byte for byte and its count back. Personas newer than the
+/// backup, or a registry whose order is not the backup's (identity by
+/// identity), are refused and left byte for byte; the latter is the limit
+/// of the repair, since only creation order in identity groups matches.
+#[test]
+fn a_lost_count_is_repaired_only_by_a_backup_that_rewrites_it_identically() {
+    let (mut nvs, _engine, _) = three_saved_tables(1);
+    let held = seed_one_identity(&mut nvs, 20);
+    let original = (chunks(&nvs), nvs.backend.get("pcnt"));
+    nvs.remove("pcnt").unwrap();
+    assert!(full(&boot_tolerant(&mut nvs)).is_empty());
+    let additions = additions_of(&held);
+    retry_succeeds(&mut nvs, &[], &additions, "identical backup");
+
+    let (mut nvs, _engine, _) = three_saved_tables(1);
+    let held = seed_one_identity(&mut nvs, 20);
+    nvs.remove("pcnt").unwrap();
+    assert_eq!(personas::restore_with(&mut nvs, &additions_of(&held), |_| Ok::<_, ()>(())), RegistryRestore::Applied(()));
+    assert_eq!((chunks(&nvs), nvs.backend.get("pcnt")), original, "not as before the count was lost");
+
+    // Newer than the backup: two (pc1 longer than planned) or five (pc1
+    // not planned at all) personas made after it.
+    for backed_up in [18usize, 15] {
+        let (mut nvs, _engine, _) = three_saved_tables(1);
+        let held = seed_one_identity(&mut nvs, 20);
+        nvs.remove("pcnt").unwrap();
+        retry_refused(&mut nvs, &additions_of(&held[..backed_up]), &format!("backup of {backed_up}"));
+    }
+    // Two identities made alternately: the backup lists them identity by
+    // identity, which is not the order on flash.
+    let (mut nvs, _engine, _) = three_saved_tables(1);
+    let held = seed_registry(&mut nvs, Base::Entries(20));
+    nvs.remove("pcnt").unwrap();
+    let mut grouped = held.clone();
+    grouped.sort_by_key(|e| e.0);
+    retry_refused(&mut nvs, &additions_of(&grouped), "interleaved identities");
+}
+
+/// A cut ordinary `add` at a chunk boundary (count 16, pc1 written with its
+/// one entry, `pcnt` not): refused unless the restore plans exactly that
+/// entry first, in which case it succeeds.
+#[test]
+fn a_cut_add_at_a_boundary_is_refused_unless_planned_there() {
+    let entry: Entry = (1, "nostr:persona:cut".into(), 4, Some("cut".into()), persona_key(0xc4));
+    let leftover = || -> (EspNvs<NvsDefault>, Vec<Entry>) {
+        for cut in 0..4 {
+            let (mut nvs, _engine, _) = three_saved_tables(1);
+            let held = seed_one_identity(&mut nvs, 16);
+            nvs.backend.cut_after_writes(cut);
+            let _ = personas::add(&mut nvs, entry.0, &entry.1, entry.2, entry.3.as_deref(), &entry.4, Drop);
+            if full(&boot_registry(&mut nvs)) == held && nvs.backend.contains("pc1") {
+                return (nvs, held);
+            }
+        }
+        panic!("no cut left pc1 past the count");
+    };
+    let more = persona_additions(&[2, 0]);
+    let mut planned = additions_of(std::slice::from_ref(&entry));
+    planned.extend(more.clone());
+    let (mut nvs, held) = leftover();
+    retry_succeeds(&mut nvs, &held, &planned, "the cut entry planned first");
+
+    for (why, additions) in [
+        ("not planned", more.clone()),
+        ("planned second", {
+            let mut a = more.clone();
+            a.extend(additions_of(std::slice::from_ref(&entry)));
+            a
+        }),
+        ("planned with another label", {
+            let mut a = additions_of(std::slice::from_ref(&entry));
+            a[0].1.name = Some("other".into());
+            a
+        }),
+    ] {
+        let (mut nvs, _) = leftover();
+        retry_refused(&mut nvs, &additions, why);
+    }
+}
+
+/// A retry that passes over a chunk holding a prefix and then rolls back
+/// (the table apply fails) cuts that chunk back to what it held instead of
+/// removing it, so code 8 still means the board is as it was. A fault at
+/// each rollback write is reported as what flash holds: `left_behind` is
+/// more past the count than before the retry, and code 8 is answered
+/// exactly when every chunk is byte for byte as it was after a boot.
+#[test]
+fn a_rolled_back_retry_puts_each_leftover_back_as_it_was() {
+    use heartwood_common::backup::{restore_answer, ImportRefusal, RestoreTables};
+    let faults: [(&str, NvsOp, FaultKind); 8] = [
+        ("none", NvsOp::SetBlob, FaultKind::WriteFailBeforeCommit),
+        ("pcnt", NvsOp::SetBlob, FaultKind::WriteFailBeforeCommit),
+        ("pcnt", NvsOp::SetBlob, FaultKind::WriteCommitsWithError),
+        ("pc1", NvsOp::SetBlob, FaultKind::WriteFailBeforeCommit),
+        ("pc1", NvsOp::SetBlob, FaultKind::WriteCommitsWithError),
+        ("pc1", NvsOp::Remove, FaultKind::RemoveFail),
+        ("pc0", NvsOp::SetBlob, FaultKind::WriteFailBeforeCommit),
+        ("pc0", NvsOp::Remove, FaultKind::RemoveFail),
+    ];
+    // (case, board, additions): pc1 holding one of four planned (a cut
+    // add), the whole of pc0 and pc1 under a lost count, and a cut restore's
+    // pc0 and pc1 from a blank board.
+    type Setup = fn(&mut EspNvs<NvsDefault>) -> (Vec<Entry>, Vec<(u8, StagedPersona)>);
+    let setups: [(&str, Setup); 3] = [
+        ("cut add", |nvs| {
+            let held = seed_one_identity(nvs, 16);
+            let entry: Entry = (1, "nostr:persona:cut".into(), 4, None, persona_key(0xc4));
+            nvs.backend.seed("pc1", &heartwood_common::persona_pack::encode_chunk(&[PackedPersona {
+                master_slot: entry.0,
+                index: entry.2,
+                pubkey: entry.4,
+                purpose: entry.1.clone(),
+                name: None,
+            }]).unwrap());
+            let mut a = additions_of(std::slice::from_ref(&entry));
+            a.extend(persona_additions(&[2, 0, 1]));
+            (held, a)
+        }),
+        ("lost count", |nvs| {
+            let held = seed_one_identity(nvs, 20);
+            nvs.remove("pcnt").unwrap();
+            (Vec::new(), additions_of(&held))
+        }),
+        ("cut restore", |nvs| {
+            let additions = persona_additions(&(0..20).map(|i| (i % 3) as u8).collect::<Vec<_>>());
+            let held = seed_registry(nvs, Base::Empty);
+            nvs.backend.cut_after_writes(2);
+            let _ = personas::restore_with(nvs, &additions, |_| Ok::<_, ()>(()));
+            let _ = boot_registry(nvs);
+            (held, additions)
+        }),
+    ];
+    let mut seen = Vec::new();
+    for (case, setup) in setups {
+        for (key, op, kind) in faults {
+            let why = format!("{case}, {key} {op:?} {kind:?}");
+            let (mut nvs, _engine, _) = three_saved_tables(1);
+            let (held, additions) = setup(&mut nvs);
+            let _ = boot_tolerant(&mut nvs);
+            let before = chunks(&nvs);
+            assert!(before.iter().skip(held.len().div_ceil(16)).any(Option::is_some), "{why}: nothing past the count");
+            assert_eq!(personas::restore_room(&nvs, &additions, 0), Ok(()), "{why}: refused");
+            let outcome = personas::restore_with(&mut nvs, &additions, |nvs| {
+                nvs.backend.fail_once(op, key, kind);
+                Err::<(), ()>(())
+            });
+            nvs.backend.clear_faults();
+            let end = end_of(&outcome).expect("failed");
+            let mut new_entries = held.clone();
+            new_entries.extend(added_entries(&additions));
+            let count = raw_count(&nvs);
+            match end.count {
+                RegistryCount::Base => assert_eq!(count, Some(held.len()), "{why}"),
+                RegistryCount::Total => assert_eq!(count, Some(new_entries.len()), "{why}"),
+                RegistryCount::Unknown => assert!(count != Some(held.len()) && count != Some(new_entries.len()), "{why}"),
+            }
+            // More past the count than before the retry, read raw.
+            let grown = (held.len().div_ceil(16)..before.len()).any(|c| {
+                let had = before[c].as_deref().and_then(heartwood_common::persona_pack::decode_chunk).map_or(0, |e| e.len());
+                nvs.backend.get(&format!("pc{c}")).is_some_and(|b| heartwood_common::persona_pack::decode_chunk(&b).is_none_or(|e| e.len() > had))
+            });
+            assert_eq!(end.left_behind, end.count == RegistryCount::Base && grown, "{why}: left behind");
+            let answer = restore_answer(RestoreTables::RolledBack, end);
+            seen.push((case, answer.refusal));
+            let loaded = full(&boot_registry(&mut nvs));
+            assert_eq!(answer.registry_new, loaded == new_entries, "{why}: served");
+            let as_it_was = loaded == held && chunks(&nvs) == before;
+            assert_eq!(answer.refusal == Some(ImportRefusal::StorageFailed), as_it_was, "{why}: code 8 iff as it was");
+            if as_it_was {
+                retry_succeeds(&mut nvs, &held, &additions, &format!("{why}, retried"));
+            }
+        }
+    }
+    for case in ["cut add", "lost count", "cut restore"] {
+        assert!(seen.contains(&(case, Some(ImportRefusal::StorageFailed))), "{case}: never clean {seen:?}");
+    }
+    assert!(seen.iter().any(|(_, r)| *r == Some(ImportRefusal::StorageFault)), "{seen:?}");
 }

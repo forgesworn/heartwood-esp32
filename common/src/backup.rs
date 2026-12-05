@@ -1243,8 +1243,9 @@ pub enum ImportRefusal {
     /// Writing failed and the board is not exactly as it was: putting the
     /// old pairings or the persona registry's count back could not be
     /// verified, or the count is back but restored entries stayed on flash
-    /// past it (`restore_answer`; later persona restores are then refused
-    /// code 13 until ordinary adds grow over them).
+    /// past it (`restore_answer`; a later restore of the same backup
+    /// rewrites them identically and goes through, any other persona
+    /// restore is refused code 13 until ordinary adds grow over them).
     StorageFault = 9,
     /// A streamed restore (frames 0x6B to 0x6E) did not arrive whole: the
     /// records, bytes or SHA-256 differ from what BEGIN declared, or COMMIT
@@ -1261,8 +1262,10 @@ pub enum ImportRefusal {
     PersonaMismatch = 12,
     /// The registry (its cap or the flash) cannot take the personas the
     /// restore adds, or holds data past its count that a restore would
-    /// start afresh (it needs repair; the bytes are kept for a raw-dump
-    /// recovery). Refused before the card (it reveals only counts and which
+    /// start afresh and not rewrite identically (it needs repair; the bytes
+    /// are kept for a raw-dump recovery; entries that are exactly a prefix
+    /// of what the restore writes there, as a cut try of the same backup
+    /// leaves, are not refused). Refused before the card (it reveals only counts and which
     /// keys exist); nothing was changed. A host offers the restore without personas, so a
     /// backup from a larger board still restores its pairings.
     PersonaRoom = 13,
@@ -1310,8 +1313,10 @@ pub enum RegistryCount {
 pub struct RegistryEnd {
     pub count: RegistryCount,
     /// Entries this restore wrote that a failed rollback left in a chunk
-    /// wholly past the count. Never loaded, but until ordinary adds grow
-    /// over them every later persona restore is refused code 13.
+    /// wholly past the count, beyond what that chunk held before the
+    /// restore. Never loaded; a retry of the same backup rewrites them
+    /// identically, but any other persona restore is refused code 13 until
+    /// ordinary adds grow over them.
     pub left_behind: bool,
 }
 

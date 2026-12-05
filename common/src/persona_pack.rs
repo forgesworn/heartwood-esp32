@@ -56,6 +56,65 @@ pub fn chunk_offset(entry: u8) -> usize {
     (entry as usize) % CHUNK_CAPACITY
 }
 
+/// One chunk of a restore's batch (firmware `personas::restore_with`): the
+/// chunk, how many of its stored entries are kept (the count's own chunk
+/// keeps the entries below the count; every later chunk is started afresh,
+/// `kept` 0), and which additions follow them, by position in the batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchChunk {
+    pub chunk: u8,
+    pub kept: usize,
+    pub additions: core::ops::Range<usize>,
+}
+
+/// Where a batch of `additions` lands after a registry of `base` entries:
+/// the count's own chunk filled first, then each later chunk in turn, up to
+/// [`CHUNK_CAPACITY`] each. The one layout the restore's writer and its
+/// check before the card both follow, so the two cannot drift. Bounded by
+/// the batch, not by [`MAX_CHUNKS`]: the caller refuses one past the cap.
+pub fn batch_layout(base: u8, additions: usize) -> BatchLayout {
+    BatchLayout { at: usize::from(base), next: 0, additions }
+}
+
+/// The iterator [`batch_layout`] returns.
+#[derive(Clone, Debug)]
+pub struct BatchLayout {
+    at: usize,
+    next: usize,
+    additions: usize,
+}
+
+impl Iterator for BatchLayout {
+    type Item = BatchChunk;
+    fn next(&mut self) -> Option<BatchChunk> {
+        if self.next >= self.additions {
+            return None;
+        }
+        let kept = self.at % CHUNK_CAPACITY;
+        let take = (CHUNK_CAPACITY - kept).min(self.additions - self.next);
+        let chunk = BatchChunk { chunk: u8::try_from(self.at / CHUNK_CAPACITY).ok()?, kept, additions: self.next..self.next + take };
+        self.next += take;
+        self.at += take;
+        Some(chunk)
+    }
+}
+
+/// The batch chunk that starts `chunk` afresh, if the batch does: what it
+/// will write there is the additions in its range, from position 0.
+pub fn fresh_batch_chunk(base: u8, additions: usize, chunk: u8) -> Option<BatchChunk> {
+    batch_layout(base, additions).find(|c| c.chunk == chunk && c.kept == 0)
+}
+
+/// Whether a restore may start afresh a chunk past the count that holds
+/// `stored`, given what it will write there (`planned`): only when `stored`
+/// is exactly a prefix of `planned`, whole entries position by position
+/// (identity slot, index, key, purpose, label), so the write rewrites what
+/// is there identically and adds to it. Fewer entries is fine; any that
+/// differ, or any beyond `planned`, is not. An empty `stored` always is.
+pub fn retry_rewrites_identically(stored: &[PackedPersona], planned: &[PackedPersona]) -> bool {
+    planned.starts_with(stored)
+}
+
 /// Bytes an encoded chunk takes besides its entries: magic, version and
 /// count before them, the CRC after. An empty chunk is this long.
 pub const CHUNK_FRAME_LEN: usize = 4 + 1 + 1 + 4;
@@ -378,6 +437,67 @@ impl PersonaRemovalJournal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_batch_layout_fills_the_count_chunk_then_whole_chunks() {
+        let layout = |base, n| batch_layout(base, n).collect::<Vec<_>>();
+        let c = |chunk, kept, from, to| BatchChunk { chunk, kept, additions: from..to };
+        assert_eq!(layout(0, 0), vec![]);
+        assert_eq!(layout(0, 3), vec![c(0, 0, 0, 3)]);
+        assert_eq!(layout(0, 20), vec![c(0, 0, 0, 16), c(1, 0, 16, 20)]);
+        assert_eq!(layout(16, 3), vec![c(1, 0, 0, 3)]);
+        // The count's own chunk, the next whole, the one after in part.
+        assert_eq!(layout(5, 30), vec![c(0, 5, 0, 11), c(1, 0, 11, 27), c(2, 0, 27, 30)]);
+        assert_eq!(layout(37, 40), vec![c(2, 5, 0, 11), c(3, 0, 11, 27), c(4, 0, 27, 40)]);
+        // Every addition placed once, in order, and never past a chunk.
+        for base in 0..=64u8 {
+            for n in 0..=64usize {
+                let mut next = 0;
+                let mut at = usize::from(base);
+                for b in batch_layout(base, n) {
+                    assert_eq!(b.additions.start, next);
+                    assert_eq!(usize::from(b.chunk), at / CHUNK_CAPACITY);
+                    assert_eq!(b.kept, at % CHUNK_CAPACITY);
+                    assert!(b.kept + b.additions.len() <= CHUNK_CAPACITY);
+                    next = b.additions.end;
+                    at += b.additions.len();
+                }
+                assert_eq!(next, n);
+            }
+        }
+        // Only a chunk started afresh is a fresh batch chunk.
+        assert_eq!(fresh_batch_chunk(5, 30, 0), None);
+        assert_eq!(fresh_batch_chunk(5, 30, 2), Some(c(2, 0, 27, 30)));
+        assert_eq!(fresh_batch_chunk(5, 30, 3), None);
+        assert_eq!(fresh_batch_chunk(0, 3, 0), Some(c(0, 0, 0, 3)));
+    }
+
+    #[test]
+    fn a_retry_may_start_afresh_only_a_prefix_of_what_it_writes() {
+        let planned: Vec<_> = (1..=5).map(persona).collect();
+        assert!(retry_rewrites_identically(&[], &planned));
+        assert!(retry_rewrites_identically(&planned[..2], &planned));
+        assert!(retry_rewrites_identically(&planned, &planned));
+        // One more than planned, out of order, or shifted: refused.
+        let mut more = planned.clone();
+        more.push(persona(6));
+        assert!(!retry_rewrites_identically(&more, &planned));
+        assert!(!retry_rewrites_identically(&[planned[1].clone()], &planned));
+        assert!(!retry_rewrites_identically(&planned[1..3], &planned));
+        // Any one field differing: refused.
+        let tweaks: [fn(&mut PackedPersona); 5] = [
+            |p| p.master_slot ^= 1,
+            |p| p.index += 1,
+            |p| p.pubkey[31] ^= 1,
+            |p| p.purpose.push('x'),
+            |p| p.name = if p.name.is_some() { None } else { Some("n".into()) },
+        ];
+        for tweak in tweaks {
+            let mut stored = planned[..3].to_vec();
+            tweak(&mut stored[2]);
+            assert!(!retry_rewrites_identically(&stored, &planned));
+        }
+    }
 
     fn persona(tag: u8) -> PackedPersona {
         PackedPersona {

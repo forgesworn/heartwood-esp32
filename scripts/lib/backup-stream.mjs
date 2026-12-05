@@ -361,7 +361,7 @@ const REFUSALS = {
   10: 'backup transfer incomplete; nothing was changed',
   11: 'board low on memory; nothing was changed',
   12: 'backup holds a persona this board\'s identity does not derive; restore without personas',
-  13: 'board has no room for the backup\'s personas, or its persona storage needs repair; restore without personas',
+  13: 'board has no room for the backup\'s personas, or its persona storage needs repair or a restart (follow the board\'s screen); restore without personas',
 }
 
 /** BACKUP_IMPORT_RESPONSE (0x53): `{ ok: true }` or `{ ok: false, code, words }`. */

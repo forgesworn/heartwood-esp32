@@ -1293,11 +1293,15 @@ pub enum RestoreTables {
 /// registry write and any rollback (firmware `personas::restore_with`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegistryCount {
-    /// The count before the restore (no `pcnt` where there was none).
+    /// The count before the restore. On a board that had no `pcnt`, that
+    /// is `pcnt` absent or `pcnt` = 0 (which reads the same): a restore
+    /// writes 0 first there, and its rollback leaves that 0.
     Base,
     /// The count with every addition: the registry is new.
     Total,
-    /// Neither, or unreadable.
+    /// Neither, or unreadable. Flash may hold the new total, which the
+    /// board does not serve, so persona restores wait for a restart
+    /// ([`RegistryEnd::wait_for_restart`]).
     Unknown,
 }
 
@@ -1320,6 +1324,15 @@ impl RegistryEnd {
     /// The registry is as it was before the restore, chunks included.
     pub fn unchanged(&self) -> bool {
         *self == Self::UNCHANGED
+    }
+
+    /// Whether persona restores must wait for a restart (firmware
+    /// `personas::RESTORE_RESTART_FIRST`, code 13 before the card): the
+    /// count could not be read as base or total, so flash may hold the
+    /// additions under a count RAM does not serve, and a retry would plan
+    /// and write them again. A restore without personas is not held.
+    pub fn wait_for_restart(&self) -> bool {
+        self.count == RegistryCount::Unknown
     }
 }
 

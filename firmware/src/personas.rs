@@ -604,6 +604,9 @@ pub fn restore_room(
     if additions.is_empty() {
         return Ok(());
     }
+    if restores_wait_for_restart() {
+        return Err(RESTORE_RESTART_FIRST);
+    }
     let (base, had_count) = restore_base(nvs)?;
     if data_past_count(nvs, base)? {
         return Err(RESTORE_NEEDS_REPAIR);
@@ -632,8 +635,11 @@ pub fn restore_room(
 }
 
 /// How a restore's registry write and the slot apply after it ended. A
-/// failure carries what the registry holds afterwards, read back from flash
-/// (`registry_end`), never what the rollback meant to do.
+/// failure after the restore's first write carries what the registry holds
+/// afterwards, read back from flash (`registry_end`), never what the
+/// rollback meant to do; one refused before any write (the registry not
+/// ready, over the cap, data past the count, a restart awaited) carries
+/// [`RegistryEnd::UNCHANGED`], which it is.
 #[derive(Debug, PartialEq, Eq)]
 pub enum RegistryRestore<T, E> {
     /// The additions are committed (or there were none) and `then` succeeded.
@@ -677,9 +683,11 @@ impl TableRollback for () {
 /// caller turns into its answer (`backup::restore_answer`). A cut anywhere
 /// leaves the registry wholly old or wholly new, with no journal: what lies
 /// past the count is never loaded. The caller adds the additions to
-/// `loaded_personas` only when the registry is new on flash:
-/// [`RegistryRestore::Applied`], or `ThenFailed` with a rollback that did
-/// not happen ([`TableRollback`]).
+/// `loaded_personas` exactly when the count on flash is the new total
+/// ([`RegistryCount::Total`], in every ending: `Applied`, a `ThenFailed`
+/// whose tables could not be put back, or a count that could not be put
+/// back), and a count that cannot be read holds persona restores until a
+/// restart ([`RESTORE_RESTART_FIRST`]).
 pub fn restore_with<T, E: TableRollback>(
     nvs: &mut EspNvs<NvsDefault>,
     additions: &[(u8, heartwood_common::backup::StagedPersona)],
@@ -701,6 +709,10 @@ pub fn restore_with<T, E: TableRollback>(
     let Some(total) = u8::try_from(usize::from(base) + additions.len()).ok().filter(|t| *t <= MAX_PERSONAS) else {
         return RegistryRestore::RegistryFailed { end: RegistryEnd::UNCHANGED };
     };
+    if restores_wait_for_restart() {
+        log::error!("persona restore: {RESTORE_RESTART_FIRST}; nothing written");
+        return RegistryRestore::RegistryFailed { end: RegistryEnd::UNCHANGED };
+    }
     // Every chunk the cursor starts afresh is empty before the restore
     // (refused before the card otherwise, `restore_room`), so a rollback's
     // `clear_restored` only ever removes chunks this restore created.
@@ -771,14 +783,27 @@ pub fn restore_with<T, E: TableRollback>(
 fn put_count_back(nvs: &mut EspNvs<NvsDefault>, base: u8, wrote: Option<u8>, had_count: bool) {
     let restored = match (had_count, blob_present(nvs, COUNT_KEY)) {
         (false, Ok(false)) => true,
-        (_, Ok(_)) => write_count_in_place(nvs, base).is_ok(),
-        (_, Err(_)) => false,
+        // A write that reported failure, or whose read-back failed, may
+        // still have landed: what decides is what flash holds, read again
+        // (`pcnt` is one byte, one entry, so a read that answers is what
+        // the next boot reads, as `chunk_holds` judges a chunk).
+        (_, Ok(_)) => write_count_in_place(nvs, base).is_ok() || count_reads_back(nvs, base, had_count),
+        (_, Err(_)) => count_reads_back(nvs, base, had_count),
     };
     if !restored {
         log::error!("persona restore: the registry count could not be put back to {base}");
         return;
     }
     clear_restored(nvs, base, wrote);
+}
+
+/// Whether flash holds the count `base` once more: `pcnt` reads `base`, or,
+/// on a board that had no count, `pcnt` is absent or reads 0 (the same).
+fn count_reads_back(nvs: &EspNvs<NvsDefault>, base: u8, had_count: bool) -> bool {
+    match read_count_strict(nvs) {
+        Ok(count) => count == base,
+        Err(_) => !had_count && blob_present(nvs, COUNT_KEY) == Ok(false),
+    }
 }
 
 /// Clear what a rolled-back restore wrote, chunks `chunk_index(base)` to
@@ -798,8 +823,9 @@ fn clear_restored(nvs: &mut EspNvs<NvsDefault>, base: u8, wrote: Option<u8>) {
     let lowest_whole = if kept == 0 { first } else { first + 1 };
     for chunk in (lowest_whole..=last).rev() {
         let key = chunk_key(chunk);
-        let cleared = blob_present(nvs, &key).and_then(|present| if present { clear_blob(nvs, &key) } else { Ok(()) });
-        if let Err(e) = cleared {
+        // `clear_blob` removes and then checks the key is gone, so an absent
+        // chunk passes and no separate presence read can strand one.
+        if let Err(e) = clear_blob(nvs, &key) {
             log::warn!("persona restore: {key} stays past the count: {e}");
         }
     }
@@ -837,7 +863,47 @@ fn registry_end(nvs: &EspNvs<NvsDefault>, base: u8, total: u8) -> RegistryEnd {
     if left_behind {
         log::error!("persona restore: entries this restore wrote stay past the count");
     }
-    RegistryEnd { count, left_behind }
+    let end = RegistryEnd { count, left_behind };
+    if end.wait_for_restart() {
+        log::error!("persona restore: the count cannot be read; persona restores wait for a restart");
+        hold_restores_until_restart();
+    }
+    end
+}
+
+/// Refusal while a restore's count could not be read back (`RegistryEnd`'s
+/// [`RegistryCount::Unknown`]): flash may hold the additions under a new
+/// count that RAM does not serve, so a retry would plan and write them
+/// again. Lifted by a restart, whose boot reads the registry afresh.
+pub const RESTORE_RESTART_FIRST: &str = "a persona restore could not read back its count; restart the board first";
+
+#[cfg(not(test))]
+static RESTORES_WAIT_FOR_RESTART: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+// The host harness runs its tests on parallel threads, one simulated board
+// each, and models a restart by clearing this.
+#[cfg(test)]
+thread_local! {
+    static RESTORES_WAIT_FOR_RESTART: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+fn hold_restores_until_restart() {
+    #[cfg(not(test))]
+    RESTORES_WAIT_FOR_RESTART.store(true, core::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    RESTORES_WAIT_FOR_RESTART.with(|w| w.set(true));
+}
+
+fn restores_wait_for_restart() -> bool {
+    #[cfg(not(test))]
+    return RESTORES_WAIT_FOR_RESTART.load(core::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    return RESTORES_WAIT_FOR_RESTART.with(|w| w.get());
+}
+
+/// The harness's restart: RAM starts afresh.
+#[cfg(test)]
+pub fn forget_restart_wait() {
+    RESTORES_WAIT_FOR_RESTART.with(|w| w.set(false));
 }
 
 /// `pcnt`, written in place or not at all, then read back: the commit point

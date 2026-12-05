@@ -102,6 +102,8 @@ pub enum FaultKind {
     CorruptReadBackOnce,
     /// `remove` returns `Err`, store unchanged.
     RemoveFail,
+    /// `remove` returns `Err`, but the key *is* removed.
+    RemoveLandsWithError,
 }
 
 #[derive(Default)]
@@ -311,6 +313,10 @@ impl EspNvs<NvsDefault> {
         if let Some(kind) = state.take_fault(key, NvsOp::Remove) {
             match kind {
                 FaultKind::RemoveFail => return Err("injected remove failure"),
+                FaultKind::RemoveLandsWithError => {
+                    state.store.remove(key);
+                    return Err("injected remove failure after it landed");
+                }
                 other => panic!("remove fault kind not supported: {other:?}"),
             }
         }
@@ -353,6 +359,7 @@ pub fn write_blocked(key: &str) -> bool {
 /// A restart, as far as the write blocks go: they last one boot.
 fn restart() {
     FAILED_WRITES.with(|f| *f.borrow_mut() = heartwood_common::nvs_budget::FailedWrites::new());
+    personas::forget_restart_wait();
 }
 
 fn record_failure(key: &str, len: usize) -> bool {
@@ -3890,13 +3897,16 @@ fn end_of<T, E>(outcome: &RegistryRestore<T, E>) -> Option<RegistryEnd> {
     }
 }
 
-/// What a reported end must agree with once the board has booted: a count
-/// at the base is the old registry, at the total the new one.
-fn end_agrees(end: RegistryEnd, is_old: bool, is_new: bool) -> bool {
+/// What a reported end must agree with: the count on flash read raw before
+/// the boot (`raw`, against `held` and `total` entries), and the registry
+/// once the board has booted. A count at the base is the old registry, at
+/// the total the new one, and `Unknown` is honest only when flash holds
+/// neither (these sweeps' reads never fail).
+fn end_agrees(end: RegistryEnd, raw: Option<usize>, held: usize, total: usize, is_old: bool, is_new: bool) -> bool {
     match end.count {
-        RegistryCount::Base => is_old,
-        RegistryCount::Total => is_new,
-        RegistryCount::Unknown => true,
+        RegistryCount::Base => raw == Some(held) && is_old,
+        RegistryCount::Total => raw == Some(total) && is_new,
+        RegistryCount::Unknown => raw != Some(held) && raw != Some(total),
     }
 }
 
@@ -4061,6 +4071,7 @@ fn a_cut_anywhere_in_a_persona_restore_leaves_the_registry_and_tables_old_or_new
             }
             nvs.backend.cut_after_writes(cut);
             let outcome = personas::restore_with(&mut nvs, &additions, apply_tables(&mut engine, plan));
+            let raw = raw_count(&nvs);
             let got = full(&boot_registry(&mut nvs));
             let mut new_entries = held.clone();
             new_entries.extend(added_entries(&additions));
@@ -4077,7 +4088,7 @@ fn a_cut_anywhere_in_a_persona_restore_leaves_the_registry_and_tables_old_or_new
                     assert!(is_new, "{base:?} cut {cut}: applied but not on flash");
                 }
                 RegistryRestore::RegistryFailed { end } | RegistryRestore::ThenFailed { end, .. } => {
-                    assert!(end_agrees(*end, is_old, is_new), "{base:?} cut {cut}: reported {end:?}, but flash disagrees");
+                    assert!(end_agrees(*end, raw, held.len(), new_entries.len(), is_old, is_new), "{base:?} cut {cut}: reported {end:?}, but flash disagrees");
                 }
             }
             let reloaded = reload_three(&mut nvs);
@@ -4187,6 +4198,7 @@ fn a_cut_anywhere_in_the_rollback_leaves_the_registry_old_or_new() {
             nvs.backend.fail_once(NvsOp::SetBlob, "connslots_1", FaultKind::WriteFailBeforeCommit);
             nvs.backend.cut_after_writes(cut);
             let outcome = personas::restore_with(&mut nvs, &additions, apply_tables(&mut engine, plan));
+            let raw = raw_count(&nvs);
             let got = full(&boot_registry(&mut nvs));
             let mut new_entries = held.clone();
             new_entries.extend(added_entries(&additions));
@@ -4195,7 +4207,7 @@ fn a_cut_anywhere_in_the_rollback_leaves_the_registry_old_or_new() {
             assert!(count_chunk_clean(&nvs, got.len()), "{base:?} cut {cut}: entries past the count in its chunk");
             assert!(!matches!(outcome, RegistryRestore::Applied(_)), "{base:?} cut {cut}: a failed apply answered applied");
             let end = end_of(&outcome).unwrap();
-            assert!(end_agrees(end, is_old, is_new), "{base:?} cut {cut}: reported {end:?}, but flash disagrees");
+            assert!(end_agrees(end, raw, held.len(), new_entries.len(), is_old, is_new), "{base:?} cut {cut}: reported {end:?}, but flash disagrees");
             if matches!(outcome, RegistryRestore::ThenFailed { end: RegistryEnd::UNCHANGED, .. }) {
                 clean_at.get_or_insert(cut);
                 let reloaded = reload_three(&mut nvs);
@@ -4506,15 +4518,30 @@ fn every_rollback_fault_is_reported_as_what_flash_holds() {
     // (registry, additions): the count's chunk cut back and pc1 removed;
     // pc1 removed alone from a boundary; pc1 then pc0 removed from no count.
     let cases: [(Base, usize); 3] = [(Base::Entries(5), 20), (Base::Entries(16), 10), (Base::NoCount, 20)];
-    let faults: [(&str, NvsOp, FaultKind); 7] = [
+    let faults: [(&str, NvsOp, FaultKind); 10] = [
         ("pcnt", NvsOp::SetBlob, FaultKind::WriteFailBeforeCommit),
         ("pcnt", NvsOp::SetBlob, FaultKind::WriteCommitsWithError),
+        ("pcnt", NvsOp::GetBlob, FaultKind::ReadError),
         ("pc1", NvsOp::Remove, FaultKind::RemoveFail),
+        ("pc1", NvsOp::Remove, FaultKind::RemoveLandsWithError),
         ("pc0", NvsOp::Remove, FaultKind::RemoveFail),
+        ("pc0", NvsOp::Remove, FaultKind::RemoveLandsWithError),
         ("pc0", NvsOp::SetBlob, FaultKind::WriteFailBeforeCommit),
         ("pc0", NvsOp::SetBlob, FaultKind::WriteCommitsWithError),
         ("none", NvsOp::SetBlob, FaultKind::WriteFailBeforeCommit),
     ];
+    // Faults that leave flash as it was: the put-back write that reports
+    // failure but lands, its read-back failing once, and a removal that
+    // reports failure but lands. Each is judged by what flash holds, so
+    // each answers code 8 (#331 review, should-fix 1).
+    let lands = |key: &str, op: NvsOp, kind: FaultKind| {
+        matches!(
+            (key, op, kind),
+            ("pcnt", NvsOp::SetBlob, FaultKind::WriteCommitsWithError)
+                | ("pcnt", NvsOp::GetBlob, FaultKind::ReadError)
+                | (_, NvsOp::Remove, FaultKind::RemoveLandsWithError)
+        )
+    };
     let mut seen = Vec::new();
     for (base, adding) in cases {
         for (key, op, kind) in faults {
@@ -4547,6 +4574,9 @@ fn every_rollback_fault_is_reported_as_what_flash_holds() {
             let as_it_was = loaded == held && !raw_entries_past(&nvs, held.len()) && count_chunk_clean(&nvs, held.len());
             assert_eq!(answer.refusal == Some(ImportRefusal::StorageFailed), as_it_was, "{why}: code 8 iff unchanged");
             assert!(answer.refusal.is_some(), "{why}");
+            if lands(key, op, kind) {
+                assert_eq!(answer.refusal, Some(ImportRefusal::StorageFailed), "{why}: a fault that landed is code 8");
+            }
             if as_it_was {
                 // A normal board still restores.
                 let later = persona_additions(&[1, 2]);
@@ -4809,4 +4839,118 @@ fn the_trim_cuts_back_only_the_chunk_the_count_ends_inside() {
     nvs.backend.seed("pc0", &stray);
     personas::trim_past_count(&mut nvs).unwrap();
     assert!(nvs.backend.contains("pc0"));
+}
+
+/// The commit write fails though it lands (`pcnt` = total), and putting the
+/// count back fails before committing: `RegistryFailed` with the count at
+/// the total. The answer is code 9 and the additions are served, as the
+/// board serves them after a boot (#331 review). (A board with no count
+/// writes `pcnt` = 0 first, which the faults would hit instead.)
+#[test]
+fn a_failed_commit_whose_count_cannot_go_back_serves_the_new_registry() {
+    use heartwood_common::backup::{restore_answer, ImportRefusal, RestoreTables};
+    for base in [Base::Empty, Base::Entries(5), Base::Entries(16)] {
+        let why = format!("{base:?}");
+        let (mut nvs, _engine, _) = three_saved_tables(1);
+        let held = seed_registry(&mut nvs, base);
+        let additions = persona_additions(&[0, 1, 2]);
+        // The commit, then the put-back: the two `pcnt` writes, in turn.
+        nvs.backend.fail_once(NvsOp::SetBlob, "pcnt", FaultKind::WriteCommitsWithError);
+        nvs.backend.fail_once(NvsOp::SetBlob, "pcnt", FaultKind::WriteFailBeforeCommit);
+        let mut ran = false;
+        let outcome = personas::restore_with(&mut nvs, &additions, |_| {
+            ran = true;
+            Ok::<_, ()>(())
+        });
+        nvs.backend.clear_faults();
+        assert!(!ran, "{why}: the tables ran");
+        assert_eq!(outcome, RegistryRestore::RegistryFailed { end: RegistryEnd::NEW }, "{why}");
+        let answer = restore_answer(RestoreTables::NotRun, RegistryEnd::NEW);
+        assert_eq!(answer.refusal, Some(ImportRefusal::StorageFault), "{why}");
+        assert!(answer.registry_new, "{why}");
+        let mut new_entries = held.clone();
+        new_entries.extend(added_entries(&additions));
+        assert_eq!(raw_count(&nvs), Some(new_entries.len()), "{why}");
+        assert_eq!(full(&boot_registry(&mut nvs)), new_entries, "{why}: served after a boot");
+    }
+}
+
+/// `registry_end`'s own reads failing. The count unreadable after a put-back
+/// that failed (the reviewer's S3): flash holds the new total, RAM does not
+/// serve it, and a retry before a restart would add the personas twice, so
+/// persona restores wait for the restart (code 13 before the card, nothing
+/// written), pairings alone still restore, and after the restart the board
+/// serves each persona once. A chunk past the count that cannot be read is
+/// reported as left behind (code 9), never as clean.
+#[test]
+fn registry_end_reads_that_fail_are_never_reported_clean() {
+    use heartwood_common::backup::{restore_answer, ImportRefusal, RestoreTables};
+    let (mut nvs, _engine, _) = three_saved_tables(1);
+    let held = seed_registry(&mut nvs, Base::Entries(5));
+    let additions = persona_additions(&[0, 0, 0]);
+    let outcome = personas::restore_with(&mut nvs, &additions, |nvs| {
+        nvs.backend.fail_once(NvsOp::SetBlob, "pcnt", FaultKind::WriteFailBeforeCommit);
+        nvs.backend.push_fault(Fault { op: NvsOp::GetBlob, key: Some("pcnt".into()), remaining_calls: 2, kind: FaultKind::ReadError });
+        Err::<(), ()>(())
+    });
+    nvs.backend.clear_faults();
+    let end = end_of(&outcome).unwrap();
+    assert_eq!(end, RegistryEnd { count: RegistryCount::Unknown, left_behind: false });
+    assert!(end.wait_for_restart());
+    let answer = restore_answer(RestoreTables::RolledBack, end);
+    assert_eq!(answer.refusal, Some(ImportRefusal::StorageFault));
+    assert!(!answer.registry_new, "an unreadable count is not served");
+    let mut new_entries = held.clone();
+    new_entries.extend(added_entries(&additions));
+    assert_eq!(raw_count(&nvs), Some(new_entries.len()), "flash holds the new total");
+    // The retry: RAM lacks the additions, so the host's plan sends them all.
+    let before = (chunks(&nvs), nvs.backend.get("pcnt"));
+    assert_eq!(personas::restore_room(&nvs, &additions, 0), Err(personas::RESTORE_RESTART_FIRST));
+    nvs.backend.take_log();
+    assert_eq!(personas::restore_with(&mut nvs, &additions, |_| Ok::<_, ()>(())), RegistryRestore::RegistryFailed { end: RegistryEnd::UNCHANGED });
+    assert!(nvs.backend.take_log().iter().all(|(_, op)| *op != NvsOp::SetBlob && *op != NvsOp::Remove), "wrote");
+    assert_eq!((chunks(&nvs), nvs.backend.get("pcnt")), before);
+    // Pairings alone are not held.
+    assert_eq!(personas::restore_room(&nvs, &[], 0), Ok(()));
+    assert_eq!(personas::restore_with(&mut nvs, &[], |_| Ok::<_, ()>(())), RegistryRestore::Applied(()));
+    // After the restart: each persona once, and restores are open again.
+    let loaded = full(&boot_registry(&mut nvs));
+    assert_eq!(loaded, new_entries);
+    let later: Vec<(u8, StagedPersona)> = persona_additions(&[1])
+        .into_iter()
+        .map(|(m, mut p)| {
+            p.pubkey[0] ^= 0x3c;
+            (m, p)
+        })
+        .collect();
+    assert_eq!(personas::restore_room(&nvs, &later, 0), Ok(()));
+
+    // A chunk past the count unreadable when the end is read: the count is
+    // back, but nothing proves the chunks clear, so left behind.
+    let (mut nvs, _engine, _) = three_saved_tables(1);
+    let held = seed_registry(&mut nvs, Base::Entries(5));
+    let outcome = personas::restore_with(&mut nvs, &persona_additions(&[0, 1, 2]), |nvs| {
+        nvs.backend.fail_once(NvsOp::BlobLen, "pc3", FaultKind::ReadError);
+        Err::<(), ()>(())
+    });
+    nvs.backend.clear_faults();
+    let end = end_of(&outcome).unwrap();
+    assert_eq!(end, RegistryEnd { count: RegistryCount::Base, left_behind: true });
+    assert_eq!(restore_answer(RestoreTables::RolledBack, end).refusal, Some(ImportRefusal::StorageFault));
+    assert_eq!(full(&boot_registry(&mut nvs)), held);
+
+    // The count's presence unreadable when the end is read (the tables
+    // could not be put back, so nothing read `pcnt` before): unknown, and
+    // persona restores wait for the restart.
+    let (mut nvs, _engine, _) = three_saved_tables(1);
+    seed_registry(&mut nvs, Base::Entries(5));
+    let outcome = personas::restore_with(&mut nvs, &persona_additions(&[0, 1]), |nvs| {
+        nvs.backend.fail_once(NvsOp::BlobLen, "pcnt", FaultKind::ReadError);
+        Err::<(), _>(BackupApply::StorageFault)
+    });
+    nvs.backend.clear_faults();
+    assert_eq!(end_of(&outcome).unwrap().count, RegistryCount::Unknown);
+    assert_eq!(personas::restore_room(&nvs, &persona_additions(&[2]), 0), Err(personas::RESTORE_RESTART_FIRST));
+    let _ = boot_registry(&mut nvs);
+    assert!(personas::restore_room(&nvs, &persona_additions(&[2]).into_iter().map(|(m, mut p)| { p.pubkey[0] ^= 0x77; (m, p) }).collect::<Vec<_>>(), 0).is_ok());
 }

@@ -781,6 +781,7 @@ fn restore_staged(
     // (`verify_staged_personas`), so no answer depends on it without a
     // press. Nothing is written either way.
     let room = usize::from(crate::personas::MAX_PERSONAS.saturating_sub(crate::personas::read_count(nvs)));
+    let mut restart_first = false;
     let checked = plan
         .plan_personas(|key| crate::personas::contains_pubkey(loaded_personas, key), room)
         .and_then(|()| {
@@ -788,6 +789,7 @@ fn restore_staged(
             let floor = if writes_tables { plan.largest_table_record() } else { 0 };
             crate::personas::restore_room(nvs, &plan.additions, floor).map_err(|e| {
                 log::warn!("Backup import: the registry cannot take the personas: {e}");
+                restart_first = e == crate::personas::RESTORE_RESTART_FIRST;
                 ImportRefusal::PersonaRoom
             })
         })
@@ -796,6 +798,13 @@ fn restore_staged(
         .and_then(|()| loaded_personas.try_reserve(plan.additions.len()).map_err(|_| ImportRefusal::LowMemory));
     if let Err(code) = checked {
         log::warn!("Backup import refused before the card: {code:?}");
+        if restart_first {
+            // Code 13's words cannot say it, so the board does: an earlier
+            // restore's count could not be read back, and only a restart
+            // settles what the registry holds. Pairings alone still restore.
+            crate::oled::show_error(display, "Restart board\nthen restore");
+            esp_idf_hal::delay::FreeRtos::delay_ms(2500);
+        }
         protocol::write_frame(usb, FRAME_TYPE_BACKUP_IMPORT_RESPONSE, &code.response());
         return;
     }

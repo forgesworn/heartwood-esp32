@@ -137,6 +137,11 @@ impl NvsDefault {
         });
     }
 
+    /// Drop every queued fault that has not fired.
+    pub fn clear_faults(&self) {
+        self.inner.borrow_mut().faults.clear();
+    }
+
     /// Drain the ordered `(key, op)` access log (no values).
     pub fn take_log(&self) -> Vec<(String, NvsOp)> {
         std::mem::take(&mut self.inner.borrow_mut().log)
@@ -3875,7 +3880,25 @@ fn a_restore_over_a_quarantined_table_beside_the_credential_never_brings_back_th
 // ---------------------------------------------------------------------------
 
 use heartwood_common::backup::StagedPersona;
-use personas::RegistryRestore;
+use personas::{RegistryCount, RegistryEnd, RegistryRestore};
+
+/// The end a failed restore reported, `None` for an applied one.
+fn end_of<T, E>(outcome: &RegistryRestore<T, E>) -> Option<RegistryEnd> {
+    match outcome {
+        RegistryRestore::Applied(_) => None,
+        RegistryRestore::RegistryFailed { end } | RegistryRestore::ThenFailed { end, .. } => Some(*end),
+    }
+}
+
+/// What a reported end must agree with once the board has booted: a count
+/// at the base is the old registry, at the total the new one.
+fn end_agrees(end: RegistryEnd, is_old: bool, is_new: bool) -> bool {
+    match end.count {
+        RegistryCount::Base => is_old,
+        RegistryCount::Total => is_new,
+        RegistryCount::Unknown => true,
+    }
+}
 
 /// The additions a restore registers, across identities in this order.
 fn persona_additions(masters: &[u8]) -> Vec<(u8, StagedPersona)> {
@@ -4053,10 +4076,9 @@ fn a_cut_anywhere_in_a_persona_restore_leaves_the_registry_and_tables_old_or_new
                     applied_at.get_or_insert(cut);
                     assert!(is_new, "{base:?} cut {cut}: applied but not on flash");
                 }
-                RegistryRestore::RegistryFailed { clean: true } | RegistryRestore::ThenFailed { clean: true, .. } => {
-                    assert!(is_old, "{base:?} cut {cut}: said the count went back, but the registry is new");
+                RegistryRestore::RegistryFailed { end } | RegistryRestore::ThenFailed { end, .. } => {
+                    assert!(end_agrees(*end, is_old, is_new), "{base:?} cut {cut}: reported {end:?}, but flash disagrees");
                 }
-                _ => {}
             }
             let reloaded = reload_three(&mut nvs);
             for m in 0..3usize {
@@ -4092,7 +4114,7 @@ fn a_failed_slot_apply_puts_the_registry_back() {
         let plan = restore_plan(&[3, 3, 3], &[0, 1, 2]);
         nvs.backend.fail_once(NvsOp::SetBlob, "connslots_1", FaultKind::WriteFailBeforeCommit);
         let outcome = personas::restore_with(&mut nvs, &additions, apply_tables(&mut engine, plan));
-        assert_eq!(outcome, RegistryRestore::ThenFailed { value: BackupApply::StorageFailed, clean: true }, "{base:?}");
+        assert_eq!(outcome, RegistryRestore::ThenFailed { value: BackupApply::StorageFailed, end: RegistryEnd::UNCHANGED }, "{base:?}");
         // Cleared already, before any boot.
         assert!(nothing_past_the_count(&nvs, held.len()), "{base:?}");
         assert_eq!(full(&boot_registry(&mut nvs)), held, "{base:?}");
@@ -4115,7 +4137,7 @@ fn a_double_fault_keeps_the_restored_personas() {
         let held = seed_registry(&mut nvs, base);
         let additions = persona_additions(&[0, 1, 2]);
         let outcome = personas::restore_with(&mut nvs, &additions, |_| Err::<(), _>(BackupApply::StorageFault));
-        assert_eq!(outcome, RegistryRestore::ThenFailed { value: BackupApply::StorageFault, clean: false }, "{base:?}");
+        assert_eq!(outcome, RegistryRestore::ThenFailed { value: BackupApply::StorageFault, end: RegistryEnd::NEW }, "{base:?}");
         let mut new_entries = held.clone();
         new_entries.extend(added_entries(&additions));
         assert_eq!(full(&boot_registry(&mut nvs)), new_entries, "{base:?}: kept");
@@ -4123,7 +4145,7 @@ fn a_double_fault_keeps_the_restored_personas() {
         let (mut nvs, _engine, _) = three_saved_tables(1);
         let held = seed_registry(&mut nvs, base);
         let outcome = personas::restore_with(&mut nvs, &additions, |_| Err::<(), _>(BackupApply::StorageFailed));
-        assert_eq!(outcome, RegistryRestore::ThenFailed { value: BackupApply::StorageFailed, clean: true }, "{base:?}");
+        assert_eq!(outcome, RegistryRestore::ThenFailed { value: BackupApply::StorageFailed, end: RegistryEnd::UNCHANGED }, "{base:?}");
         assert_eq!(full(&boot_registry(&mut nvs)), held, "{base:?}: reverted");
     }
     // The real double fault, from the apply: a cut between master 0's new
@@ -4172,10 +4194,9 @@ fn a_cut_anywhere_in_the_rollback_leaves_the_registry_old_or_new() {
             assert!(is_old || is_new, "{base:?} cut {cut}: registry neither old nor new");
             assert!(count_chunk_clean(&nvs, got.len()), "{base:?} cut {cut}: entries past the count in its chunk");
             assert!(!matches!(outcome, RegistryRestore::Applied(_)), "{base:?} cut {cut}: a failed apply answered applied");
-            if matches!(outcome, RegistryRestore::ThenFailed { clean: true, .. } | RegistryRestore::RegistryFailed { clean: true }) {
-                assert!(is_old, "{base:?} cut {cut}: said the count went back, but the registry is new");
-            }
-            if matches!(outcome, RegistryRestore::ThenFailed { clean: true, .. }) {
+            let end = end_of(&outcome).unwrap();
+            assert!(end_agrees(end, is_old, is_new), "{base:?} cut {cut}: reported {end:?}, but flash disagrees");
+            if matches!(outcome, RegistryRestore::ThenFailed { end: RegistryEnd::UNCHANGED, .. }) {
                 clean_at.get_or_insert(cut);
                 let reloaded = reload_three(&mut nvs);
                 for m in 0..3u8 {
@@ -4314,7 +4335,7 @@ fn an_empty_chunk_past_the_count_never_blocks_a_restore() {
                 let plan = restore_plan(&[3, 3, 3], &[0, 1, 2]);
                 nvs.backend.fail_once(NvsOp::SetBlob, "connslots_1", FaultKind::WriteFailBeforeCommit);
                 let outcome = personas::restore_with(&mut nvs, &additions, apply_tables(&mut engine, plan));
-                assert_eq!(outcome, RegistryRestore::ThenFailed { value: BackupApply::StorageFailed, clean: true }, "{why}");
+                assert_eq!(outcome, RegistryRestore::ThenFailed { value: BackupApply::StorageFailed, end: RegistryEnd::UNCHANGED }, "{why}");
                 assert_eq!(full(&boot_registry(&mut nvs)), want, "{why}: rolled back");
                 assert!(personas::restore_room(&nvs, &additions, 0).is_ok(), "{why}: refused after the rollback");
             } else {
@@ -4344,7 +4365,7 @@ fn an_undecodable_chunk_past_the_count_is_still_refused() {
         let before = chunks(&nvs);
         let additions = persona_additions(&[0, 1]);
         assert_eq!(personas::restore_room(&nvs, &additions, 0), Err(personas::RESTORE_NEEDS_REPAIR), "{why}");
-        assert_eq!(personas::restore_with(&mut nvs, &additions, |_| Ok::<_, ()>(())), RegistryRestore::RegistryFailed { clean: true }, "{why}");
+        assert_eq!(personas::restore_with(&mut nvs, &additions, |_| Ok::<_, ()>(())), RegistryRestore::RegistryFailed { end: RegistryEnd::UNCHANGED }, "{why}");
         assert_eq!(chunks(&nvs), before, "{why}: a chunk changed");
     }
 }
@@ -4404,7 +4425,7 @@ fn a_restore_over_data_past_the_count_is_refused_and_writes_nothing() {
                 apply_tables(&mut engine, plan)(nvs)
             });
             assert!(!ran, "{why}: the tables ran");
-            assert_eq!(outcome, RegistryRestore::RegistryFailed { clean: true }, "{why}");
+            assert_eq!(outcome, RegistryRestore::RegistryFailed { end: RegistryEnd::UNCHANGED }, "{why}");
             assert!(nvs.backend.take_log().iter().all(|(_, op)| *op != NvsOp::SetBlob && *op != NvsOp::Remove), "{why}: wrote");
             assert_eq!(chunks(&nvs), before, "{why}: a chunk changed");
             for boot in 0..2 {
@@ -4431,6 +4452,128 @@ fn a_restore_over_data_past_the_count_is_refused_and_writes_nothing() {
     }
 }
 
+/// Entries on flash in chunks wholly past `count`, read raw (independent of
+/// the code under test).
+fn raw_entries_past(nvs: &EspNvs<NvsDefault>, count: usize) -> bool {
+    use heartwood_common::persona_pack::{decode_chunk, CHUNK_CAPACITY, MAX_CHUNKS};
+    let first = count.div_ceil(CHUNK_CAPACITY);
+    (first..usize::from(MAX_CHUNKS)).any(|c| {
+        nvs.backend.get(&format!("pc{c}")).is_some_and(|b| decode_chunk(&b).is_none_or(|e| !e.is_empty()))
+    })
+}
+
+fn raw_count(nvs: &EspNvs<NvsDefault>) -> Option<usize> {
+    match nvs.backend.get("pcnt") {
+        None => Some(0),
+        Some(b) if b.len() == 1 => Some(usize::from(b[0])),
+        Some(_) => None,
+    }
+}
+
+/// The post-merge review's repro, kept: a rollback whose truncate of the
+/// count's own chunk fails used to stop there, leaving the next chunk's
+/// entries past the count and answering code 8. The wholly-past chunks now
+/// go first, so the board is exactly as it was once it boots, the answer
+/// is code 8 truthfully, and the next persona restore is not refused.
+#[test]
+fn a_failed_truncate_no_longer_strands_the_chunks_after_it() {
+    let (mut nvs, _engine, _) = three_saved_tables(1);
+    let held = seed_registry(&mut nvs, Base::Entries(5));
+    let additions = persona_additions(&[0; 15]);
+    let outcome = personas::restore_with(&mut nvs, &additions, |nvs| {
+        nvs.backend.fail_once(NvsOp::SetBlob, "pc0", FaultKind::WriteFailBeforeCommit);
+        Err::<(), ()>(())
+    });
+    assert_eq!(outcome, RegistryRestore::ThenFailed { value: (), end: RegistryEnd::UNCHANGED });
+    assert!(nvs.backend.get("pc1").is_none(), "pc1 cleared before the truncate");
+    let answer = heartwood_common::backup::restore_answer(heartwood_common::backup::RestoreTables::RolledBack, RegistryEnd::UNCHANGED);
+    assert_eq!(answer.refusal, Some(heartwood_common::backup::ImportRefusal::StorageFailed));
+    assert!(personas::restore_room(&nvs, &persona_additions(&[0]), 0).is_ok(), "the next restore is not refused");
+    assert_eq!(full(&boot_registry(&mut nvs)), held);
+    assert!(count_chunk_clean(&nvs, held.len()), "the boot trim cut pc0 back");
+}
+
+/// A fault at each write of the rollback (the count's return, each chunk's
+/// removal, the count chunk's truncate, writes that report failure but
+/// land among them), from three starting registries. The end the restore
+/// reports agrees with flash, read raw; the answer is code 8 exactly when
+/// the board is as it was after a boot, chunks included, and the personas
+/// are served exactly when the count on flash is new. Where it is code 8,
+/// the board takes the next restore.
+#[test]
+fn every_rollback_fault_is_reported_as_what_flash_holds() {
+    use heartwood_common::backup::{restore_answer, ImportRefusal, RestoreTables};
+    // (registry, additions): the count's chunk cut back and pc1 removed;
+    // pc1 removed alone from a boundary; pc1 then pc0 removed from no count.
+    let cases: [(Base, usize); 3] = [(Base::Entries(5), 20), (Base::Entries(16), 10), (Base::NoCount, 20)];
+    let faults: [(&str, NvsOp, FaultKind); 7] = [
+        ("pcnt", NvsOp::SetBlob, FaultKind::WriteFailBeforeCommit),
+        ("pcnt", NvsOp::SetBlob, FaultKind::WriteCommitsWithError),
+        ("pc1", NvsOp::Remove, FaultKind::RemoveFail),
+        ("pc0", NvsOp::Remove, FaultKind::RemoveFail),
+        ("pc0", NvsOp::SetBlob, FaultKind::WriteFailBeforeCommit),
+        ("pc0", NvsOp::SetBlob, FaultKind::WriteCommitsWithError),
+        ("none", NvsOp::SetBlob, FaultKind::WriteFailBeforeCommit),
+    ];
+    let mut seen = Vec::new();
+    for (base, adding) in cases {
+        for (key, op, kind) in faults {
+            let why = format!("{base:?} +{adding}, {key} {op:?} {kind:?}");
+            let (mut nvs, _engine, _) = three_saved_tables(1);
+            let held = seed_registry(&mut nvs, base);
+            let additions = persona_additions(&vec![0; adding]);
+            let mut new_entries = held.clone();
+            new_entries.extend(added_entries(&additions));
+            let outcome = personas::restore_with(&mut nvs, &additions, |nvs| {
+                nvs.backend.fail_once(op, key, kind);
+                Err::<(), ()>(())
+            });
+            nvs.backend.clear_faults();
+            let end = end_of(&outcome).expect("failed");
+            // The end against flash, read raw.
+            let count = raw_count(&nvs);
+            match end.count {
+                RegistryCount::Base => assert_eq!(count, Some(held.len()), "{why}"),
+                RegistryCount::Total => assert_eq!(count, Some(new_entries.len()), "{why}"),
+                RegistryCount::Unknown => assert!(count != Some(held.len()) && count != Some(new_entries.len()), "{why}"),
+            }
+            let past = count.is_some_and(|c| raw_entries_past(&nvs, c));
+            assert_eq!(end.left_behind, end.count == RegistryCount::Base && past, "{why}: left behind");
+            let answer = restore_answer(RestoreTables::RolledBack, end);
+            seen.push((answer.refusal, answer.registry_new, end.left_behind));
+            // After a boot: the registry is what the answer says.
+            let loaded = full(&boot_registry(&mut nvs));
+            assert_eq!(answer.registry_new, loaded == new_entries, "{why}: served");
+            let as_it_was = loaded == held && !raw_entries_past(&nvs, held.len()) && count_chunk_clean(&nvs, held.len());
+            assert_eq!(answer.refusal == Some(ImportRefusal::StorageFailed), as_it_was, "{why}: code 8 iff unchanged");
+            assert!(answer.refusal.is_some(), "{why}");
+            if as_it_was {
+                // A normal board still restores.
+                let later = persona_additions(&[1, 2]);
+                let later: Vec<(u8, StagedPersona)> = later
+                    .into_iter()
+                    .map(|(m, mut p)| {
+                        p.pubkey[0] ^= 0x5a;
+                        (m, p)
+                    })
+                    .collect();
+                assert!(personas::restore_room(&nvs, &later, 0).is_ok(), "{why}: refused after a clean rollback");
+                assert_eq!(personas::restore_with(&mut nvs, &later, |_| Ok::<_, ()>(())), RegistryRestore::Applied(()), "{why}");
+                let mut want = held.clone();
+                want.extend(added_entries(&later));
+                assert_eq!(full(&boot_registry(&mut nvs)), want, "{why}");
+            }
+        }
+    }
+    // Every end state was reached: (a) code 8; (b) code 9 with entries left
+    // behind; (c) code 9 with the count still new and the personas served.
+    let code8 = Some(ImportRefusal::StorageFailed);
+    let code9 = Some(ImportRefusal::StorageFault);
+    assert!(seen.contains(&(code8, false, false)), "(a) {seen:?}");
+    assert!(seen.contains(&(code9, false, true)), "(b) {seen:?}");
+    assert!(seen.contains(&(code9, true, false)), "(c) {seen:?}");
+}
+
 /// A rollback clears only the chunks the restore wrote: a fault at each
 /// write of a restore that spans pc0's tail and pc1 leaves, after a boot,
 /// pc0 byte for byte as it was (cut back to the same entries) and no chunk
@@ -4453,7 +4596,7 @@ fn a_rollback_clears_only_the_chunks_it_wrote() {
         nvs.backend.fail_once(NvsOp::SetBlob, key, kind);
         let outcome = personas::restore_with(&mut nvs, &additions, |_| Ok::<_, ()>(()));
         let why = format!("{key} {kind:?}");
-        assert_eq!(outcome, RegistryRestore::RegistryFailed { clean: true }, "{why}");
+        assert_eq!(outcome, RegistryRestore::RegistryFailed { end: RegistryEnd::UNCHANGED }, "{why}");
         // A write that failed blocks its key until the next boot, so the
         // clear of that one chunk may wait for the boot trim.
         assert_eq!(full(&boot_registry(&mut nvs)), held, "{why}");
@@ -4577,7 +4720,7 @@ fn a_failed_registry_write_stops_before_the_tables() {
             apply_tables(&mut engine, plan)(nvs)
         });
         assert!(!ran, "{key}: the tables were written after a failed registry write");
-        assert_eq!(outcome, RegistryRestore::RegistryFailed { clean: true }, "{key} {kind:?}");
+        assert_eq!(outcome, RegistryRestore::RegistryFailed { end: RegistryEnd::UNCHANGED }, "{key} {kind:?}");
         assert_eq!(full(&boot_registry(&mut nvs)), held, "{key}");
         assert!(nothing_past_the_count(&nvs, held.len()), "{key}");
         let reloaded = reload_three(&mut nvs);

@@ -908,9 +908,11 @@ top of the chunked backup's contract (chunked design 13.6):
     later persona restore. Now the chunks wholly past the count go first,
     highest first, each tried whatever became of the one before, and the
     count's own chunk is cut back last. Every failure of `restore_with`
-    carries what flash holds afterwards (`RegistryEnd`: the count re-read
-    as base, total or neither, and whether entries remain wholly past a
-    count at base), and the pure `backup::restore_answer` maps that and how
+    after its first write carries what flash holds afterwards
+    (`RegistryEnd`: the count re-read as base, total or neither, and
+    whether entries remain wholly past a count at base; a refusal before
+    any write carries `UNCHANGED`, which it is), and the pure
+    `backup::restore_answer` maps that and how
     the tables ended to the answer and to whether the additions are
     served. Three end states: (a) count back, nothing past it: code 8,
     "board could not save the pairings; nothing was changed", not served;
@@ -920,7 +922,22 @@ top of the chunked backup's contract (chunked design 13.6):
     code 9, served exactly when the count on flash is the new total, so a
     count that could not be put back no longer leaves the additions on
     flash and out of `loaded_personas`, where a retry before a reboot would
-    have added them twice. No refusal words changed. Host tests: the
+    have added them twice. No refusal words changed. Independent review of
+    #331 (2026-12-05): the put-back is judged by what `pcnt` reads after it,
+    not by what its write returned (a write that reports failure but lands,
+    or whose read-back fails once, used to answer (b) over a clean board;
+    now (a)); a count that reads as neither base nor total
+    (`RegistryCount::Unknown`, in practice unreadable) holds every persona
+    restore until a restart (`RegistryEnd::wait_for_restart`,
+    `personas::RESTORE_RESTART_FIRST`, RAM only: code 13 before the card,
+    the board showing "Restart board / then restore", pairings alone still
+    restored), since flash may hold the new total unserved and a retry
+    would add the personas twice (the reviewer's repro: 5, plus 3, plus the
+    same 3 again, 11 after a boot); heartwoodd reads the identity list
+    again after a code 9 when personas went
+    (`backup_stream::reread_identities`), so a Hard-mode Pi subscribes for
+    what ending (c) serves; the rollback calls `clear_blob` without a
+    presence read first. Host tests: the
     review's repro, and a fault at each write of the rollback (the count's
     return, each removal, the truncate, writes that report failure but
     land) from three registries, each checked against flash read raw.

@@ -4696,8 +4696,11 @@ and `largest_block` before and after each transfer.
    count may stay on flash (the boot trim no longer removes one), so
    FIRMWARE_INFO's `nvs` free entries may be a chunk lower than after a
    clean restore; one ordinary derive afterwards must still succeed. A
-   failed restore answers code 8 only when the board is exactly as it was;
-   entries its rollback could not clear answer code 9.
+   (Codes 8 and 9 are host-tested by fault injection only: a pulled cable
+   leaves no 0x53 answer to read, so this step checks the registry, not
+   the code. Code 8 only when the board is exactly as it was; entries its
+   rollback could not clear, or a count that could not be put back,
+   answer code 9.)
 10. A beta.45 board (or a board flashed with it): `info`, `export`,
     `import --in <file>` with a version 2 file. Expected: version 1 both
     ways, "N personas left out (the board does not list

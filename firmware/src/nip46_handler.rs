@@ -434,6 +434,7 @@ fn approve_bundle(
         // Every name the press could register, each through the gate
         // `personas::add` applies, as if the names before it were written.
         registry_free: crate::personas::registrations_that_fit(nvs, op::MAX_BUNDLE_PERSONAS),
+        registry_held: crate::personas::registry_held(nvs),
     };
     let slot = policy_engine.find_slot_by_pubkey(master_slot, client_hex);
     // The one-card rule on the passes that may raise the card. Never on the

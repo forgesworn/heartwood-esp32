@@ -5617,6 +5617,72 @@ fn reconcile_lowers_the_count_only_over_damage_read_twice() {
     assert_eq!(nvs.backend.get("pcnt"), Some(vec![0]));
 }
 
+/// An `add` whose count write lands but reports an error (#333 review, S1)
+/// leaves the key on flash and not in RAM, with no hold. A retried derive
+/// used to store it a second time, and removing it then left the other copy
+/// to load after a restart. `add` now reads the registry under the count on
+/// flash and answers a key already there as stored, so the caller puts it
+/// in RAM and the key is held once.
+#[test]
+fn a_count_written_with_an_error_never_stores_a_key_twice() {
+    let (mut nvs, _engine, _) = three_saved_tables(1);
+    let mut held = seed_registry(&mut nvs, Base::Entries(5));
+    let key = persona_key(0xee);
+    nvs.backend.fail_once(NvsOp::SetBlob, "pcnt", FaultKind::WriteCommitsWithError);
+    assert!(personas::add(&mut nvs, 0, "nostr:persona:new", 1, None, &key, Drop).is_err());
+    nvs.backend.clear_faults();
+    let before = (chunks(&nvs), nvs.backend.get("pcnt"));
+    nvs.backend.take_log();
+    assert_eq!(personas::add(&mut nvs, 0, "nostr:persona:new", 1, None, &key, Drop), Ok(()), "the retry answers stored");
+    assert!(nvs.backend.take_log().iter().all(|(_, op)| *op != NvsOp::SetBlob), "the retry wrote");
+    assert_eq!((chunks(&nvs), nvs.backend.get("pcnt")), before);
+    held.push((0, "nostr:persona:new".into(), 1, None, key));
+    assert_eq!(full(&boot_registry(&mut nvs)), held, "once");
+    assert_eq!(personas::remove_by_pubkey(&mut nvs, &key), Ok(true));
+    held.pop();
+    assert_eq!(full(&boot_registry(&mut nvs)), held, "removed for good");
+}
+
+/// A boot load that misses entries flash holds (#333 review, S2 and S3:
+/// the layout probe, or a chunk read, failing once after the count was
+/// read) holds derives until a restart, as an unreadable count does: RAM
+/// lacks those personas, and a derive of one would store it again.
+#[test]
+fn a_load_that_misses_entries_holds_derives_until_a_restart() {
+    for (case, key) in [("layout probe", "pcnt"), ("chunk read", "pc0")] {
+        let (mut nvs, _engine, _) = three_saved_tables(1);
+        let held = seed_registry(&mut nvs, Base::Entries(5));
+        boot_until_reconcile(&mut nvs);
+        personas::reconcile_count(&mut nvs).unwrap();
+        personas::trim_past_count(&mut nvs).unwrap();
+        nvs.backend.fail_once(NvsOp::BlobLen, key, FaultKind::ReadError);
+        let loaded = personas::load_all(&nvs);
+        nvs.backend.clear_faults();
+        assert!(loaded.len() < held.len(), "{case}: loaded {}", loaded.len());
+        let before = (chunks(&nvs), nvs.backend.get("pcnt"));
+        assert_eq!(personas::capacity_check(&nvs, Drop), Err(personas::REGISTRY_NEEDS_RESTART), "{case}");
+        assert_eq!(personas::registrations_that_fit(&nvs, 4), 0, "{case}");
+        assert!(personas::registry_held(&nvs), "{case}");
+        let (m, purpose, index, name, pubkey) = &held[0];
+        assert_eq!(
+            personas::add(&mut nvs, *m, purpose, *index, name.as_deref(), pubkey, Drop),
+            Err(personas::REGISTRY_NEEDS_RESTART),
+            "{case}"
+        );
+        assert_eq!((chunks(&nvs), nvs.backend.get("pcnt")), before, "{case}: the hold wrote");
+        assert_eq!(full(&boot_registry(&mut nvs)), held, "{case}: each key once");
+        assert!(!personas::registry_held(&nvs), "{case}: the restart lifts the hold");
+    }
+    // An unreadable count reads as held too, for the bundle's refusal.
+    let (nvs, _engine, _) = three_saved_tables(1);
+    nvs.backend.seed("pcnt", &[5]);
+    assert!(!personas::registry_held(&nvs));
+    nvs.backend.push_fault(Fault { op: NvsOp::GetBlob, key: Some("pcnt".into()), remaining_calls: usize::MAX, kind: FaultKind::ReadError });
+    assert!(personas::registry_held(&nvs));
+    assert_eq!(personas::capacity_check(&nvs, Drop), Err(personas::REGISTRY_NEEDS_RESTART));
+    nvs.backend.clear_faults();
+}
+
 /// What code 8 promises, stated precisely (reviewer's R2): every entry the
 /// board loads is as it was and nothing past the count is loaded, but an
 /// empty chunk blob past the count (a removal to a chunk boundary leaves

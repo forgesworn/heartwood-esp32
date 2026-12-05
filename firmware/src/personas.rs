@@ -335,6 +335,20 @@ fn chunk_as_stored(nvs: &EspNvs<NvsDefault>, chunk: u8) -> Result<StoredChunk, &
     }
 }
 
+/// Whether `pubkey` is stored under the count, read from flash.
+fn stored_under_count(nvs: &EspNvs<NvsDefault>, pubkey: &[u8; 32]) -> Result<bool, &'static str> {
+    let count = usize::from(read_count_key_strict(nvs, COUNT_KEY)?);
+    let mut chunk = 0u8;
+    while usize::from(chunk) * CHUNK_CAPACITY < count {
+        let span = (count - usize::from(chunk) * CHUNK_CAPACITY).min(CHUNK_CAPACITY);
+        if read_chunk(nvs, chunk)?.iter().take(span).any(|p| &p.pubkey == pubkey) {
+            return Ok(true);
+        }
+        chunk += 1;
+    }
+    Ok(false)
+}
+
 /// Write one entry in place via a chunk read-modify-write.
 fn write_entry(
     nvs: &mut EspNvs<NvsDefault>,
@@ -359,11 +373,15 @@ fn write_entry(
 /// error log (its personas stop being served until re-derived); this mirrors
 /// the per-entry skip the legacy loader did.
 pub fn load_all(nvs: &EspNvs<NvsDefault>) -> Vec<LoadedPersona> {
+    // Any read that fails from here leaves RAM without personas flash
+    // holds, and a derive of one would store it twice: hold derives and
+    // persona restores until a restart loads the registry again.
     match packed_format(nvs) {
         Ok(true) => {}
         Ok(false) => return legacy_load_all(nvs),
         Err(e) => {
-            log::error!("Persona registry unreadable: {e}");
+            log::error!("Persona registry unreadable: {e}; derives wait for a restart");
+            hold_registry_until_restart();
             return Vec::new();
         }
     }
@@ -393,7 +411,10 @@ pub fn load_all(nvs: &EspNvs<NvsDefault>) -> Vec<LoadedPersona> {
                 );
                 out.extend(entries.into_iter().take(span).map(to_loaded));
             }
-            Err(e) => log::error!("Failed to load persona chunk {chunk}: {e}"),
+            Err(e) => {
+                log::error!("Failed to load persona chunk {chunk}: {e}; derives wait for a restart");
+                hold_registry_until_restart();
+            }
         }
         chunk += 1;
     }
@@ -448,7 +469,7 @@ pub fn capacity_check(nvs: &EspNvs<NvsDefault>, room: AvatarRoom) -> Result<(), 
     }
     // Strict: a count read as 0 on an error would place the next persona at
     // the start of pc0 (`add` cuts the chunk back to the count).
-    let count = read_count_strict(nvs)?;
+    let count = read_count_strict(nvs).map_err(|_| REGISTRY_NEEDS_RESTART)?;
     if count >= MAX_PERSONAS {
         return Err("identity storage full: this device holds its maximum number of personas — remove an unused one first");
     }
@@ -522,6 +543,23 @@ pub fn add(
     room: AvatarRoom,
 ) -> Result<(), &'static str> {
     resume_pending_removal(nvs)?;
+    if registry_waits_for_restart() {
+        return Err(REGISTRY_NEEDS_RESTART);
+    }
+    // RAM is not the only authority: a count write that landed but reported
+    // an error, or a load that missed entries, leaves a key on flash that
+    // RAM lacks. Storing it again would serve one key twice and make the
+    // board's export refuse to import; it is already registered, so answer
+    // as for one RAM knows, and the caller puts it in RAM.
+    let on_flash = match packed_format(nvs) {
+        Ok(true) => stored_under_count(nvs, pubkey).map_err(|_| REGISTRY_NEEDS_RESTART)?,
+        Ok(false) => false,
+        Err(_) => return Err(REGISTRY_NEEDS_RESTART),
+    };
+    if on_flash {
+        log::warn!("persona already stored on flash, not in RAM: not stored again");
+        return Ok(());
+    }
     capacity_check(nvs, room)?;
 
     if !packed_format(nvs)? {
@@ -1032,8 +1070,14 @@ pub fn retry_needs_restart(nvs: &EspNvs<NvsDefault>, additions: &[(u8, heartwood
 /// The same hold, as `add` and every derive answer it ([`capacity_check`]):
 /// a persona derived now could be one flash already holds under the count
 /// RAM does not serve, and adding it again would store it twice.
-pub const REGISTRY_NEEDS_RESTART: &str =
-    "identity storage needs a restart: an earlier restore could not read back its persona count; restart the board, then try again";
+pub const REGISTRY_NEEDS_RESTART: &str = heartwood_common::persona_pack::REGISTRY_NEEDS_RESTART;
+
+/// Whether persona registrations wait for a restart: the hold is set, or
+/// the count cannot be read. A bundle's pre-card check uses it to answer
+/// with [`REGISTRY_NEEDS_RESTART`] rather than storage full.
+pub fn registry_held(nvs: &EspNvs<NvsDefault>) -> bool {
+    registry_waits_for_restart() || read_count_strict(nvs).is_err()
+}
 
 #[cfg(not(test))]
 static REGISTRY_WAITS_FOR_RESTART: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);

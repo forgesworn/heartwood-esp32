@@ -5340,7 +5340,7 @@ fn ending_b_is_cleared_by_a_retry_without_a_restart() {
     });
     nvs.backend.clear_faults();
     let end = end_of(&outcome).unwrap();
-    assert_eq!(restore_failure_screen(RestoreTables::RolledBack, end), Some(RestoreFailureScreen::RetryRestore), "remove");
+    assert_eq!(restore_failure_screen(RestoreTables::RolledBack, end, personas::retry_needs_restart(&nvs, &additions)), Some(RestoreFailureScreen::RetryRestore), "remove");
     assert_eq!(personas::restore_room(&nvs, &additions, 0), Ok(()), "remove: refused");
     assert_eq!(personas::restore_with(&mut nvs, &additions, |_| Ok::<_, ()>(())), RegistryRestore::Applied(()), "remove");
     let mut want = held.clone();
@@ -5367,7 +5367,7 @@ fn ending_b_is_cleared_by_a_retry_without_a_restart() {
     });
     nvs.backend.clear_faults();
     let end = end_of(&outcome).unwrap();
-    assert_eq!(restore_failure_screen(RestoreTables::RolledBack, end), Some(RestoreFailureScreen::RetryRestore), "cut-back");
+    assert_eq!(restore_failure_screen(RestoreTables::RolledBack, end, personas::retry_needs_restart(&nvs, &additions)), Some(RestoreFailureScreen::RetryRestore), "cut-back");
     let room = personas::restore_room(&nvs, &additions, 0);
     let retried = personas::restore_with(&mut nvs, &additions, |_| Ok::<_, ()>(()));
     eprintln!("cut-back retry without a restart: room {room:?}, outcome {retried:?}");
@@ -5376,4 +5376,169 @@ fn ending_b_is_cleared_by_a_retry_without_a_restart() {
     let mut want = held.clone();
     want.extend(added_entries(&additions));
     assert_eq!(full(&boot_registry(&mut nvs)), want, "cut-back");
+}
+
+// ---------------------------------------------------------------------------
+// Review of #331 and #332 (beta.49 follow-ups).
+// ---------------------------------------------------------------------------
+
+/// Ending (b) over a retry whose chunk held a prefix and outgrows one NVS
+/// chunk (over 400 B): a failed write of it blocks the key until a restart,
+/// so a same-boot retry cannot write it. The screen says so (reviewer's R7):
+/// "Restart board / then retry", and after a restart the same retry
+/// succeeds. The forward write landing with an error, and the cut-back
+/// failing, both reach it.
+#[test]
+fn ending_b_with_a_blocked_key_says_restart_then_retry() {
+    use heartwood_common::backup::{restore_answer, restore_failure_screen, ImportRefusal, RestoreFailureScreen, RestoreTables};
+    for (case, kind) in [("forward write lands with an error", FaultKind::WriteCommitsWithError), ("cut-back fails", FaultKind::WriteFailBeforeCommit)] {
+        let (mut nvs, _engine, _) = three_saved_tables(1);
+        let held = seed_one_identity(&mut nvs, 16);
+        let additions = persona_additions(&[0; 12]);
+        let prefix: Vec<PackedPersona> = additions[..7]
+            .iter()
+            .map(|(m, p)| PackedPersona { master_slot: *m, index: p.index, pubkey: p.pubkey, purpose: p.purpose.clone(), name: p.name.clone() })
+            .collect();
+        let encoded = heartwood_common::persona_pack::encode_chunk(&prefix).unwrap();
+        assert!(encoded.len() > 400, "{case}: the leftover must outgrow one NVS chunk");
+        nvs.backend.seed("pc1", &encoded);
+        let _ = boot_tolerant(&mut nvs);
+        assert!(!personas::retry_needs_restart(&nvs, &additions), "{case}: nothing blocked yet");
+        let outcome = if case.starts_with("forward") {
+            nvs.backend.fail_once(NvsOp::SetBlob, "pc1", kind);
+            personas::restore_with(&mut nvs, &additions, |_| Err::<(), ()>(()))
+        } else {
+            personas::restore_with(&mut nvs, &additions, |nvs| {
+                nvs.backend.fail_once(NvsOp::SetBlob, "pc1", kind);
+                Err::<(), ()>(())
+            })
+        };
+        nvs.backend.clear_faults();
+        let tables = match outcome {
+            RegistryRestore::RegistryFailed { .. } => RestoreTables::NotRun,
+            _ => RestoreTables::RolledBack,
+        };
+        let end = end_of(&outcome).unwrap();
+        assert_eq!(end, RegistryEnd { count: RegistryCount::Base, left_behind: true }, "{case}");
+        assert_eq!(restore_answer(tables, end).refusal, Some(ImportRefusal::StorageFault), "{case}");
+        let blocked = personas::retry_needs_restart(&nvs, &additions);
+        assert!(blocked, "{case}: pc1 is blocked");
+        assert_eq!(restore_failure_screen(tables, end, blocked), Some(RestoreFailureScreen::RestartThenRetry), "{case}");
+        // A same-boot retry fails, as the screen says it would.
+        assert_ne!(personas::restore_with(&mut nvs, &additions, |_| Ok::<(), ()>(())), RegistryRestore::Applied(()), "{case}");
+        // After the restart it clears.
+        let _ = boot_tolerant(&mut nvs);
+        assert!(!personas::retry_needs_restart(&nvs, &additions), "{case}: a restart unblocks");
+        retry_succeeds(&mut nvs, &held, &additions, &format!("{case}: after the restart"));
+    }
+    // A fresh board blocks nothing.
+    let (nvs, _engine, _) = three_saved_tables(1);
+    let additions = persona_additions(&[0, 1]);
+    assert!(!personas::retry_needs_restart(&nvs, &additions));
+}
+
+/// An ordinary `add` while `pcnt` cannot be read (reviewer's R1) used to read
+/// the count as 0, cut pc0 back to nothing and write one entry: ten personas
+/// became one. Every count read that places or sizes a write is strict now:
+/// `add`, `capacity_check`, `registrations_that_fit`, and the legacy-count
+/// guards in `add` and the restore's base.
+#[test]
+fn an_unreadable_count_never_places_a_write() {
+    let (mut nvs, _engine, _) = three_saved_tables(1);
+    let held = seed_registry(&mut nvs, Base::Entries(10));
+    let before = (chunks(&nvs), nvs.backend.get("pcnt"));
+    nvs.backend.push_fault(Fault { op: NvsOp::GetBlob, key: Some("pcnt".into()), remaining_calls: 3, kind: FaultKind::ReadError });
+    let added = personas::add(&mut nvs, 1, "nostr:persona:new", 1, Some("new"), &persona_key(0xee), Drop);
+    nvs.backend.clear_faults();
+    assert!(added.is_err(), "R1: {added:?}");
+    assert_eq!((chunks(&nvs), nvs.backend.get("pcnt")), before, "R1: changed");
+    assert_eq!(full(&boot_tolerant(&mut nvs)), held, "R1");
+
+    // The pre-checks: refuse, or fit nothing, rather than read 0.
+    let (mut nvs, _engine, _) = three_saved_tables(1);
+    seed_registry(&mut nvs, Base::Entries(10));
+    nvs.backend.push_fault(Fault { op: NvsOp::GetBlob, key: Some("pcnt".into()), remaining_calls: usize::MAX, kind: FaultKind::ReadError });
+    assert!(personas::capacity_check(&nvs, Drop).is_err());
+    assert_eq!(personas::registrations_that_fit(&nvs, 4), 0);
+    assert!(personas::restore_room(&nvs, &persona_additions(&[0]), 0).is_err());
+    nvs.backend.clear_faults();
+    assert!(personas::capacity_check(&nvs, Drop).is_ok());
+    assert_eq!(personas::registrations_that_fit(&nvs, 4), 4);
+
+    // A legacy count that cannot be read, no `pcnt`: `add` would write
+    // `pcnt` = 0 over a legacy registry and hide it; it refuses instead.
+    let (mut nvs, _engine, _) = three_saved_tables(1);
+    nvs.backend.seed("persona_count", &[2]);
+    nvs.backend.push_fault(Fault { op: NvsOp::GetBlob, key: Some("persona_count".into()), remaining_calls: usize::MAX, kind: FaultKind::ReadError });
+    assert!(personas::add(&mut nvs, 0, "nostr:persona:new", 1, None, &persona_key(0xed), Drop).is_err());
+    assert!(personas::restore_room(&nvs, &persona_additions(&[0]), 0).is_err());
+    assert!(!nvs.backend.contains("pcnt"), "a count written over a legacy registry");
+    nvs.backend.clear_faults();
+}
+
+/// A restore whose count could not be read back holds the registry until a
+/// restart (reviewer's R6): flash holds the additions, RAM does not, and a
+/// derive of one used to store it a second time, after which the board's
+/// own backup refused to import (code 1). Every add now refuses with the
+/// restart words, as does a boot that cannot read the count; after the
+/// restart each key is stored once.
+#[test]
+fn the_restart_hold_stops_a_derive_storing_a_key_twice() {
+    let (mut nvs, _engine, _) = three_saved_tables(1);
+    let held = seed_registry(&mut nvs, Base::Entries(5));
+    let additions = persona_additions(&[0, 0, 0]);
+    let outcome = personas::restore_with(&mut nvs, &additions, |nvs| {
+        nvs.backend.fail_once(NvsOp::SetBlob, "pcnt", FaultKind::WriteFailBeforeCommit);
+        nvs.backend.push_fault(Fault { op: NvsOp::GetBlob, key: Some("pcnt".into()), remaining_calls: 2, kind: FaultKind::ReadError });
+        Err::<(), ()>(())
+    });
+    nvs.backend.clear_faults();
+    assert_eq!(end_of(&outcome).unwrap().count, RegistryCount::Unknown);
+    let before = (chunks(&nvs), nvs.backend.get("pcnt"));
+    let (m, p) = &additions[0];
+    assert_eq!(personas::capacity_check(&nvs, Drop), Err(personas::REGISTRY_NEEDS_RESTART));
+    assert_eq!(personas::registrations_that_fit(&nvs, 4), 0);
+    assert_eq!(
+        personas::add(&mut nvs, *m, &p.purpose, p.index, p.name.as_deref(), &p.pubkey, Drop),
+        Err(personas::REGISTRY_NEEDS_RESTART)
+    );
+    assert_eq!((chunks(&nvs), nvs.backend.get("pcnt")), before, "the hold wrote");
+    let mut want = held.clone();
+    want.extend(added_entries(&additions));
+    let loaded = boot_registry(&mut nvs);
+    assert_eq!(full(&loaded), want, "after the restart, each key once");
+    assert!(personas::capacity_check(&nvs, Drop).is_ok(), "the restart lifts the hold");
+
+    // A boot whose count read fails loads nothing and holds derives.
+    let (mut nvs, _engine, _) = three_saved_tables(1);
+    let held = seed_registry(&mut nvs, Base::Entries(5));
+    nvs.backend.fail_once(NvsOp::GetBlob, "pcnt", FaultKind::ReadError);
+    let loaded = personas::load_all(&nvs);
+    assert!(loaded.is_empty());
+    let (m, purpose, index, name, key) = &held[0];
+    assert_eq!(personas::add(&mut nvs, *m, purpose, *index, name.as_deref(), key, Drop), Err(personas::REGISTRY_NEEDS_RESTART));
+    assert_eq!(full(&boot_registry(&mut nvs)), held);
+}
+
+/// What code 8 promises, stated precisely (reviewer's R2): every entry the
+/// board loads is as it was and nothing past the count is loaded, but an
+/// empty chunk blob past the count (a removal to a chunk boundary leaves
+/// one) may be removed by the rollback, and entries past the count inside
+/// the count's own chunk stay until the boot trim. Every chunk that held an
+/// entry is byte for byte as it was.
+#[test]
+fn code_8_keeps_every_entry_but_may_drop_an_empty_chunk() {
+    use heartwood_common::backup::{restore_answer, ImportRefusal, RestoreTables};
+    let (mut nvs, _engine, _) = three_saved_tables(1);
+    let held = seed_registry(&mut nvs, Base::Entries(16));
+    nvs.backend.seed("pc1", &heartwood_common::persona_pack::encode_chunk(&[]).unwrap());
+    let before = chunks(&nvs);
+    let outcome = personas::restore_with(&mut nvs, &persona_additions(&[0, 1, 2]), |_| Err::<(), ()>(()));
+    let answer = restore_answer(RestoreTables::RolledBack, end_of(&outcome).unwrap());
+    assert_eq!(answer.refusal, Some(ImportRefusal::StorageFailed));
+    assert_eq!(full(&boot_registry(&mut nvs)), held);
+    let now = chunks(&nvs);
+    assert_eq!(now[0], before[0], "pc0 held entries: byte for byte");
+    assert!(now[1].is_none(), "the empty pc1 blob was removed");
+    assert_eq!(&now[2..], &before[2..]);
 }

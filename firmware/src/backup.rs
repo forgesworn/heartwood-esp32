@@ -247,12 +247,21 @@ fn export_summary(
 /// loaded) and those it cannot (the stored count less those: a chunk that
 /// would not read, or an identity that is not loaded). Read-only.
 fn registry_counts(nvs: &EspNvs<NvsDefault>, loaded_masters: &[LoadedMaster], loaded_personas: &[LoadedPersona]) -> (usize, u32) {
-    let exported = loaded_personas
+    let selection = export_selection(loaded_masters, loaded_personas);
+    let exported = selection.iter().filter(|carried| **carried).count();
+    // A repeated key is carried once, and is not unreadable: the entry is
+    // read, it is the same key.
+    let readable = loaded_personas
         .iter()
         .filter(|p| loaded_masters.iter().any(|m| m.slot == p.master_slot) && exportable(p))
         .count();
+    if readable > exported {
+        log::warn!("[backup] {} persona registry entr(ies) repeat a key and are exported once", readable - exported);
+    }
+    // Loose read: this only reports (a count that cannot be read reads 0,
+    // and the export says nothing is missing it cannot see).
     let stored = usize::from(crate::personas::read_count(nvs));
-    let unreadable = stored.saturating_sub(exported);
+    let unreadable = stored.saturating_sub(readable);
     if unreadable > 0 {
         log::warn!("[backup] {unreadable} persona registry entr(ies) cannot be exported this boot");
     }
@@ -489,6 +498,17 @@ fn exportable(p: &LoadedPersona) -> bool {
     heartwood_common::backup::exportable_persona(&p.purpose, p.name.as_deref())
 }
 
+/// Which of `loaded_personas` an export carries
+/// (`backup::export_selection`): an exportable entry of a loaded identity,
+/// each key once. One selection drives the card's count, the header and the
+/// stream, so they agree.
+fn export_selection(loaded_masters: &[LoadedMaster], loaded_personas: &[LoadedPersona]) -> Vec<bool> {
+    let entries: Vec<(u8, [u8; 32], bool)> =
+        loaded_personas.iter().map(|p| (p.master_slot, p.pubkey, exportable(p))).collect();
+    let loaded: Vec<u8> = loaded_masters.iter().map(|m| m.slot).collect();
+    heartwood_common::backup::export_selection(&entries, &loaded)
+}
+
 fn export_personas<'a>(
     metadata: &[(&LoadedMaster, String)],
     loaded_personas: &'a [LoadedPersona],
@@ -497,13 +517,18 @@ fn export_personas<'a>(
     if version != stream::STREAM_VERSION_PERSONAS {
         return Vec::new();
     }
+    let loaded: Vec<(u8, [u8; 32], bool)> =
+        loaded_personas.iter().map(|p| (p.master_slot, p.pubkey, exportable(p))).collect();
+    let slots: Vec<u8> = metadata.iter().map(|(m, _)| m.slot).collect();
+    let selection = heartwood_common::backup::export_selection(&loaded, &slots);
     metadata
         .iter()
         .map(|(m, _)| {
             loaded_personas
                 .iter()
-                .filter(|p| p.master_slot == m.slot && exportable(p))
-                .map(|p| ExportPersona { purpose: &p.purpose, index: p.index, name: p.name.as_deref(), pubkey: p.pubkey })
+                .zip(&selection)
+                .filter(|(p, carried)| **carried && p.master_slot == m.slot)
+                .map(|(p, _)| ExportPersona { purpose: &p.purpose, index: p.index, name: p.name.as_deref(), pubkey: p.pubkey })
                 .collect()
         })
         .collect()
@@ -773,10 +798,12 @@ fn restore_staged(
         }
     };
 
-    // The carried personas (stream version 2), before the card, by keys and
-    // counts only: what the board already serves keeps its own entry and
-    // label; the rest must fit the registry and the flash beside the tables
-    // the hold writes next (code 13). Nothing is derived here: whether a
+    // The carried personas (stream version 2), before the card: what the
+    // board already serves keeps its own entry and label (by key); the rest
+    // must fit the registry and the flash beside the tables the hold writes
+    // next, and any plaintext entries stored past the count must be exactly
+    // what this restore writes there (`personas::restore_room`, comparing
+    // them with what the host sent), or code 13. Nothing is derived here: whether a
     // key is this identity's persona is checked only after the hold
     // (`verify_staged_personas`), so no answer depends on it without a
     // press. Nothing is written either way.
@@ -879,6 +906,9 @@ fn restore_staged(
             ),
         };
         let answer = heartwood_common::backup::restore_answer(tables, registry);
+        // Read before the additions move into RAM: whether the same
+        // backup's retry must wait for a restart.
+        let retry_blocked = answer.refusal.is_some() && crate::personas::retry_needs_restart(nvs, &additions);
         if answer.registry_new {
             // Served from now on: into RAM only once flash holds them, so
             // the relay loop's next re-subscribe adds them to its `#p` filter.
@@ -894,11 +924,14 @@ fn restore_staged(
         if let Some(code) = answer.refusal {
             // Ending (b), entries this restore wrote left past a count that
             // is back, is cleared by retrying the same backup (design 7.9
-            // item 14); every other code 9 keeps its screen.
-            use heartwood_common::backup::RestoreFailureScreen as Screen;
-            crate::oled::show_error(display, match heartwood_common::backup::restore_failure_screen(tables, registry) {
-                Some(Screen::StorageError) => "Restore failed\nStorage error",
-                Some(Screen::RetryRestore) => "Restore failed\nRetry the restore",
+            // item 14), after a restart when a key that retry writes is
+            // blocked this boot; every other code 9 keeps its screen.
+            use heartwood_common::backup::RestoreFailureScreen as S;
+            let screen = heartwood_common::backup::restore_failure_screen(tables, registry, retry_blocked);
+            crate::oled::show_error(display, match screen {
+                Some(S::StorageError) => "Restore failed\nStorage error",
+                Some(S::RetryRestore) => "Restore failed\nRetry the restore",
+                Some(S::RestartThenRetry) => "Restart board\nthen retry",
                 _ => "Storage fault\nUse USB recovery",
             });
             // Long enough to read: it flashed past before Sapwood repainted.

@@ -1265,9 +1265,13 @@ pub enum ImportRefusal {
     /// start afresh and not rewrite identically (it needs repair; the bytes
     /// are kept for a raw-dump recovery; entries that are exactly a prefix
     /// of what the restore writes there, as a cut try of the same backup
-    /// leaves, are not refused). Refused before the card (it reveals only counts and which
-    /// keys exist); nothing was changed. A host offers the restore without personas, so a
-    /// backup from a larger board still restores its pairings.
+    /// leaves, are not refused), or waits for a restart (a restore's count
+    /// could not be read back). Refused before the card; nothing was
+    /// changed. What it reveals: counts, which keys the board serves, and
+    /// whether plaintext entries stored past the count equal what the host
+    /// sent, all readable from flash by anyone with USB access (design 7.9
+    /// item 15); nothing is derived. A host offers the restore without
+    /// personas, so a backup from a larger board still restores its pairings.
     PersonaRoom = 13,
 }
 
@@ -1369,6 +1373,24 @@ pub fn restore_answer(tables: RestoreTables, registry: RegistryEnd) -> RestoreAn
     RestoreAnswer { refusal, registry_new }
 }
 
+/// Which registry entries an export carries, by position: each of
+/// `entries` (identity slot, key, whether [`exportable_persona`] passes it)
+/// whose identity is in `loaded`, that is exportable, and whose key no
+/// earlier carried entry has. A key stored twice (a derive while a
+/// restore's count could not be read back stored one, before
+/// `personas::REGISTRY_NEEDS_RESTART` held derives) is carried once, since
+/// an import refuses a stream with a key twice (code 1); nothing is lost,
+/// the copies being one key. A file already written with a key twice still
+/// refuses: import stays strict.
+pub fn export_selection(entries: &[(u8, [u8; 32], bool)], loaded: &[u8]) -> Vec<bool> {
+    let mut carried = Vec::with_capacity(entries.len());
+    for (i, (slot, key, exportable)) in entries.iter().enumerate() {
+        let first = !entries[..i].iter().zip(&carried).any(|((_, k, _), took)| *took && k == key);
+        carried.push(*exportable && loaded.contains(slot) && first);
+    }
+    carried
+}
+
 /// The board's screen for a restore that failed after the hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestoreFailureScreen {
@@ -1379,20 +1401,28 @@ pub enum RestoreFailureScreen {
     /// They are exactly a prefix of what the same backup writes there, so
     /// retrying it clears them (firmware `personas::past_count_check`).
     RetryRestore,
+    /// Ending (b) when a key the retry must write cannot be written again
+    /// until a restart (a failed write over one NVS chunk blocks its key,
+    /// `nvs_budget::FailedWrites`): a retry before then fails, after it the
+    /// same retry clears the entries.
+    RestartThenRetry,
     /// Every other code 9: the count not back or unreadable, or tables
     /// that could not be put back.
     StorageFault,
 }
 
 /// Which screen a failed restore shows, from the same two inputs as
-/// [`restore_answer`]; `None` when it was restored.
-pub fn restore_failure_screen(tables: RestoreTables, registry: RegistryEnd) -> Option<RestoreFailureScreen> {
+/// [`restore_answer`] and whether a retry of the same backup must wait for
+/// a restart (`retry_blocked`: firmware `personas::retry_needs_restart`, a
+/// key the retry writes blocked this boot or the registry held); `None`
+/// when it was restored.
+pub fn restore_failure_screen(tables: RestoreTables, registry: RegistryEnd, retry_blocked: bool) -> Option<RestoreFailureScreen> {
     let leftovers_only = registry == RegistryEnd { count: RegistryCount::Base, left_behind: true };
     match restore_answer(tables, registry).refusal {
         None => None,
         Some(ImportRefusal::StorageFailed) => Some(RestoreFailureScreen::StorageError),
         Some(_) if leftovers_only && matches!(tables, RestoreTables::NotRun | RestoreTables::RolledBack) => {
-            Some(RestoreFailureScreen::RetryRestore)
+            Some(if retry_blocked { RestoreFailureScreen::RestartThenRetry } else { RestoreFailureScreen::RetryRestore })
         }
         Some(_) => Some(RestoreFailureScreen::StorageFault),
     }
@@ -1871,6 +1901,28 @@ pub(crate) fn lenient_count<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u3
 #[cfg(test)]
 mod tests {
     #[test]
+    fn an_export_carries_each_key_once() {
+        let k = |n: u8| [n; 32];
+        // (slot, key, exportable): a key twice on one identity, a key on two
+        // identities, an unexportable first copy, an unloaded identity.
+        let entries = [
+            (0, k(1), true),
+            (0, k(2), true),
+            (0, k(1), true),
+            (1, k(2), true),
+            (1, k(3), false),
+            (1, k(3), true),
+            (2, k(4), true),
+            (1, k(4), true),
+        ];
+        assert_eq!(
+            super::export_selection(&entries, &[0, 1]),
+            [true, true, false, false, false, true, false, true],
+        );
+        assert_eq!(super::export_selection(&[], &[0]), Vec::<bool>::new());
+    }
+
+    #[test]
     fn a_restore_answer_follows_what_is_on_flash() {
         use super::{restore_answer, ImportRefusal as R, RegistryCount as C, RegistryEnd, RestoreTables as T};
         let end = |count, left_behind| RegistryEnd { count, left_behind };
@@ -1895,16 +1947,20 @@ mod tests {
                     };
                     assert_eq!(got, want, "{tables:?} {count:?} left behind {left_behind}");
                     // The screen: code 8, ending (b) (retry the same
-                    // backup), or every other code 9.
+                    // backup, after a restart when the retry's keys are
+                    // blocked), or every other code 9.
                     use super::RestoreFailureScreen as S;
-                    let screen = super::restore_failure_screen(tables, end(count, left_behind));
-                    let want_screen = match (want.refusal, tables, count, left_behind) {
-                        (None, ..) => None,
-                        (Some(R::StorageFailed), ..) => Some(S::StorageError),
-                        (_, T::NotRun | T::RolledBack, C::Base, true) => Some(S::RetryRestore),
-                        _ => Some(S::StorageFault),
-                    };
-                    assert_eq!(screen, want_screen, "{tables:?} {count:?} left behind {left_behind}: screen");
+                    for blocked in [false, true] {
+                        let screen = super::restore_failure_screen(tables, end(count, left_behind), blocked);
+                        let want_screen = match (want.refusal, tables, count, left_behind) {
+                            (None, ..) => None,
+                            (Some(R::StorageFailed), ..) => Some(S::StorageError),
+                            (_, T::NotRun | T::RolledBack, C::Base, true) if blocked => Some(S::RestartThenRetry),
+                            (_, T::NotRun | T::RolledBack, C::Base, true) => Some(S::RetryRestore),
+                            _ => Some(S::StorageFault),
+                        };
+                        assert_eq!(screen, want_screen, "{tables:?} {count:?} left behind {left_behind} blocked {blocked}: screen");
+                    }
                 }
             }
         }

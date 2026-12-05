@@ -786,8 +786,9 @@ top of the chunked backup's contract (chunked design 13.6):
    them.
 5. Words for code 12, "backup holds a persona this board's identity does
    not derive; restore without personas", and code 13, "board has no room
-   for the backup's personas, or its persona storage needs repair; restore
-   without personas". A refusal whose
+   for the backup's personas, or its persona storage needs repair or a
+   restart (follow the board's screen); restore without personas" (the
+   restart part since beta.49, 7.9 item 15). A refusal whose
    words end in "restore without personas" is the cue to offer that
    restore: the same file with every persona list dropped. Code 12 now
    arrives after the owner has held the RESTORE card, code 13 before any
@@ -797,7 +798,10 @@ top of the chunked backup's contract (chunked design 13.6):
    personas land exactly where the cut try put them (7.9 item 14). Only if
    that is refused too, offer the restore without personas. After code 9,
    too, a retry of the same file is safe to offer: where entries were left
-   past the count (the board shows "Retry the restore") it clears them;
+   past the count (the board shows "Retry the restore") it clears them at
+   once, and where it shows "Restart board / then retry" (a key the retry
+   writes is blocked this boot, 7.9 item 15) it clears them after a
+   restart;
    where the count stayed new the personas are already served and nothing
    is added; where the count could not be read the board refuses persona
    restores until it restarts (code 13 before the card, "Restart board /
@@ -993,7 +997,12 @@ top of the chunked backup's contract (chunked design 13.6):
     the check and cuts it back to those entries in place instead of
     removing it (removing only a chunk that held none), and
     `RegistryEnd::left_behind` means more past the count than before. So
-    code 8 still means every chunk is byte for byte as it was. One
+    code 8 still means every entry the board loads is as it was, nothing
+    past the count is loaded, and every chunk that held an entry is byte
+    for byte as it was; but an empty chunk blob past the count (which a
+    removal to a chunk boundary leaves) may be removed, and entries past
+    the count inside the count's own chunk stay until the boot trim (item
+    15). One
     difference stays from item 1: a board that had no `pcnt` and rolls back
     keeps the `pcnt` = 0 the restore wrote first, which reads the same.
     Before the card, the only new signal is whether uncounted plaintext
@@ -1007,7 +1016,9 @@ top of the chunked backup's contract (chunked design 13.6):
     tables back or never written, entries left past the count) now reads
     "Restore failed / Retry the restore" in place of "Storage fault / Use
     USB recovery", which named no procedure (`backup::restore_failure_screen`,
-    host-tested over every end); the other code 9 endings keep it. Host tests: a blank
+    host-tested over every end), or "Restart board / then retry" when a
+    key the retry writes is blocked until a restart (item 15); the other
+    code 9 endings keep it. Host tests: a blank
     board (no count, and `pcnt` = 0) cut after pc0 and after pc0 and pc1,
     five personas cut restoring 15 and fourteen restoring 17, each retried
     and loaded exactly; end state (b) retried; a different backup after a
@@ -1017,7 +1028,79 @@ top of the chunked backup's contract (chunked design 13.6):
     and refused for newer personas and for interleaved identities; a cut
     `add` at a boundary allowed only when the restore plans that entry
     there; and a rolled-back retry under a fault at each rollback write,
-    answering code 8 exactly when every chunk is as it was. The layout
+    answering code 8 exactly when every chunk is as it was (none of those
+    boards holds an empty chunk past the count). The layout
     across the count's chunk, the next whole chunk and the one after in
     part is tested on the pure function only, since the harness caps at 32
     personas.
+15. **Follow-ups from the review of #331 and #332** (beta.49).
+    - *"Retry the restore" could fail until a restart.* The rollback's
+      in-place writes go through `nvs::write_blob`, which refuses for the
+      rest of the boot any key whose failed write was over one NVS chunk
+      (400 B, `nvs_budget::FailedWrites`). A retry over a 7-entry leftover
+      (491 B) plans 12 entries (about 840 B); if its forward write lands
+      with an error, or its cut-back fails, the end is item 14's (b) and
+      every same-boot retry answered code 8 until a restart (the reviewer's
+      R7). Ending (b)'s screen now depends on whether a key the retry
+      writes, each chunk of its batch and `pcnt`, is blocked, or the
+      registry is held (`personas::retry_needs_restart`, read before the
+      additions move into RAM; an unreadable base counts as blocked):
+      "Restart board / then retry" if so, "Restore failed / Retry the
+      restore" otherwise (`backup::restore_failure_screen`, host-tested
+      with both). A blocked key also dooms a same-boot retry after ending
+      (a), which still answers code 8 after the hold; refusing such a
+      restore before the card would turn code 8 into code 13 for hosts, so
+      it is left as it is.
+    - *The restart hold now stops derives.* After an Unknown end, flash can
+      hold the new total while RAM lacks the additions, and a derive of
+      one stored it a second time; the board's own export then carried the
+      key twice and its import refused it (code 1). `capacity_check`
+      refuses while the hold is set (`personas::REGISTRY_NEEDS_RESTART`,
+      "identity storage needs a restart: ..."), so every `add` path does:
+      NIP-46 derives over relay and USB (`heartwood_derive`,
+      `heartwood_derive_persona`, the bundle press, which forwards the
+      words), and the post-request sweep in `transport.rs`;
+      `registrations_that_fit` fits none, so a bundle's pre-card check
+      refuses it as storage full. A boot whose count read fails
+      (`load_all`) now sets the same hold, since it loads nothing and the
+      same duplicate would follow. Export carries each key once
+      (`backup::export_selection`, one selection for the card, the header
+      and the stream; a repeat is not counted unreadable), so a board that
+      already holds a key twice, from any cause, can still back up and
+      restore. Import stays strict: a file already written with a key twice
+      still refuses.
+    - *`add` read the count loosely.* `read_count_key` answered 0 on any
+      error, so `add` with `pcnt` unreadable cut pc0 back to nothing and
+      wrote one entry (the reviewer's R1: ten personas became one). Every
+      read that places or sizes a write is strict now
+      (`read_count_key_strict`): `add`, `capacity_check`,
+      `registrations_that_fit` (an error fits none), `write_packed_count`'s
+      read-back, and the legacy-count guards in `add` and the restore's
+      base (a legacy count read as 0 would put `pcnt` over a legacy
+      registry). Loose, and why: `read_count` for the export's unreadable
+      figure and the pre-card room estimate (`restore_room` re-reads
+      strictly), `migrate_if_needed` (a failed read migrates nothing and
+      writes nothing; `add` then refuses), and `legacy_load_all` (loads
+      only).
+    - *Code 13's words* gain the board's screen: "board has no room for the
+      backup's personas, or its persona storage needs repair or a restart
+      (follow the board's screen); restore without personas" (heartwoodd
+      and `scripts/lib/backup-stream.mjs`); the wire code is unchanged.
+    - *Before the card.* The prefix check compares stored entries with what
+      the host sent, not keys and counts only. The reviewer ruled this
+      acceptable: a bridge-authenticated host learns at most whether
+      plaintext entries past the count equal what it sent, which is less
+      than an unauthenticated USB host can read from flash directly
+      (docs/SECURITY-MODEL.md, physical access); nothing is derived.
+    - *Code 8, precisely* (the reviewer's R2): every entry the board loads
+      is as it was and nothing past the count is loaded; every chunk that
+      held an entry is byte for byte as it was; an empty chunk blob past
+      the count may be removed, and entries past the count inside the
+      count's own chunk stay until the boot trim.
+    Host tests: R7 as `ending_b_with_a_blocked_key_says_restart_then_retry`
+    (both cases, then a restart), beside the unblocked
+    `ending_b_is_cleared_by_a_retry_without_a_restart`; R6 and the boot
+    case in `the_restart_hold_stops_a_derive_storing_a_key_twice`; R1 and
+    the audit's cases in `an_unreadable_count_never_places_a_write`; R2 in
+    `code_8_keeps_every_entry_but_may_drop_an_empty_chunk`;
+    `backup::an_export_carries_each_key_once`.

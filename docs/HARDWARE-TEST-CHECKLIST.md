@@ -4673,7 +4673,8 @@ and `largest_block` before and after each transfer.
 7. Room: on a board holding enough personas that the file's would pass the
    cap (64 on the T-Display), restore. Expected: code 13 before any card,
    "board has no room for the backup's personas, or its persona storage
-   needs repair; restore without personas", nothing changed; then
+   needs repair or a restart (follow the board's screen); restore without
+   personas", nothing changed; then
    `--without-personas` restores the pairings. The same refusal answers a
    board whose registry holds data past its count (step 9's power cut can
    leave that); the log names which. Correction (after beta.46): an empty
@@ -4711,8 +4712,12 @@ and `largest_block` before and after each transfer.
    any card, nothing changed (FIRMWARE_INFO's `nvs` figures as before),
    and `--without-personas` still restores its pairings. A restore that
    answers code 9 with "Restore failed / Retry the restore" on the board
-   (entries left past the count) is cleared the same way. Design 7.9 item
-   14; host tests `the_same_backup_retried_after_a_cut_restore_succeeds`
+   (entries left past the count) is cleared the same way at once; one that
+   shows "Restart board / then retry" (a key the retry writes failed over
+   one NVS chunk this boot and is blocked until a restart) is cleared only
+   after a restart: retry first without one and expect code 8 (host-tested
+   only, `ending_b_with_a_blocked_key_says_restart_then_retry`; the bench
+   cannot aim that fault). Design 7.9 items 14 and 15; host tests `the_same_backup_retried_after_a_cut_restore_succeeds`
    and its neighbours in `firmware_policy_host_tests.rs`.
 10. A beta.45 board (or a board flashed with it): `info`, `export`,
     `import --in <file>` with a version 2 file. Expected: version 1 both

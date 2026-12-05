@@ -627,8 +627,8 @@ pub fn valid_username(name: &str) -> bool {
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
 }
 
-/// `LNURLcash:<action>:<domain>:<username>[:<cx1>]`, the `cx1` exactly when
-/// the action binds one. `None` when it does not fit the action.
+/// The older `LNURLcash:<action>:<domain>:<username>[:<cx1>]` message.
+/// `None` when the cx1 does not fit the action.
 pub fn address_proof_message(
     action: AddressAction,
     domain: &str,
@@ -655,6 +655,35 @@ pub fn address_proof_digest(
     cx1: Option<&str>,
 ) -> Option<[u8; 32]> {
     address_proof_message(action, domain, username, cx1).map(|m| Sha256::digest(m.as_bytes()).into())
+}
+
+/// The current LUD-26 BIP-340 tagged digest.
+fn tagged_address_proof_digest(
+    action: AddressAction,
+    domain: &str,
+    username: &str,
+    cx1: Option<&str>,
+) -> Option<[u8; 32]> {
+    if action.binds_cx1() != cx1.is_some() {
+        return None;
+    }
+    let tag = match action {
+        AddressAction::Register => b"LNURLcash/register".as_slice(),
+        AddressAction::Update => b"LNURLcash/update".as_slice(),
+        AddressAction::Unregister => b"LNURLcash/unregister".as_slice(),
+    };
+    let domain = domain.as_bytes();
+    let name = username.as_bytes();
+    Some(match cx1 {
+        Some(cx1) => tagged_hash(tag, &[domain, b":", name, b":", cx1.as_bytes()]),
+        None => tagged_hash(tag, &[domain, b":", name]),
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProofFormat {
+    Legacy,
+    Tagged,
 }
 
 /// A key this device can sign an address proof with at a mint.
@@ -709,8 +738,12 @@ fn sign_by(
     action: AddressAction,
     cx1: Option<&str>,
 ) -> Result<AddressProof, &'static str> {
-    let digest = address_proof_digest(action, &spend_domain(request.host), request.username, cx1)
-        .ok_or("not a proof this device signs")?;
+    let domain = spend_domain(request.host);
+    let digest = match request.format {
+        ProofFormat::Legacy => address_proof_digest(action, &domain, request.username, cx1),
+        ProofFormat::Tagged => tagged_address_proof_digest(action, &domain, request.username, cx1),
+    }
+    .ok_or("not a proof this device signs")?;
     sign_address_proof(&proof_node(identity_secret, request.host, key)?, &digest)
 }
 
@@ -768,6 +801,7 @@ pub fn proof_key_of(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProofRequest<'a> {
     pub action: AddressAction,
+    pub format: ProofFormat,
     /// The mint as stored, port included (a legacy branch hashes it).
     pub host: &'a str,
     pub username: &'a str,
@@ -1063,6 +1097,33 @@ mod tests {
     }
 
     #[test]
+    fn matches_the_conformance_0_19_tagged_address_proofs() {
+        // Registration, both PUT signatures and unregistration from
+        // lnurlcash-conformance v0.19.0 vectors/part2.json. The seed of the
+        // first branch is the same as in the original LUD-26 fixture.
+        let vectors: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/lud26-tagged-address-proofs.json")).unwrap();
+        let original = fixture("lud26-part2");
+        let branch = &original["branches"][0];
+        let root = derive_cash_root(&hex_decode(text(branch, "seedHex")).unwrap()).unwrap();
+        let domain = text(branch, "domain");
+        let chain = share_chain_of(&service_root_at(&root, domain).unwrap()).unwrap();
+        for proof in vectors.as_array().unwrap() {
+            assert_eq!(text(proof, "domain"), domain);
+            let action = AddressAction::parse(text(proof, "action")).unwrap();
+            let digest = tagged_address_proof_digest(action, domain, text(proof, "username"), proof["cx1"].as_str()).unwrap();
+            assert_eq!(hex_encode(&digest), text(proof, "digest"));
+            let signer = (0..SHARE_LIMIT)
+                .map(|n| share_at(&chain, n).unwrap())
+                .find(|node| share_cx1_of(node).unwrap() == text(proof, "signerCx1"))
+                .unwrap();
+            let signed = sign_address_proof(&signer, &digest).unwrap();
+            assert_eq!(hex_encode(&signed.pubkey), text(proof, "signerPubkey"));
+            assert_eq!(hex_encode(&signed.signature), text(proof, "signature"));
+        }
+    }
+
+    #[test]
     fn the_message_has_a_cx1_exactly_when_the_action_binds_one() {
         let cx1 = Some("cx1abc");
         assert!(address_proof_message(AddressAction::Register, "d", "alice", None).is_none());
@@ -1353,7 +1414,7 @@ mod tests {
     }
 
     fn request(action: AddressAction, share: Option<u32>, signer: ProofKey) -> ProofRequest<'static> {
-        ProofRequest { action, host: "moneyer.dev", username: "alice", share, signer }
+        ProofRequest { action, format: ProofFormat::Legacy, host: "moneyer.dev", username: "alice", share, signer }
     }
 
     fn verify(proof: &AddressProof, action: AddressAction, cx1: Option<&str>, node: &CashNode) {

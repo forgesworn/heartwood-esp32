@@ -1,0 +1,52 @@
+[
+  {
+    "action": "register",
+    "domain": "mint.example",
+    "username": "alice",
+    "cx1": "cx1ee6n2jd2ed5d9ygsx5drsf966fs7jvwj35n4p6ur583ae8l4e3gq9c9wy0c8q8jzf0c9ld6llpv7gs8au2upca66gqnju2jcr4cwvrlnng987r",
+    "tag": "LNURLcash/register",
+    "message": "mint.example:alice:cx1ee6n2jd2ed5d9ygsx5drsf966fs7jvwj35n4p6ur583ae8l4e3gq9c9wy0c8q8jzf0c9ld6llpv7gs8au2upca66gqnju2jcr4cwvrlnng987r",
+    "digest": "58161abef0bd026f52fbd46b7406c8fcd116ad0b8f08783625f8035b0b62b482",
+    "signerCx1": "cx1ee6n2jd2ed5d9ygsx5drsf966fs7jvwj35n4p6ur583ae8l4e3gq9c9wy0c8q8jzf0c9ld6llpv7gs8au2upca66gqnju2jcr4cwvrlnng987r",
+    "signerPubkey": "e0ae23f0701e424bf05fb75ff859e440fde2b81c775a40272e2a581d70e60ff3",
+    "signature": "6960eb500f26a74b49a60d2a49f0c3862c734d55675a21fdae0e0bb9d9a5dbaba475638156c1c665dcf90feb313899dc1d87b5bd2ba674af07ac1db6c9fb29f3"
+  },
+  {
+    "role": "sig",
+    "action": "update",
+    "domain": "mint.example",
+    "username": "alice",
+    "cx1": "cx16ev8xsp8tcdfl6f9k0w8mq0k2quy4vw2pzvgrqr7dh9gq4gzazmqyn3dylhpqfynkwjecd773etxv7teevwtxqcrg6rt24zh3ednq0tzmzzgqd",
+    "tag": "LNURLcash/update",
+    "message": "mint.example:alice:cx16ev8xsp8tcdfl6f9k0w8mq0k2quy4vw2pzvgrqr7dh9gq4gzazmqyn3dylhpqfynkwjecd773etxv7teevwtxqcrg6rt24zh3ednq0tzmzzgqd",
+    "digest": "ee7ca8c42eae40aa537f587bc802d2812df228d78aa3df385ecb1bc2b17cbd5e",
+    "signerCx1": "cx1ee6n2jd2ed5d9ygsx5drsf966fs7jvwj35n4p6ur583ae8l4e3gq9c9wy0c8q8jzf0c9ld6llpv7gs8au2upca66gqnju2jcr4cwvrlnng987r",
+    "signerPubkey": "e0ae23f0701e424bf05fb75ff859e440fde2b81c775a40272e2a581d70e60ff3",
+    "signature": "1fafb63bf94dc7e3cbe2006eddd0f1145f698471e4c9f0794c9b7beded3938e2c11b1717970357c721e2f0b6c0bd2e59a9d28d22bb74d22fe7dfbb06c00f5665"
+  },
+  {
+    "role": "newsig",
+    "action": "register",
+    "domain": "mint.example",
+    "username": "alice",
+    "cx1": "cx16ev8xsp8tcdfl6f9k0w8mq0k2quy4vw2pzvgrqr7dh9gq4gzazmqyn3dylhpqfynkwjecd773etxv7teevwtxqcrg6rt24zh3ednq0tzmzzgqd",
+    "tag": "LNURLcash/register",
+    "message": "mint.example:alice:cx16ev8xsp8tcdfl6f9k0w8mq0k2quy4vw2pzvgrqr7dh9gq4gzazmqyn3dylhpqfynkwjecd773etxv7teevwtxqcrg6rt24zh3ednq0tzmzzgqd",
+    "digest": "92fbb1caa8cb66cd3a703f4f4a07d942ca9615c448be5aa3b3be27bd6d66deb6",
+    "signerCx1": "cx16ev8xsp8tcdfl6f9k0w8mq0k2quy4vw2pzvgrqr7dh9gq4gzazmqyn3dylhpqfynkwjecd773etxv7teevwtxqcrg6rt24zh3ednq0tzmzzgqd",
+    "signerPubkey": "4e2d27ee102493b3a59c37de8e56667979cb1cb303034686b554578e5b303d62",
+    "signature": "94f111f548eedd2e8fba089257f63570cdb3f2b40fab4aebcfea492b1534dcb42be211b59363e7b9a652eaffb582b50af63ae4ee4c6476cd885378a84d41a801"
+  },
+  {
+    "action": "unregister",
+    "domain": "mint.example",
+    "username": "alice",
+    "cx1": null,
+    "tag": "LNURLcash/unregister",
+    "message": "mint.example:alice",
+    "digest": "1ae89b0e768d34fdd90ef5b594e0ba50d720a5cfe3a2c10a43ab69ddde02f7c3",
+    "signerCx1": "cx16ev8xsp8tcdfl6f9k0w8mq0k2quy4vw2pzvgrqr7dh9gq4gzazmqyn3dylhpqfynkwjecd773etxv7teevwtxqcrg6rt24zh3ednq0tzmzzgqd",
+    "signerPubkey": "4e2d27ee102493b3a59c37de8e56667979cb1cb303034686b554578e5b303d62",
+    "signature": "6783a1d216c62df28e937acb1a7337a14945e1598d1a34c82575d2dda156dceaa4be52c2db4d37b5a93fddce5ac2a9414f8daf89275f08b86e145525464ace87"
+  }
+]

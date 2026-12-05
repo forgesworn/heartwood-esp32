@@ -795,7 +795,13 @@ top of the chunked backup's contract (chunked design 13.6):
    lost power during it, or answered code 9): retrying the SAME file is
    then the first thing to offer, since the board accepts a retry whose
    personas land exactly where the cut try put them (7.9 item 14). Only if
-   that is refused too, offer the restore without personas.
+   that is refused too, offer the restore without personas. After code 9,
+   too, a retry of the same file is safe to offer: where entries were left
+   past the count (the board shows "Retry the restore") it clears them;
+   where the count stayed new the personas are already served and nothing
+   is added; where the count could not be read the board refuses persona
+   restores until it restarts (code 13 before the card, "Restart board /
+   then restore" on the board).
 8. Read persona entries exactly as the board does: `wellFormedPersona` in
    `scripts/lib/backup-stream.mjs` (the purpose rules of
    `validate::validate_purpose` within 128 bytes, `name: null` as no
@@ -995,7 +1001,12 @@ top of the chunked backup's contract (chunked design 13.6):
     physical"), and the comparison derives nothing; the re-derivation that
     proves a key belongs to the master stays after the hold (item 3) for
     every addition, these included. Code 13's words are unchanged: "needs
-    repair" is still true where this rule refuses. Host tests: a blank
+    repair" is still true where this rule refuses. Code 9's are unchanged
+    too, but the board's screen for item 13's ending (b) (count back,
+    tables back or never written, entries left past the count) now reads
+    "Restore failed / Retry the restore" in place of "Storage fault / Use
+    USB recovery", which named no procedure (`backup::restore_failure_screen`,
+    host-tested over every end); the other code 9 endings keep it. Host tests: a blank
     board (no count, and `pcnt` = 0) cut after pc0 and after pc0 and pc1,
     five personas cut restoring 15 and fourteen restoring 17, each retried
     and loaded exactly; end state (b) retried; a different backup after a

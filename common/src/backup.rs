@@ -1369,6 +1369,35 @@ pub fn restore_answer(tables: RestoreTables, registry: RegistryEnd) -> RestoreAn
     RestoreAnswer { refusal, registry_new }
 }
 
+/// The board's screen for a restore that failed after the hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreFailureScreen {
+    /// Code 8: the board is exactly as it was.
+    StorageError,
+    /// Code 9, ending (b): the count is back and the tables are back or
+    /// never written, but entries this restore wrote stay past the count.
+    /// They are exactly a prefix of what the same backup writes there, so
+    /// retrying it clears them (firmware `personas::past_count_check`).
+    RetryRestore,
+    /// Every other code 9: the count not back or unreadable, or tables
+    /// that could not be put back.
+    StorageFault,
+}
+
+/// Which screen a failed restore shows, from the same two inputs as
+/// [`restore_answer`]; `None` when it was restored.
+pub fn restore_failure_screen(tables: RestoreTables, registry: RegistryEnd) -> Option<RestoreFailureScreen> {
+    let leftovers_only = registry == RegistryEnd { count: RegistryCount::Base, left_behind: true };
+    match restore_answer(tables, registry).refusal {
+        None => None,
+        Some(ImportRefusal::StorageFailed) => Some(RestoreFailureScreen::StorageError),
+        Some(_) if leftovers_only && matches!(tables, RestoreTables::NotRun | RestoreTables::RolledBack) => {
+            Some(RestoreFailureScreen::RetryRestore)
+        }
+        Some(_) => Some(RestoreFailureScreen::StorageFault),
+    }
+}
+
 /// A restore as the board holds it between receiving it and the hold, from
 /// either path: the one-frame import (0x52, [`stage_one_frame_import`]) or
 /// the record stream (0x6B to 0x6E, `backup_stream::ImportStager`). Every
@@ -1865,6 +1894,17 @@ mod tests {
                         _ => ok(Some(R::StorageFault), false),
                     };
                     assert_eq!(got, want, "{tables:?} {count:?} left behind {left_behind}");
+                    // The screen: code 8, ending (b) (retry the same
+                    // backup), or every other code 9.
+                    use super::RestoreFailureScreen as S;
+                    let screen = super::restore_failure_screen(tables, end(count, left_behind));
+                    let want_screen = match (want.refusal, tables, count, left_behind) {
+                        (None, ..) => None,
+                        (Some(R::StorageFailed), ..) => Some(S::StorageError),
+                        (_, T::NotRun | T::RolledBack, C::Base, true) => Some(S::RetryRestore),
+                        _ => Some(S::StorageFault),
+                    };
+                    assert_eq!(screen, want_screen, "{tables:?} {count:?} left behind {left_behind}: screen");
                 }
             }
         }

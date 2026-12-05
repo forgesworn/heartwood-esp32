@@ -607,14 +607,18 @@ documentation.
   `pcnt` less the entries exported, so entries in a chunk that does not
   load and entries whose master is not loaded both count.
 - **Trim scope** (narrowed by the review, 7.9; a registry with data past
-  its count is refused before the card, 7.9 item 12). A rolled-back restore
-  clears exactly the chunks it wrote (`clear_restored`, from the count's
-  chunk to the last one that holds what it wrote, none if it wrote none). The boot trim (after the fail-closed
-  recovery loop, best-effort, logged) cuts back only the chunk the count
-  ends inside, does nothing with no `pcnt`, and nothing while a removal
-  journal is pending or the registry is still in the legacy layout. A
-  chunk wholly past the count may stay: it is never loaded, and `add` or a
-  restore starts it afresh.
+  its count is refused before the card, 7.9 item 12). A rolled-back restore,
+  once its count is verified back, clears the chunks it wrote
+  (`clear_restored`, up to the last one that holds what it wrote, none if
+  it wrote none): the chunks wholly past the count highest first, each
+  tried whatever became of the one before, then the count's own chunk cut
+  back, which the boot trim also does; what is left is reported (7.9 item
+  13). The boot trim (after the fail-closed recovery loop, best-effort,
+  logged) cuts back only the chunk the count ends inside, does nothing
+  with no `pcnt`, and nothing while a removal journal is pending or the
+  registry is still in the legacy layout. A chunk wholly past the count
+  may stay: it is never loaded, and while it holds an entry every persona
+  restore is refused (7.9 item 12) until `add` grows the count into it.
 - **Heap before the card.** The list of additions, and their places in
   `loaded_personas`, are reserved fallibly before the card (code 11 if the
   heap cannot), so nothing proportional to the backup is allocated
@@ -885,7 +889,10 @@ top of the chunked backup's contract (chunked design 13.6):
     removal to a chunk boundary (17 to 16, or the only persona) leaves an
     empty chunk blob, so every persona restore on such a board was refused;
     now a chunk is data only if it decodes to at least one entry or does
-    not decode at all. Code 13's words now read "board has
+    not decode at all. Leftovers come from a cut restore, a cut `add` at
+    a chunk boundary (count 16, cut after it wrote pc1 and before `pcnt`:
+    one entry past the count), or a rollback clear that failed (item 13).
+    Code 13's words now read "board has
     no room for the backup's personas, or its persona storage needs repair;
     restore without personas". `add` is unchanged. The cost: a cut
     restore's chunk past the count looks the same, so persona restores are
@@ -893,3 +900,27 @@ top of the chunked backup's contract (chunked design 13.6):
     (the pairings still restore without personas). `restore_room` now also
     plans the `pcnt` = 0 write a board with no count gets first (it was
     planned as one count write).
+13. **The rollback is truthful and complete** (post-merge review of #327).
+    `clear_restored` stopped at its first failure (the count chunk's
+    truncate, or a removal) and the chunks after it were never removed,
+    while `put_count_back` still answered clean: code 8, "nothing was
+    changed", over entries left past the count that then refused every
+    later persona restore. Now the chunks wholly past the count go first,
+    highest first, each tried whatever became of the one before, and the
+    count's own chunk is cut back last. Every failure of `restore_with`
+    carries what flash holds afterwards (`RegistryEnd`: the count re-read
+    as base, total or neither, and whether entries remain wholly past a
+    count at base), and the pure `backup::restore_answer` maps that and how
+    the tables ended to the answer and to whether the additions are
+    served. Three end states: (a) count back, nothing past it: code 8,
+    "board could not save the pairings; nothing was changed", not served;
+    (b) count back, entries left past it: code 9, "board storage fault;
+    the restore could not be undone", not served (a later persona restore
+    is refused code 13 until adds grow over them); (c) count not back:
+    code 9, served exactly when the count on flash is the new total, so a
+    count that could not be put back no longer leaves the additions on
+    flash and out of `loaded_personas`, where a retry before a reboot would
+    have added them twice. No refusal words changed. Host tests: the
+    review's repro, and a fault at each write of the rollback (the count's
+    return, each removal, the truncate, writes that report failure but
+    land) from three registries, each checked against flash read raw.

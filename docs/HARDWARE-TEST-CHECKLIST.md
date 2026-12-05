@@ -4695,7 +4695,9 @@ and `largest_block` before and after each transfer.
    held before is still listed with its label. A chunk wholly past the
    count may stay on flash (the boot trim no longer removes one), so
    FIRMWARE_INFO's `nvs` free entries may be a chunk lower than after a
-   clean restore; one ordinary derive afterwards must still succeed.
+   clean restore; one ordinary derive afterwards must still succeed. A
+   failed restore answers code 8 only when the board is exactly as it was;
+   entries its rollback could not clear answer code 9.
 10. A beta.45 board (or a board flashed with it): `info`, `export`,
     `import --in <file>` with a version 2 file. Expected: version 1 both
     ways, "N personas left out (the board does not list

@@ -4695,7 +4695,7 @@ and `largest_block` before and after each transfer.
    held before is still listed with its label. A chunk wholly past the
    count may stay on flash (the boot trim no longer removes one), so
    FIRMWARE_INFO's `nvs` free entries may be a chunk lower than after a
-   clean restore; one ordinary derive afterwards must still succeed. A
+   clean restore; one ordinary derive afterwards must still succeed.
    (Codes 8 and 9 are host-tested by fault injection only: a pulled cable
    leaves no 0x53 answer to read, so this step checks the registry, not
    the code. Code 8 only when the board is exactly as it was; entries its

@@ -76,8 +76,20 @@ pub fn handle_export(
         [v] if *v == stream::EXPORT_STREAM_REQUEST || *v == stream::EXPORT_PERSONAS_REQUEST => Some(*v),
         _ => None,
     };
-    let registry = (version == Some(stream::STREAM_VERSION_PERSONAS))
-        .then(|| registry_counts(nvs, loaded_masters, loaded_personas));
+    let registry = if version == Some(stream::STREAM_VERSION_PERSONAS) {
+        let Ok(stored) = crate::personas::read_count_strict(nvs) else {
+            refuse(
+                usb,
+                display,
+                crate::personas::REGISTRY_NEEDS_RESTART.as_bytes(),
+                "Persona storage\nRestart board",
+            );
+            return;
+        };
+        Some(registry_counts(stored, loaded_masters, loaded_personas))
+    } else {
+        None
+    };
     let (note_inventory, unreadable_notes, summary) = export_summary(loaded_masters, policy_engine, registry);
     if let Some(version) = version {
         handle_stream_export(
@@ -246,7 +258,7 @@ fn export_summary(
 /// The registry entries a version 2 export carries (those whose identity is
 /// loaded) and those it cannot (the stored count less those: a chunk that
 /// would not read, or an identity that is not loaded). Read-only.
-fn registry_counts(nvs: &EspNvs<NvsDefault>, loaded_masters: &[LoadedMaster], loaded_personas: &[LoadedPersona]) -> (usize, u32) {
+fn registry_counts(stored: u8, loaded_masters: &[LoadedMaster], loaded_personas: &[LoadedPersona]) -> (usize, u32) {
     let selection = export_selection(loaded_masters, loaded_personas);
     let exported = selection.iter().filter(|carried| **carried).count();
     // A repeated key is carried once, and is not unreadable: the entry is
@@ -258,10 +270,7 @@ fn registry_counts(nvs: &EspNvs<NvsDefault>, loaded_masters: &[LoadedMaster], lo
     if readable > exported {
         log::warn!("[backup] {} persona registry entr(ies) repeat a key and are exported once", readable - exported);
     }
-    // Loose read: this only reports (a count that cannot be read reads 0,
-    // and the export says nothing is missing it cannot see).
-    let stored = usize::from(crate::personas::read_count(nvs));
-    let unreadable = stored.saturating_sub(readable);
+    let unreadable = usize::from(stored).saturating_sub(readable);
     if unreadable > 0 {
         log::warn!("[backup] {unreadable} persona registry entr(ies) cannot be exported this boot");
     }

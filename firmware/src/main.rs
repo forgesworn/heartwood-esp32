@@ -678,16 +678,11 @@ fn main() {
     // The one-time persona-registry layout migration (five keys per entry →
     // packed chunks) and any interrupted persona removal resume here, after
     // the master-removal recovery (whose journal may predate the packed
-    // layout) and before anything loads personas. Same fail-closed retry
-    // model as above.
+    // layout) and before anything loads personas. An unfinished transaction
+    // must be resolved before serving identities.
     loop {
         match personas::migrate_if_needed(&mut nvs)
             .and_then(|()| personas::resume_pending_removal(&mut nvs))
-            // #74: reconcile a count that outran its chunks (what a full NVS
-            // leaves behind) AFTER any journal has been resumed, so a short
-            // registry self-heals here instead of failing every later scan and
-            // sending an operator to the hold-to-wipe escape below.
-            .and_then(|()| personas::reconcile_count(&mut nvs).map(|_| ()))
         {
             Ok(()) => break,
             Err(e) => {
@@ -696,15 +691,7 @@ fn main() {
             }
         }
     }
-    // What a restore or an add cut short left past the count inside the
-    // count's own chunk: never loaded, so cutting it back is tidying,
-    // best-effort and outside the fail-closed loop above. Chunks wholly
-    // past the count, and everything when there is no `pcnt`, are left
-    // alone (`trim_past_count`): they may hold personas made the ordinary
-    // way under a count an erase-first rewrite or a damaged chunk lowered.
-    if let Err(e) = personas::trim_past_count(&mut nvs) {
-        log::warn!("Persona registry: leftovers past the count stay for now: {e}");
-    }
+    personas::prepare_after_journal_recovery(&mut nvs);
 
     // --- Load masters ---
     let mut loaded_masters = masters::load_all(&nvs);

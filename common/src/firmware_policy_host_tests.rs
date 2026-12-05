@@ -3980,8 +3980,7 @@ fn boot_registry(nvs: &mut EspNvs<NvsDefault>) -> Vec<personas::LoadedPersona> {
     restart();
     personas::migrate_if_needed(nvs).unwrap();
     personas::resume_pending_removal(nvs).unwrap();
-    personas::reconcile_count(nvs).unwrap();
-    personas::trim_past_count(nvs).unwrap();
+    personas::prepare_after_journal_recovery(nvs);
     personas::load_all(nvs)
 }
 
@@ -3993,8 +3992,7 @@ fn boot_tolerant(nvs: &mut EspNvs<NvsDefault>) -> Vec<personas::LoadedPersona> {
     restart();
     let _ = personas::migrate_if_needed(nvs);
     let _ = personas::resume_pending_removal(nvs);
-    let _ = personas::reconcile_count(nvs);
-    let _ = personas::trim_past_count(nvs);
+    personas::prepare_after_journal_recovery(nvs);
     personas::load_all(nvs)
 }
 
@@ -5543,8 +5541,7 @@ fn boot_until_reconcile(nvs: &mut EspNvs<NvsDefault>) {
 /// pc0 and one failed `blob_len` set `pcnt` to 0, the next `add` cut pc0 back
 /// to its new entry, and after a restart the board held one persona of ten.
 /// Lowered mid-chunk instead (10 to 5), the boot trim cut the chunk with no
-/// add at all. Now the error goes back to boot's retry loop and nothing is
-/// written.
+/// add at all. Reconciliation now returns the error without writing.
 #[test]
 fn a_one_off_read_error_never_lowers_the_count() {
     // (seeded, chunk that fails, op)
@@ -5560,7 +5557,7 @@ fn a_one_off_read_error_never_lowers_the_count() {
         assert!(personas::reconcile_count(&mut nvs).is_err(), "{why}: the error is returned");
         nvs.backend.clear_faults();
         assert_eq!((chunks(&nvs), nvs.backend.get("pcnt")), before, "{why}: written on a read error");
-        // Boot's loop tries again; the trim, the load and an add follow.
+        // After a clean restart, reconciliation, trim, load and add work.
         assert_eq!(personas::reconcile_count(&mut nvs), Ok(seeded), "{why}: the retry");
         personas::trim_past_count(&mut nvs).unwrap();
         assert_eq!((chunks(&nvs), nvs.backend.get("pcnt")), before, "{why}: the trim cut");
@@ -5573,8 +5570,8 @@ fn a_one_off_read_error_never_lowers_the_count() {
     }
 
     // The reviewer's S6 chain as boot ran it before: the failed reconcile
-    // is now an error the loop retries, never a count of 0, so the add
-    // appends and the restart loads all eleven.
+    // is now an error, never a count of 0, so after recovery the add
+    // appends and the next restart loads all eleven.
     let (mut nvs, _engine, _) = three_saved_tables(1);
     let held = seed_registry(&mut nvs, Base::Entries(10));
     boot_until_reconcile(&mut nvs);
@@ -5588,6 +5585,39 @@ fn a_one_off_read_error_never_lowers_the_count() {
     let after = boot_registry(&mut nvs);
     assert_eq!(full(&after[..10]), held);
     assert_eq!(after.len(), 11);
+}
+
+#[test]
+fn boot_after_a_registry_read_error_keeps_readable_personas_and_blocks_changes() {
+    for (key, op) in [("pc0", NvsOp::GetBlob), ("pcnt", NvsOp::GetBlob)] {
+        let (mut nvs, _engine, _) = three_saved_tables(1);
+        let held = seed_registry(&mut nvs, Base::Entries(27));
+        // Simulate the last append committing its chunk but losing power
+        // before its count. Boot must skip even its best-effort trim.
+        nvs.backend.seed("pcnt", &[26]);
+        let before = (chunks(&nvs), nvs.backend.get("pcnt"));
+        boot_until_reconcile(&mut nvs);
+        nvs.backend.push_fault(Fault {
+            op,
+            key: Some(key.into()),
+            remaining_calls: usize::MAX,
+            kind: FaultKind::ReadError,
+        });
+        personas::prepare_after_journal_recovery(&mut nvs);
+        let loaded = personas::load_all(&nvs);
+        let expected = if key == "pc0" { &held[16..26] } else { &[] };
+        assert_eq!(full(&loaded), expected);
+        // Even if reads recover after boot, RAM was loaded without some
+        // personas. Keep every registry writer and master-slot shift held.
+        nvs.backend.clear_faults();
+        assert_eq!(personas::capacity_check(&nvs, Drop), Err(personas::REGISTRY_NEEDS_RESTART));
+        assert_eq!(personas::rename_by_pubkey(&mut nvs, &held[16].4, None), Err(personas::REGISTRY_NEEDS_RESTART));
+        assert_eq!(personas::remove_by_pubkey(&mut nvs, &held[16].4), Err(personas::REGISTRY_NEEDS_RESTART));
+        assert_eq!(masters::remove_master(&mut nvs, 0), Err(personas::REGISTRY_NEEDS_RESTART));
+        assert_eq!((chunks(&nvs), nvs.backend.get("pcnt")), before);
+        assert_eq!(full(&boot_registry(&mut nvs)), held[..26]);
+        assert!(!personas::registry_held(&nvs));
+    }
 }
 
 /// A chunk read whole but undecodable once (flipped bytes, an absurd

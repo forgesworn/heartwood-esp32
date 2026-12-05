@@ -1116,11 +1116,15 @@ top of the chunked backup's contract (chunked design 13.6):
       with no add at all. It now reads each chunk once and lowers the count
       only over what it read: a chunk NVS reports absent, or one that
       decodes to fewer entries than the count claims there. A read that
-      fails is returned as an error and nothing is written; boot's
-      recovery loop (`main.rs`) tries again, with its hold-to-wipe offer as
-      before. A chunk that is read whole but does not decode, or reports a
+      fails is returned as an error. Once any boot journals have been
+      resolved, a reconciliation error skips the trim and holds persona
+      changes and master removal until restart. The board still starts
+      USB and can serve the identities it could read. A persona-inclusive
+      backup is refused if the count is unreadable. Pairing-only backups
+      remain available. A chunk that is read whole but does not decode, or reports a
       length larger than any chunk, is read again: a second read that
-      decodes is used, and damage both reads see lowers the count to that
+      decodes is used, a subsequent absence is treated as a read error,
+      and damage both reads see lowers the count to that
       chunk's start, as #74 intended. Kept, not stricter, because the
       alternative, refusing to boot past a damaged chunk, is #74's
       deadlock: every scan and removal fails and the owner reaches the

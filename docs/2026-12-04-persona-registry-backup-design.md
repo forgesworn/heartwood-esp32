@@ -891,7 +891,8 @@ top of the chunked backup's contract (chunked design 13.6):
     chunk afresh without reading it, and a rollback removed it while
     answering code 8. A restore that adds personas is now refused before
     the card, code 13, when any chunk wholly past the count (every chunk,
-    with no `pcnt`) holds data (`personas::data_past_count`,
+    with no `pcnt`) holds data (`personas::data_past_count`, since
+    replaced by `personas::past_count_check`, item 14;
     `RESTORE_NEEDS_REPAIR`), so the bytes stay for a raw-dump recovery;
     it reads only those chunks and derives nothing. `restore_with` refuses
     the same registry with nothing written, so `clear_restored` only ever

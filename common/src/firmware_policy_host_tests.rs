@@ -5322,3 +5322,58 @@ fn a_rolled_back_retry_puts_each_leftover_back_as_it_was() {
     }
     assert!(seen.iter().any(|(_, r)| *r == Some(ImportRefusal::StorageFault)), "{seen:?}");
 }
+
+/// What the board's "Retry the restore" screen promises, without a restart
+/// in between: reach ending (b) by a removal that fails, and by an in-place
+/// cut-back that fails (a retry that rolled back over a cut `add`'s pc1),
+/// then retry the same backup at once.
+#[test]
+fn ending_b_is_cleared_by_a_retry_without_a_restart() {
+    use heartwood_common::backup::{restore_failure_screen, RestoreFailureScreen, RestoreTables};
+    // A removal that fails: a blank board restoring 20.
+    let (mut nvs, _engine, _) = three_saved_tables(1);
+    let held = seed_registry(&mut nvs, Base::Empty);
+    let additions = persona_additions(&(0..20).map(|i| (i % 3) as u8).collect::<Vec<_>>());
+    let outcome = personas::restore_with(&mut nvs, &additions, |nvs| {
+        nvs.backend.fail_once(NvsOp::Remove, "pc1", FaultKind::RemoveFail);
+        Err::<(), ()>(())
+    });
+    nvs.backend.clear_faults();
+    let end = end_of(&outcome).unwrap();
+    assert_eq!(restore_failure_screen(RestoreTables::RolledBack, end), Some(RestoreFailureScreen::RetryRestore), "remove");
+    assert_eq!(personas::restore_room(&nvs, &additions, 0), Ok(()), "remove: refused");
+    assert_eq!(personas::restore_with(&mut nvs, &additions, |_| Ok::<_, ()>(())), RegistryRestore::Applied(()), "remove");
+    let mut want = held.clone();
+    want.extend(added_entries(&additions));
+    assert_eq!(full(&boot_registry(&mut nvs)), want, "remove");
+
+    // A cut-back that fails: pc1 holds a cut add's one entry, the retry
+    // writes four there and rolls back, and cutting pc1 back to one fails.
+    let (mut nvs, _engine, _) = three_saved_tables(1);
+    let held = seed_one_identity(&mut nvs, 16);
+    let entry: Entry = (1, "nostr:persona:cut".into(), 4, None, persona_key(0xc4));
+    nvs.backend.seed("pc1", &heartwood_common::persona_pack::encode_chunk(&[PackedPersona {
+        master_slot: entry.0,
+        index: entry.2,
+        pubkey: entry.4,
+        purpose: entry.1.clone(),
+        name: None,
+    }]).unwrap());
+    let mut additions = additions_of(std::slice::from_ref(&entry));
+    additions.extend(persona_additions(&[2, 0, 1]));
+    let outcome = personas::restore_with(&mut nvs, &additions, |nvs| {
+        nvs.backend.fail_once(NvsOp::SetBlob, "pc1", FaultKind::WriteFailBeforeCommit);
+        Err::<(), ()>(())
+    });
+    nvs.backend.clear_faults();
+    let end = end_of(&outcome).unwrap();
+    assert_eq!(restore_failure_screen(RestoreTables::RolledBack, end), Some(RestoreFailureScreen::RetryRestore), "cut-back");
+    let room = personas::restore_room(&nvs, &additions, 0);
+    let retried = personas::restore_with(&mut nvs, &additions, |_| Ok::<_, ()>(()));
+    eprintln!("cut-back retry without a restart: room {room:?}, outcome {retried:?}");
+    assert_eq!(room, Ok(()), "cut-back: refused");
+    assert_eq!(retried, RegistryRestore::Applied(()), "cut-back: the retry failed without a restart");
+    let mut want = held.clone();
+    want.extend(added_entries(&additions));
+    assert_eq!(full(&boot_registry(&mut nvs)), want, "cut-back");
+}

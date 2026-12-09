@@ -48,6 +48,7 @@ namespace:
 | `persona_count`, `pE_ms`, `pE_ix`, `pE_pk`, `pE_pp`, `pE_nm` | Compact persona registry; `pE_ms` owns entry E to a master slot |
 | `imanN`, `imavN` | Master-slot display name/avatar. `imavN` is `[0x00][0x01][w][h]` then `w*h` bytes of RGB332 (`identity_avatar::encode_stored`; an Rgb565 picture converted, an RGB332 one as it came; 2,308 B for 48x48); earlier firmware stored `[w][h]` then `w*h*2` bytes of Rgb565, which is still read and never rewritten. The first form cannot be mistaken for the second (a legacy blob with `w` = 0 has no pixels). Firmware up to 0.18.0-beta.38 reads the new form as no picture and shows no card for that identity, its name included, until Sapwood sends the picture again. A cached picture is dropped when a pairing table, network config, persona or phone write would otherwise be refused or, after its erase, lost, or could then go in place rather than erase first (an in-place-only rewrite of a stored key, which the bound refuses before ESP-IDF is asked, only when its room lets it land) (`nvs::make_room_to_replace`, `make_room_to_grow`); a picture is stored only with room left for a full-size network config rewrite (`nvs::avatar_allowed`) |
 | `bridge_secret` | Authenticated USB bridge secret |
+| `usb_move_op` | One byte, `1` when the owner requires the operator key to move USB management (`common/src/usb_move.rs`); absent or anything else is off. Written only after an operator signature and a hold (`USB_MOVE_SETTING` 0x75) |
 | `pin_fails` | Durable wrong-PIN counter (`u8`); `pin_attempts` is the one-byte blob earlier firmware used, read until the first guess or unlock moves it. A downgrade reads only the blob, so it shows 0 |
 | `net_config`, `net_trial`, `net_rev`, `net_last`, `ncfg_crc` | Active/staged network configuration, outcome, and flash-seed marker |
 | `pinned_rly` | Client-requested relay reachability cache, with master/client slot coordinates |
@@ -65,7 +66,7 @@ in front of it when there is room for the new copy beside the old one: a
 power cut during the write then leaves the old value or the new one. With no
 room, the secrets and the keys whose loss weakens the board (`dk_sec`,
 `mN_seed_enc`, `master_N_secret`, `at_rest_kind`, `bridge_secret`,
-`rzrec_N`, `net_config`, `net_trial`) are refused and keep their value, and
+`usb_move_op`, `rzrec_N`, `net_config`, `net_trial`) are refused and keep their value, and
 every other key is erased and then written, as all writes were before, so a
 cut there loses that key. `pin_fails`, `net_rev` and `ncfg_crc`
 are integer items, which ESP-IDF replaces new-before-old in a single entry.

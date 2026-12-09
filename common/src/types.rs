@@ -117,6 +117,24 @@ pub const FRAME_TYPE_DISPLAY_FLIP_RESP: u8 = 0x67;
 // --- Bearer-note locker (LUD-25 note custody; see note_store / note_cmd and docs/plans/2026-08-18-note-locker-goal.md) ---
 pub const FRAME_TYPE_NOTE_CMD: u8 = 0x70;  // host -> device: one lnurl-vault-protocol JSON command object (note_cmd::handle_note_cmd). Locked device answers get_info only and NACKs the rest with reason "locked". WiFi-standalone tier NACKs this frame ("use heartwood_note_* over the relay") — there the locker is served as NIP-46 extensions whose gated methods ride the deferred-approval machinery.
 pub const FRAME_TYPE_NOTE_RESP: u8 = 0x71; // device -> host: the matching JSON response object; always answered, never silent — the client's only long timeout is the physical-confirm one.
+/// host -> device: empty. Asks for what an operator-approved move of USB
+/// management needs (common::usb_move). Answered 0x73 by firmware listing
+/// `usb_move_v1`; older firmware NACKs. No bridge session needed.
+pub const FRAME_TYPE_USB_MOVE_CHALLENGE: u8 = 0x72;
+/// device -> host: [flags u8][challenge 32][operator 32]. Flags: 0x01 the
+/// operator key is required to move USB management, 0x02 an operator is
+/// configured (the operator field is zero otherwise).
+pub const FRAME_TYPE_USB_MOVE_CHALLENGE_RESP: u8 = 0x73;
+/// host -> device: [new bridge secret 32][BIP-340 signature 64] by the
+/// operator over usb_move::move_digest(challenge, secret). Verified, then a
+/// button hold, then the secret replaces the stored one and any bridge
+/// session ends. Reply ACK, or NACK with a reason.
+pub const FRAME_TYPE_USB_MOVE: u8 = 0x74;
+/// host -> device: [on u8][BIP-340 signature 64] by the operator over
+/// usb_move::setting_digest(challenge, on). Verified, then a button hold,
+/// then "require the operator key to move USB management" is set. Reply ACK,
+/// or NACK with a reason.
+pub const FRAME_TYPE_USB_MOVE_SETTING: u8 = 0x75;
 
 // --- OTA frame types ---
 pub const FRAME_TYPE_OTA_BEGIN: u8 = 0x30;
@@ -392,7 +410,9 @@ pub fn cable_frame_card(frame_type: u8) -> CableCard {
         | FRAME_TYPE_GENERATE_IDENTITY
         | FRAME_TYPE_RESTORE_IDENTITY
         | FRAME_TYPE_DERIVE_IDENTITY
-        | FRAME_TYPE_PROVISION_REMOVE => CableCard::Always,
+        | FRAME_TYPE_PROVISION_REMOVE
+        | FRAME_TYPE_USB_MOVE
+        | FRAME_TYPE_USB_MOVE_SETTING => CableCard::Always,
         FRAME_TYPE_FACTORY_RESET | FRAME_TYPE_PATCH_NET_CONFIG | FRAME_TYPE_OTA_BEGIN => {
             CableCard::Recovery
         }
@@ -424,6 +444,8 @@ mod cable_card_tests {
             FRAME_TYPE_RESTORE_IDENTITY,
             FRAME_TYPE_DERIVE_IDENTITY,
             FRAME_TYPE_PROVISION_REMOVE,
+            FRAME_TYPE_USB_MOVE,
+            FRAME_TYPE_USB_MOVE_SETTING,
         ];
         // The owner's way back from a board the relays are holding hostage:
         // these take the screen over rather than wait behind a relay card.
@@ -460,6 +482,7 @@ mod cable_card_tests {
             FRAME_TYPE_BACKUP_CHUNK_REQUEST,
             FRAME_TYPE_BACKUP_IMPORT_BEGIN,
             FRAME_TYPE_BACKUP_IMPORT_CHUNK,
+            FRAME_TYPE_USB_MOVE_CHALLENGE,
         ] {
             assert_eq!(cable_frame_card(t), CableCard::Never, "frame 0x{t:02x}");
         }

@@ -195,6 +195,28 @@ on the cable. Two independent gates apply:
   signing-capable slot takes the same hold via the deferred-approval
   machinery.
 
+**Moving USB management (usb_move_v1).** By default `SET_BRIDGE_SECRET`
+replaces an existing secret after the hold alone, so anyone holding an
+*unlocked* board can take USB management over. A board locked after a power
+cut NACKs every frame but the unlock path, so the PIN and phone-unlock modes
+already stop a thief there; an unsealed board does not. An owner who wants the
+move itself bound to them turns on **require the operator key**
+(`USB_MOVE_SETTING` 0x75, NVS `usb_move_op`). Once on, a `SET_BRIDGE_SECRET`
+that would replace an existing secret NACKs `operator approval required`, a
+backup restore keeps the current secret, and a move needs `USB_MOVE` (0x74):
+the new secret plus a BIP-340 signature by the board's operator (`op_mgmt`)
+over `sha256("heartwood/usb-move/v1\0" || challenge || sha256(secret))`, then
+the hold. The challenge is the device-scope management challenge (0x72 reads
+it), consumed before the card goes up, so a captured signature never earns a
+second card. A verified move also ends any authenticated bridge session: the
+operator outranks it. Changing the setting needs the operator signature
+(domain `heartwood/usb-move-setting/v1\0`) and the hold in both directions,
+so a thief cannot switch it off first, and nobody without the operator phrase
+can switch it on and strand the owner. Setting the *first* secret on a board
+with none stays hold-only, and a factory reset (hold-only, wipes every key)
+clears the setting with everything else. The key is never erased to make room
+(`nvs_budget::fallback_for`), so a failed write cannot read back as off.
+
 Read-only probes (firmware info, identity list, redacted network state) are
 open on every tier: they disclose nothing secret-bearing. There is no frame
 that exports a seed, on any tier.

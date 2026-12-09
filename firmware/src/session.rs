@@ -159,6 +159,17 @@ pub fn handle_set_bridge_secret(
         return;
     }
 
+    // "Require the operator key to move USB management": once a manager
+    // exists, only an operator-approved USB_MOVE may replace it.
+    if !heartwood_common::usb_move::plain_replacement_allowed(
+        crate::usb_move::requires_operator(nvs),
+        read_bridge_secret(nvs).is_some(),
+    ) {
+        log::warn!("SET_BRIDGE_SECRET refused — the operator key is required to move USB management");
+        protocol::write_frame(usb, FRAME_TYPE_NACK, heartwood_common::usb_move::OPERATOR_REQUIRED);
+        return;
+    }
+
     let result = crate::approval::run_approval_loop(
         display,
         buttons,

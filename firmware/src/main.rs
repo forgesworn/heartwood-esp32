@@ -94,6 +94,7 @@ mod jd9853;
 mod relay;
 mod rendezvous_provision;
 mod session;
+mod usb_move;
 /// The sealed-seed KDF on this board's SHA accelerator (S3, C6) or, where
 /// there is none, on the same driver over the software compression function.
 mod sha_accel;
@@ -137,6 +138,7 @@ use heartwood_common::types::{
     FRAME_TYPE_SET_NET_CONFIG, FRAME_TYPE_SET_IDENTITY_META,
     FRAME_TYPE_GET_NET_CONFIG, FRAME_TYPE_PATCH_NET_CONFIG, FRAME_TYPE_SET_OPERATOR,
     FRAME_TYPE_WIFI_SCAN_REQUEST,
+    FRAME_TYPE_USB_MOVE, FRAME_TYPE_USB_MOVE_CHALLENGE, FRAME_TYPE_USB_MOVE_SETTING,
 };
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use secp256k1::Secp256k1;
@@ -253,7 +255,7 @@ pub fn firmware_info_json(
          \"max_sign_bytes\":{},\"max_sign_bytes_object\":{},\
          \"free_heap\":{},\"largest_block\":{},\"display_flip\":{},\
          \"at_rest\":\"{}\",\"unlock_phone_count\":{},\"phone_relays\":\"{}\",\
-         \"{}\":{},\"{}\":[\"{}\",\"{}\"]{}{}{}{}}}",
+         \"{}\":{},\"{}\":[\"{}\",\"{}\",\"{}\"],\"{}\":{}{}{}{}{}}}",
         env!("CARGO_PKG_VERSION"),
         board::BOARD,
         uptime_s(),
@@ -277,6 +279,11 @@ pub fn firmware_info_json(
         heartwood_common::backup_stream::FIRMWARE_INFO_CAPABILITIES_KEY,
         heartwood_common::backup_stream::BACKUP_STREAM_CAPABILITY,
         heartwood_common::backup_stream::BACKUP_PERSONAS_CAPABILITY,
+        // Operator-approved USB management moves, and whether the owner
+        // requires them (common::usb_move).
+        heartwood_common::usb_move::USB_MOVE_CAPABILITY,
+        heartwood_common::usb_move::REQUIRES_OPERATOR_KEY,
+        usb_move::requires_operator(nvs),
         crash,
         crash_detail,
         nvs_stats,
@@ -1504,6 +1511,27 @@ fn main() {
                     &buttons,
                 );
                 frame.scrub_payload();
+            }
+
+            // 0x72-0x75 — operator-approved moves of USB management
+            FRAME_TYPE_USB_MOVE_CHALLENGE => {
+                usb_move::handle_challenge(&mut usb, &mut nvs, false);
+            }
+            FRAME_TYPE_USB_MOVE => {
+                usb_move::handle_move(
+                    &mut usb,
+                    &frame.payload,
+                    &mut nvs,
+                    &mut policy_engine,
+                    &mut display,
+                    &buttons,
+                    false,
+                );
+                // The payload carries the new bridge secret (FW-L3).
+                frame.scrub_payload();
+            }
+            FRAME_TYPE_USB_MOVE_SETTING => {
+                usb_move::handle_setting(&mut usb, &frame.payload, &mut nvs, &mut display, &buttons, false);
             }
 
             // 0x54 — set WiFi-standalone network config

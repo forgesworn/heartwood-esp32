@@ -90,6 +90,7 @@ use heartwood_common::types::{
     FRAME_TYPE_PROVISION_LIST, FRAME_TYPE_PROVISION_REMOVE, FRAME_TYPE_RESTORE_IDENTITY,
     FRAME_TYPE_SESSION_AUTH, FRAME_TYPE_SESSION_ACK, FRAME_TYPE_SESSION_END, FRAME_TYPE_DISPLAY_FLIP,
     FRAME_TYPE_SET_BRIDGE_SECRET, FRAME_TYPE_SET_IDENTITY_META,
+    FRAME_TYPE_USB_MOVE, FRAME_TYPE_USB_MOVE_CHALLENGE, FRAME_TYPE_USB_MOVE_SETTING,
     FRAME_TYPE_SET_NET_CONFIG, FRAME_TYPE_SET_OPERATOR, FRAME_TYPE_SET_PIN,
     FRAME_TYPE_PIN_UNLOCK, FRAME_TYPE_VAULT_SET, FRAME_TYPE_VAULT_UNLOCK, FRAME_TYPE_PHONE_UNLOCK_CMD,
     FRAME_TYPE_SIGN_ENVELOPE, FRAME_TYPE_WIFI_SCAN_REQUEST,
@@ -4710,6 +4711,23 @@ fn poll_usb_frame(
                 ctx.buttons,
             );
             frame.scrub_payload();
+        }
+        FRAME_TYPE_USB_MOVE_CHALLENGE => crate::usb_move::handle_challenge(usb, ctx.nvs, true),
+        FRAME_TYPE_USB_MOVE => {
+            crate::usb_move::handle_move(
+                usb,
+                &frame.payload,
+                ctx.nvs,
+                ctx.policy_engine,
+                ctx.display,
+                ctx.buttons,
+                true,
+            );
+            // The payload carries the new bridge secret (FW-L3).
+            frame.scrub_payload();
+        }
+        FRAME_TYPE_USB_MOVE_SETTING => {
+            crate::usb_move::handle_setting(usb, &frame.payload, ctx.nvs, ctx.display, ctx.buttons, true)
         }
 
         // Network reconfig — the handler reboots into the new mode itself on a

@@ -124,6 +124,19 @@ pub fn plain_replacement_allowed(requires_operator: bool, secret_exists: bool) -
     !(requires_operator && secret_exists)
 }
 
+/// NACK reason when a USB frame would change the operator while the setting
+/// is on. Without this, a holder could install their own operator with a
+/// button hold (SET_OPERATOR, or a SET_NET_CONFIG carrying a new `op_mgmt`)
+/// and then sign a move with it.
+pub const OPERATOR_CHANGE_LOCKED: &[u8] = b"operator change locked: turn off the operator requirement first";
+
+/// Whether a USB frame may change (replace, add or remove) the operator.
+/// Keeping the same operator is always allowed. An owner rotating the
+/// operator turns the setting off with the old key first.
+pub fn operator_change_allowed(requires_operator: bool, changes_operator: bool) -> bool {
+    !(requires_operator && changes_operator)
+}
+
 /// Decode the persisted setting. Anything but exactly `[1]` is off, so a
 /// missing or damaged record never locks the owner out of the button path.
 pub fn setting_from_nvs(stored: Option<&[u8]>) -> bool {
@@ -206,6 +219,13 @@ mod tests {
         assert!(plain_replacement_allowed(false, false));
         assert!(plain_replacement_allowed(true, false));
         assert!(!plain_replacement_allowed(true, true));
+    }
+
+    #[test]
+    fn the_operator_cannot_be_swapped_under_the_setting() {
+        assert!(operator_change_allowed(false, true));
+        assert!(operator_change_allowed(true, false));
+        assert!(!operator_change_allowed(true, true));
     }
 
     #[test]

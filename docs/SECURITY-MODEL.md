@@ -216,6 +216,20 @@ can switch it on and strand the owner. Setting the *first* secret on a board
 with none stays hold-only, and a factory reset (hold-only, wipes every key)
 clears the setting with everything else. The key is never erased to make room
 (`nvs_budget::fallback_for`), so a failed write cannot read back as off.
+While the setting is on, a USB frame that would change the operator
+(`SET_OPERATOR`, or a `SET_NET_CONFIG` whose `op_mgmt` replaces, adds or
+removes one) NACKs `operator change locked`, since otherwise a holder could
+install their own operator with a hold and sign a move with it; an owner
+rotating the operator turns the setting off with the old key first.
+
+**Limits (accepted).** The setting binds the app's frame loop, not the chip.
+On an unsealed board a holder with `esptool` can rewrite the firmware or read
+the flash, and a release-signed *older* image (OTA is not rollback-protected)
+does not know the setting; either way an unsealed board is already fully
+compromised by possession (see "physical access" below). What the setting adds
+is a stop for someone using only Sapwood or the cable protocol, and for a
+sealed board taken while still unlocked and powered, where the lock after a
+power cut has not yet happened. Sealing at rest remains the real protection.
 
 Read-only probes (firmware info, identity list, redacted network state) are
 open on every tier: they disclose nothing secret-bearing. There is no frame

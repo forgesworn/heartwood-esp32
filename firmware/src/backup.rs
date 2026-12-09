@@ -957,7 +957,16 @@ fn restore_staged(
     // never ride the slot-restore hold (FW-H2). Denial skips the secret but
     // keeps the restored slots. `plan_restore` has already dropped a secret
     // `bridge_secret_bytes` cannot decode, so a non-empty one decodes.
-    if let Some(secret_bytes) = heartwood_common::backup::bridge_secret_bytes(&bridge_secret) {
+    let replace_allowed = heartwood_common::usb_move::plain_replacement_allowed(
+        crate::usb_move::requires_operator(nvs),
+        session::read_bridge_secret(nvs).is_some(),
+    );
+    if !replace_allowed && heartwood_common::backup::bridge_secret_bytes(&bridge_secret).is_some() {
+        // The owner requires the operator key to move USB management, and a
+        // restore must not become a way round that.
+        log::info!("Backup import: bridge secret kept (the operator key is required to move USB management)");
+    }
+    if let Some(secret_bytes) = heartwood_common::backup::bridge_secret_bytes(&bridge_secret).filter(|_| replace_allowed) {
         let action = if session::read_bridge_secret(nvs).is_some() {
             "Replace bridge\nsecret?"
         } else {

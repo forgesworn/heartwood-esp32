@@ -820,6 +820,12 @@ pub fn handle_set_operator(
         return;
     }
     let operator_hex = heartwood_common::hex::hex_encode(&canonical);
+    let changes_operator = active.op_mgmt_pubkey() != Some(canonical);
+    if !heartwood_common::usb_move::operator_change_allowed(crate::usb_move::requires_operator(nvs), changes_operator) {
+        log::warn!("SET_OPERATOR refused — the operator key is required to move USB management");
+        protocol::write_frame(usb, FRAME_TYPE_NACK, heartwood_common::usb_move::OPERATOR_CHANGE_LOCKED);
+        return;
+    }
     let prompt = format!("Replace operator?\n{}...", &operator_hex[..8]);
     if !approved(display, buttons, &prompt) {
         protocol::write_frame(usb, FRAME_TYPE_NACK, b"denied");
@@ -917,10 +923,14 @@ pub fn confirm_set_net_config(
     reboot_into_wifi: bool,
 ) -> Option<heartwood_common::net_config::NetConfig> {
     let stored = read_net_config(nvs).and_then(|raw| heartwood_common::net_config::parse_net_config(&raw).ok());
-    let title = heartwood_common::net_config::set_net_config_title(heartwood_common::net_config::operator_change(
-        &cfg,
-        stored.as_ref(),
-    ));
+    let change = heartwood_common::net_config::operator_change(&cfg, stored.as_ref());
+    let changes_operator = !matches!(change, heartwood_common::net_config::OperatorChange::Kept);
+    if !heartwood_common::usb_move::operator_change_allowed(crate::usb_move::requires_operator(nvs), changes_operator) {
+        log::warn!("SET_NET_CONFIG refused — it changes the operator, and the operator key is required to move USB management");
+        protocol::write_frame(usb, FRAME_TYPE_NACK, heartwood_common::usb_move::OPERATOR_CHANGE_LOCKED);
+        return None;
+    }
+    let title = heartwood_common::net_config::set_net_config_title(change);
     let result = crate::approval::run_approval_loop(display, buttons, 45, |d, remaining| {
         crate::oled::show_change_approval(d, &title, remaining, 45);
     });

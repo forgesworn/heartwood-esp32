@@ -205,6 +205,7 @@ pub mod at_rest_status;
 pub mod phone_unlock;
 /// spoken-token's en-v1 word list, for phone unlock's request code.
 pub mod spoken_words;
+pub mod usb_move;
 
 /// Phone unlock across a relay change: the record of what the phones were
 /// told, and when and where a board tells them again.

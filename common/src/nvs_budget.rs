@@ -141,6 +141,9 @@ pub fn fallback_for(key: &str) -> Fallback {
     let never = matches!(
         key,
         "dk_sec" | "at_rest_kind" | "root_secret" | "pin_attempts" | "bridge_secret" | "net_config" | "net_trial"
+            // Erase-first could read back as "off" after a failed write and
+            // reopen the button-only move the owner closed.
+            | "usb_move_op"
     ) || receipts
         || seed_enc
         || seed_plain;
@@ -636,6 +639,7 @@ mod tests {
             "bridge_secret",
             "net_config",
             "net_trial",
+            "usb_move_op",
             "rzrec_0",
             "rzrec_7",
             "m0_seed_enc",

@@ -237,6 +237,6 @@ mod tests {
         assert!(!setting_from_nvs(None));
     }
 
-    const MOVE_VECTOR: &str = "8dfb3cddd895a9e82e42da1b9a5a647173f532e6741716e0c32f07c838f52c45";
-    const SETTING_VECTOR: &str = "93ce8d9915210e1034a374518f7ede44d36eed8b4e49b613136f427d59e0ba68";
+    const MOVE_VECTOR: &str = "8dfb3cddd895a9e82e42da1b9a5a647173f532e6741716e0c32f07c838f52c45"; // pragma: allow-secret
+    const SETTING_VECTOR: &str = "93ce8d9915210e1034a374518f7ede44d36eed8b4e49b613136f427d59e0ba68"; // pragma: allow-secret
 }

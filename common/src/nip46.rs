@@ -1037,7 +1037,11 @@ pub const MAX_RECOVERED_ID_LEN: usize = 64;
 
 /// Just the `id` of a request, borrowed. Every other field is skipped
 /// without being built, so recovering the id never allocates a `Value` tree
-/// of the request (or anything at all).
+/// of the request. It is not allocation-free: serde_json copies a string
+/// into its scratch buffer while unescaping it (an escaped id or key), and
+/// does so before the id's length cap applies. That copy is bounded by the
+/// request ceiling the caller already enforced, the same as `parse_request`'s
+/// own unescaping of an `id: String`, so recovery adds no new worst case.
 #[derive(Deserialize)]
 struct RequestIdProbe<'a> {
     id: &'a str,
@@ -2432,7 +2436,7 @@ mod tests {
             // Duplicated: which one a parser honours is not ours to guess.
             r#"{"id":"abc","id":"def"}"#.to_string(),
             // Escaped: not borrowable, and not a token a client sends.
-            r#"{"id":"a"bc","params":null}"#.to_string(),
+            r#"{"id":"a\"bc","params":null}"#.to_string(),
             over_cap,
             too_deep,
             // Not JSON, truncated, trailing bytes, or not an object.
@@ -2446,6 +2450,12 @@ mod tests {
             assert_eq!(recover_request_id(json.as_bytes()), None, "{json}");
         }
         assert_eq!(recover_request_id(&[b'{', 0xff, b'}']), None);
+        // An escaped key still names the field, as it does for
+        // `parse_request`: only the id itself must be a plain string.
+        assert_eq!(
+            recover_request_id(br#"{"i\u0064":"abc","params":null}"#),
+            Some("abc")
+        );
     }
 
     #[test]

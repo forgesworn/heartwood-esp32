@@ -8833,13 +8833,13 @@ fn handle_nip46_event(
         Ok(request) => request,
         Err(e) => {
             log::warn!("[relay] failed to parse NIP-46 request: {e}");
-            drop(plaintext);
-            let response = nip46::build_error_response(
-                "unknown",
+            // Answer the request's own id, so the client can match the
+            // refusal instead of waiting out its timeout.
+            let response = nip46::build_invalid_request_response(
+                nip46::recover_request_id(plaintext.as_bytes()).unwrap_or("unknown"),
                 -3,
-                "invalid JSON-RPC request",
-            )
-            .unwrap_or_default();
+            );
+            drop(plaintext);
             return sign_and_publish(
                 tls,
                 ctx.secp,

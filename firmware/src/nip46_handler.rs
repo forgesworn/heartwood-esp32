@@ -865,8 +865,10 @@ pub fn handle_request(
         Ok(r) => r,
         Err(e) => {
             log::warn!("Failed to parse NIP-46 request: {e}");
-            return nip46::build_error_response("unknown", -3, "invalid JSON-RPC request")
-                .unwrap_or_default();
+            return nip46::build_invalid_request_response(
+                nip46::recover_request_id(&frame.payload).unwrap_or("unknown"),
+                -3,
+            );
         }
     };
     drop(frame);

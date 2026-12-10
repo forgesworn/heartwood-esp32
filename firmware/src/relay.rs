@@ -8782,8 +8782,8 @@ fn handle_nip46_event(
     // set_identity_meta path is unaffected by this bound.
     // Which budget applies depends on the encoding, so decide that first and
     // without parsing. The string form pays an unescape pass that grows a Vec by
-    // doubling; the object form does not, and can therefore be allowed a much
-    // larger event on the same board.
+    // doubling; the object form does not while nothing in it is escaped, and
+    // only then can it be allowed a much larger event on the same board.
     // The larger ceiling needs BOTH halves, because there are two allocations of
     // about twice the content and each is fatal on its own:
     //

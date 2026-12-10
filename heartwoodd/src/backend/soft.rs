@@ -1205,8 +1205,25 @@ impl SoftBackend {
         let plaintext = nip44::decrypt(&conv_key, ciphertext)
             .map_err(|e| BackendError::Internal(format!("NIP-44 decrypt: {e}")))?;
 
-        let req = nip46::parse_request(plaintext.as_bytes())
-            .map_err(|e| BackendError::Internal(format!("parse NIP-46 request: {e}")))?;
+        let req = match nip46::parse_request(plaintext.as_bytes()) {
+            Ok(req) => req,
+            Err(e) => {
+                // Answer the request's own id, so the client can match the
+                // refusal instead of waiting out its timeout. Without a usable
+                // id there is nothing to correlate, so it stays an error here.
+                let Some(id) = nip46::recover_request_id(plaintext.as_bytes()) else {
+                    return Err(BackendError::Internal(format!("parse NIP-46 request: {e}")));
+                };
+                log::warn!("soft: unparseable NIP-46 request refused: {e}");
+                let error_json = nip46::build_invalid_request_response(id, -32600);
+                let mut nonce = [0u8; 32];
+                getrandom::getrandom(&mut nonce)
+                    .map_err(|e| BackendError::Internal(format!("nonce generation: {e}")))?;
+                let ct = nip44::encrypt(&conv_key, &error_json, &nonce)
+                    .map_err(|e| BackendError::Internal(format!("NIP-44 encrypt: {e}")))?;
+                return self.wrap_in_envelope(master_pubkey, client_pubkey, created_at, &ct);
+            }
+        };
 
         let method = Nip46Method::from_str(&req.method);
 
@@ -2193,6 +2210,49 @@ mod tests {
         assert_eq!(other_reply.id, "wire-other");
         assert!(other_reply.error.is_none());
         assert!(other_reply.result.is_some());
+        assert!(backend.list_approvals().is_empty());
+    }
+
+    /// NIP-46 requires `params` to be an array. A request that breaks that
+    /// (go-nostr sends `"params": null` for get_public_key) is refused, but
+    /// with a signed, encrypted error for its own id rather than silence the
+    /// client would wait out. One with no string id has nothing to answer.
+    #[test]
+    fn unparseable_request_gets_an_encrypted_error_for_its_id() {
+        let dir = TempDir::new().unwrap();
+        let backend = make_cheap_backend(&dir);
+        let master = backend.create_master("strict", 12).unwrap();
+        let master_hex = master["pubkey"].as_str().unwrap();
+        let master_pubkey = hex_to_32(master_hex).unwrap();
+        let client_secret = [0x44u8; 32];
+        let client_hex = derive_pubkey_hex(&client_secret).unwrap();
+        let client_pubkey = hex_to_32(&client_hex).unwrap();
+        let key = nip44::get_conversation_key(&client_secret, &master_pubkey).unwrap();
+        let request = r#"{"id":"wire-null","method":"get_public_key","params":null}"#;
+        let ct = nip44::encrypt(&key, request, &[7u8; 32]).unwrap();
+
+        let envelope = backend
+            .handle_encrypted_request(&master_pubkey, &client_pubkey, 1_700_000_001, &ct)
+            .expect("an unparseable request with an id must be answered");
+        nostr::event::Event::from_json(&envelope).unwrap().verify().unwrap();
+        let signed: SignedEvent = serde_json::from_str(&envelope).unwrap();
+        assert_eq!(signed.kind, 24133);
+        assert_eq!(signed.pubkey, master_hex);
+        assert_eq!(signed.tags, vec![vec!["p".to_string(), client_hex.clone()]]);
+        let response: nip46::Nip46Response =
+            serde_json::from_str(&nip44::decrypt(&key, &signed.content).unwrap()).unwrap();
+        assert_eq!(response.id, "wire-null");
+        assert_eq!(response.result, None);
+        assert_eq!(response.error.as_deref(), Some(nip46::INVALID_REQUEST_ERROR));
+        assert!(backend.list_approvals().is_empty(), "nothing is queued");
+
+        // No string id: nothing to correlate, so no reply.
+        let request = r#"{"id":7,"method":"get_public_key","params":null}"#;
+        let ct = nip44::encrypt(&key, request, &[8u8; 32]).unwrap();
+        let err = backend
+            .handle_encrypted_request(&master_pubkey, &client_pubkey, 1_700_000_002, &ct)
+            .unwrap_err();
+        assert!(matches!(err, BackendError::Internal(_)), "{err:?}");
         assert!(backend.list_approvals().is_empty());
     }
 

@@ -30,7 +30,7 @@ const NIP46_KIND: u64 = 24133;
 /// Handle a `0x10` payload
 /// `[master_pk 32][client_pk 32][created_at u64-be 8][nip44_ciphertext_b64]`.
 /// Returns the fully-signed kind:24133 event JSON (the `0x35` body), or `None`
-/// to NACK (decrypt failure, bad request, sign failure).
+/// to NACK (decrypt failure, a bad request with no id to answer, sign failure).
 ///
 /// `#[inline(never)]`: keep this large body out of the frame dispatcher — the
 /// lx106 LLVM backend fails register allocation ("Cannot scavenge register") on
@@ -114,7 +114,10 @@ fn dispatch(
     sessions: &mut Sessions,
     oled: &mut crate::oled::Oled,
 ) -> Option<String> {
-    let req = nip46::parse_request(request_json.as_bytes()).ok()?;
+    let req = match nip46::parse_request(request_json.as_bytes()) {
+        Ok(req) => req,
+        Err(_) => return invalid_request(request_json),
+    };
 
     // Active identity: an explicit per-request heartwood context wins; else the
     // client's switched-to identity (session); else None (= the master account).
@@ -160,6 +163,14 @@ fn dispatch(
         .ok(),
         _ => nip46::build_error_response(&req.id, -32601, "method not supported").ok(),
     }
+}
+
+/// A request that failed to parse: answer its own id, so the client can match
+/// the refusal instead of waiting out its timeout; with no usable id, NACK.
+#[inline(never)]
+fn invalid_request(request_json: &str) -> Option<String> {
+    let id = nip46::recover_request_id(request_json.as_bytes())?;
+    Some(nip46::build_invalid_request_response(id, -32600))
 }
 
 /// `get_public_key` → the resolved identity's x-only pubkey (master or persona).

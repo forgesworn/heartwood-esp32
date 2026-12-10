@@ -31,13 +31,6 @@ pub struct HeartwoodContext {
     pub index: u32,
 }
 
-fn null_as_empty_params<'de, D>(deserializer: D) -> Result<Vec<Value>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::<Vec<Value>>::deserialize(deserializer)?.unwrap_or_default())
-}
-
 /// A NIP-46 JSON-RPC request from the remote client.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Nip46Request {
@@ -45,11 +38,11 @@ pub struct Nip46Request {
     pub id: String,
     /// Method name, e.g. `"sign_event"`, `"get_public_key"`.
     pub method: String,
-    /// Method parameters (method-specific JSON values). A missing field and
-    /// `null` both read as no parameters: NIP-46 specifies an array, but Go
-    /// clients built on go-nostr marshal a nil slice as `null`. Any other
-    /// non-array value is still refused.
-    #[serde(default, deserialize_with = "null_as_empty_params")]
+    /// Method parameters (method-specific JSON values). NIP-46 specifies an
+    /// array: any other value, `null` included, is refused, and the client
+    /// is answered with `INVALID_REQUEST_ERROR` for its id
+    /// (`recover_request_id`). A missing field reads as no parameters.
+    #[serde(default)]
     pub params: Vec<Value>,
     /// Optional Heartwood extension context.
     pub heartwood: Option<HeartwoodContext>,
@@ -1026,6 +1019,55 @@ pub fn parse_request(json: &[u8]) -> Result<Nip46Request, String> {
         return Err("request nesting too deep".to_string());
     }
     serde_json::from_slice(json).map_err(|e| format!("failed to parse NIP-46 request: {e}"))
+}
+
+/// The one reason sent to a client whose request failed `parse_request`.
+///
+/// Fixed and plain: it says what NIP-46 requires and echoes nothing from the
+/// request (only the reply's id comes from it), so a refusal cannot reflect a
+/// client's bytes back.
+pub const INVALID_REQUEST_ERROR: &str =
+    "invalid request: NIP-46 requires a string id, a string method and a params array";
+
+/// Longest request id `recover_request_id` hands back. Client ids are short
+/// tokens (a counter, a random number, a UUID at 36 bytes); 64 still fits a
+/// 32-byte value in hex. Anything longer is not an id worth echoing from a
+/// request already refused, and would only make the error reply bigger.
+pub const MAX_RECOVERED_ID_LEN: usize = 64;
+
+/// Just the `id` of a request, borrowed. Every other field is skipped
+/// without being built, so recovering the id never allocates a `Value` tree
+/// of the request (or anything at all).
+#[derive(Deserialize)]
+struct RequestIdProbe<'a> {
+    id: &'a str,
+}
+
+/// The id of a request that failed `parse_request`, so the refusal reaches
+/// the client as a reply it can match rather than as silence.
+///
+/// Recovered only from a well-formed JSON object within the depth limit
+/// whose single envelope-level `id` is a plain JSON string of at most
+/// `MAX_RECOVERED_ID_LEN` bytes. A number or `null` id, a missing or
+/// duplicated `id`, an id spelt with escapes (it cannot be borrowed), bytes
+/// that are not JSON, and anything `json_depth_ok` refuses all give `None`.
+pub fn recover_request_id(json: &[u8]) -> Option<&str> {
+    if !json_depth_ok(json, MAX_JSON_DEPTH) {
+        return None;
+    }
+    // A struct also deserialises from a JSON array (`["x"]` would read as
+    // id "x"), and a request is an object.
+    if json.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return None;
+    }
+    let probe: RequestIdProbe<'_> = serde_json::from_slice(json).ok()?;
+    (probe.id.len() <= MAX_RECOVERED_ID_LEN).then_some(probe.id)
+}
+
+/// The error reply for a request that failed `parse_request`, for the id
+/// `recover_request_id` found. `code` keeps the calling site's convention.
+pub fn build_invalid_request_response(request_id: &str, code: i32) -> String {
+    build_error_response(request_id, code, INVALID_REQUEST_ERROR).unwrap_or_default()
 }
 
 /// The method name a client uses to ask for the compact reply.
@@ -2312,19 +2354,17 @@ mod tests {
         assert!(req.heartwood.is_none());
     }
 
-    /// Go clients built on go-nostr marshal a nil `[]string` as `null`, so a
-    /// parameterless call such as `get_public_key` arrives with
-    /// `"params": null`. NIP-46 specifies an array, but refusing it made the
-    /// client time out waiting for a reply it could not correlate.
+    /// NIP-46 specifies `params` as an array. go-nostr marshals a nil slice
+    /// as `null`; that is refused like any other non-array, and the client is
+    /// answered for its id (`recover_request_id`) rather than left waiting.
     #[test]
-    fn test_parse_request_accepts_null_params() {
+    fn test_parse_request_refuses_null_params() {
         let json = r#"{"id":"req3","method":"get_public_key","params":null}"#;
-        let req = parse_request(json.as_bytes()).unwrap();
-        assert_eq!(req.id, "req3");
-        assert_eq!(req.method, "get_public_key");
-        assert!(req.params.is_empty());
+        assert!(parse_request(json.as_bytes()).is_err());
+        assert_eq!(recover_request_id(json.as_bytes()), Some("req3"));
     }
 
+    /// A missing `params` still reads as none, as it always has.
     #[test]
     fn test_parse_request_missing_and_empty_params_stay_empty() {
         for json in [
@@ -2337,8 +2377,9 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_request_still_rejects_non_array_params() {
+    fn test_parse_request_rejects_non_array_params() {
         for json in [
+            r#"{"id":"a","method":"ping","params":null}"#,
             r#"{"id":"a","method":"ping","params":"x"}"#,
             r#"{"id":"a","method":"ping","params":{}}"#,
             r#"{"id":"a","method":"ping","params":1}"#,
@@ -2352,6 +2393,71 @@ mod tests {
         let json = r#"{"id":"a","method":"sign_event_compact","params":null}"#;
         assert!(!params_first_is_object(json));
         assert_eq!(request_ceiling(json, 1, 2), 1);
+    }
+
+    #[test]
+    fn test_recover_request_id_takes_a_string_id() {
+        for json in [
+            r#"{"id":"abc","method":"ping","params":null}"#,
+            r#"  {"method":7,"params":{"id":"decoy"},"id":"abc"}"#,
+            r#"{"id":"abc","heartwood":"not an object"}"#,
+            r#"{"id":"abc"}"#,
+        ] {
+            assert_eq!(recover_request_id(json.as_bytes()), Some("abc"), "{json}");
+        }
+        let at_cap = "x".repeat(MAX_RECOVERED_ID_LEN);
+        let json = format!(r#"{{"id":"{at_cap}","params":null}}"#);
+        assert_eq!(recover_request_id(json.as_bytes()), Some(at_cap.as_str()));
+    }
+
+    #[test]
+    fn test_recover_request_id_recovers_nothing_it_cannot_trust() {
+        let over_cap = format!(
+            r#"{{"id":"{}","params":null}}"#,
+            "x".repeat(MAX_RECOVERED_ID_LEN + 1)
+        );
+        let too_deep = format!(
+            r#"{{"id":"abc","params":{}{}}}"#,
+            "[".repeat(MAX_JSON_DEPTH),
+            "]".repeat(MAX_JSON_DEPTH)
+        );
+        assert!(parse_request(too_deep.as_bytes()).is_err());
+        for json in [
+            // A number, null or missing id.
+            r#"{"id":7,"method":"ping","params":null}"#.to_string(),
+            r#"{"id":null,"method":"ping","params":null}"#.to_string(),
+            r#"{"method":"ping","params":null}"#.to_string(),
+            // An id nested anywhere but the envelope does not count.
+            r#"{"params":[{"id":"abc"}]}"#.to_string(),
+            // Duplicated: which one a parser honours is not ours to guess.
+            r#"{"id":"abc","id":"def"}"#.to_string(),
+            // Escaped: not borrowable, and not a token a client sends.
+            r#"{"id":"a"bc","params":null}"#.to_string(),
+            over_cap,
+            too_deep,
+            // Not JSON, truncated, trailing bytes, or not an object.
+            "not json".to_string(),
+            r#"{"id":"abc","params":"#.to_string(),
+            r#"{"id":"abc"} trailing"#.to_string(),
+            r#"["abc"]"#.to_string(),
+            r#""abc""#.to_string(),
+            String::new(),
+        ] {
+            assert_eq!(recover_request_id(json.as_bytes()), None, "{json}");
+        }
+        assert_eq!(recover_request_id(&[b'{', 0xff, b'}']), None);
+    }
+
+    #[test]
+    fn test_invalid_request_response_shape() {
+        let json = build_invalid_request_response("req3", -3);
+        let value: Value = serde_json::from_str(&json).unwrap();
+        let object = value.as_object().unwrap();
+        assert_eq!(object.len(), 2, "{json}");
+        assert_eq!(value["id"], "req3");
+        assert_eq!(value["error"], INVALID_REQUEST_ERROR);
+        let response: Nip46Response = serde_json::from_str(&json).unwrap();
+        assert_eq!(response.result, None);
     }
 
     #[test]

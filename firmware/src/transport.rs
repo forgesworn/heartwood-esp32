@@ -224,7 +224,28 @@ pub fn handle_encrypted_request(
         Ok(request) => request,
         Err(e) => {
             log::warn!("Failed to parse decrypted NIP-46 request: {e}");
-            protocol::write_frame(usb, FRAME_TYPE_NACK, &[]);
+            // Answer the request's own id through the normal encrypted reply,
+            // so the client can match the refusal instead of waiting out its
+            // timeout. Nothing has touched session or slot state yet. Without
+            // a usable id there is nothing to correlate, so it is NACKed; and
+            // while a relay card holds the screen (`bundle_only`) only the
+            // bundle is answered, so it is NACKed then too.
+            match nip46::recover_request_id(plaintext_json.as_bytes()) {
+                Some(id) if !bundle_only => {
+                    let response = nip46::build_invalid_request_response(id, -3);
+                    drop(plaintext_json);
+                    send_encrypted_reply(
+                        usb,
+                        secp,
+                        &signing_secret,
+                        &conversation_key,
+                        hex_encode(&client_pubkey),
+                        created_at,
+                        response,
+                    );
+                }
+                _ => protocol::write_frame(usb, FRAME_TYPE_NACK, &[]),
+            }
             return;
         }
     };
@@ -250,7 +271,8 @@ pub fn handle_encrypted_request(
     // card is raised. Answered here, its `RelayOnly` refusal would be
     // published and could reach the phone before the relay card is held; a
     // NACK publishes nothing. It is empty and unlogged, as a request that
-    // fails to decrypt or parse is NACKed, so neither heartwoodd's log (it
+    // fails to decrypt (or to parse, with no id to answer) is NACKed, so
+    // neither heartwoodd's log (it
     // reads an empty NACK as `request denied`) nor the device's says which
     // client used a site-link method. The USB-bridged loop dispatches it,
     // and answers `RelayOnly`.
@@ -379,12 +401,38 @@ pub fn handle_encrypted_request(
         .unwrap_or_default();
     }
 
+    send_encrypted_reply(
+        usb,
+        secp,
+        &signing_secret,
+        &conversation_key,
+        client_pubkey_hex,
+        created_at,
+        response_json,
+    );
+
+    // Handled without a crash — retire the breadcrumb.
+    crate::crash_crumb::clear();
+}
+
+/// Re-encrypt `response_json` to the client, then build and sign the
+/// kind:24133 envelope as the addressed identity and send it as a 0x35
+/// frame for the daemon to publish. A NACK if any step fails.
+fn send_encrypted_reply(
+    usb: &mut SerialPort<'_>,
+    secp: &Arc<Secp256k1<SignOnly>>,
+    signing_secret: &[u8; 32],
+    conversation_key: &[u8; 32],
+    client_pubkey_hex: String,
+    created_at: u64,
+    response_json: String,
+) {
     // Re-encrypt the response, then build and sign the kind:24133 envelope
     // event inline. This eliminates the SIGN_ENVELOPE round-trip that
     // previously required the daemon to send the ~7KB ciphertext back to the
     // device for signing — a pattern that caused silent ESP32 reboots.
     let nonce = random_nonce_32();
-    match nip44::encrypt_owned(&conversation_key, response_json, &nonce) {
+    match nip44::encrypt_owned(conversation_key, response_json, &nonce) {
         Ok(ciphertext_b64) => {
             // Derive the author pubkey from the master secret (never trust
             // the lookup pubkey from the frame for the event's pubkey field).
@@ -407,7 +455,7 @@ pub fn handle_encrypted_request(
             };
 
             let event_id_bytes = nip46::compute_event_id(&unsigned);
-            let sig_bytes = match crate::sign::sign_hash(secp, &signing_secret, &event_id_bytes) {
+            let sig_bytes = match crate::sign::sign_hash(secp, signing_secret, &event_id_bytes) {
                 Ok(sig) => sig,
                 Err(e) => {
                     log::error!("Inline envelope: sign failed: {e}");
@@ -446,9 +494,6 @@ pub fn handle_encrypted_request(
             protocol::write_frame(usb, FRAME_TYPE_NACK, &[]);
         }
     }
-
-    // Handled without a crash — retire the breadcrumb.
-    crate::crash_crumb::clear();
 }
 
 /// Fill a 32-byte buffer with cryptographically random bytes. Used as the

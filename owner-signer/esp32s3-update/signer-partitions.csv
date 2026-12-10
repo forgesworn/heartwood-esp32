@@ -1,0 +1,9 @@
+# ESP32-S3 signer prototype with 8 MiB flash and two 3 MiB app slots.
+# Name,     Type, SubType,  Offset,    Size,      Flags
+nvs,        data, nvs,      0x0d000,   0x4000,
+otadata,    data, ota,      0x11000,   0x2000,
+nvs_keys,   data, nvs_keys, 0x13000,   0x1000,    encrypted
+phy_init,   data, phy,      0x14000,   0x1000,
+config,     data, 0x40,     0x15000,   0x4000,    encrypted
+ota_0,      app,  ota_0,    0x20000,   0x300000,
+ota_1,      app,  ota_1,    0x320000,  0x300000,

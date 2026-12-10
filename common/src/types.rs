@@ -259,6 +259,13 @@ pub const MAX_SIGN_CONTENT_RELAY: usize = 12288;
 /// and base64'd (4/3) inside a kind:24133 event against the 32768-byte inbound
 /// WebSocket cap, and the response carries the signed event back the same way.
 ///
+/// Escape-free requests only. The sweep's content was a run of one letter, so
+/// nothing in its requests was escaped; an escape anywhere puts the unescape
+/// pass back (a newline in a note is enough), and `nip46::request_ceiling`
+/// grants this ceiling only to a request with no backslash in it. Extending it
+/// to escaped content needs a sweep with escape-rich content on a board that
+/// has been up for a while, as the standard ceiling's note above says.
+///
 /// Measured on a V4 over a relay on 2026-08-06, 0 crashes: 12288, 14336, 16384
 /// and 18432 all signed, and 18432 went 5 for 5 in about a second each. 16384 is
 /// the size that reliably ABORTED the chip in the string form, which is the

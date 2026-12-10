@@ -1097,11 +1097,23 @@ pub const SIGN_EVENT_COMPACT_METHOD: &str = "sign_event_compact";
 /// an object request still wanting the full event back cleared the parse and
 /// then died building the reply.
 ///
+/// It also requires that the request hold no backslash at all. The object form
+/// avoids the unescape only while nothing in it is escaped: serde_json copies
+/// any string with an escape in it (the event's content, a tag, the id, a key)
+/// into a scratch buffer that grows by doubling, which is the same cost the
+/// stringified form pays. `MAX_SIGN_CONTENT_RELAY_OBJECT` was measured with
+/// escape-free content only, so the larger ceiling covers exactly that shape;
+/// an ordinary note with a newline in it takes the standard ceiling, which was
+/// measured with a whole request unescaped.
+///
 /// Every transport must apply this, not just the relay. The same parse runs on
 /// the encrypted bridge path and the plaintext USB path, and a guard that runs
 /// after parsing cannot help on any of them.
 pub fn request_ceiling(json: &str, standard: usize, object_compact: usize) -> usize {
-    if scan_method(json) == Some(SIGN_EVENT_COMPACT_METHOD) && params_first_is_object(json) {
+    if scan_method(json) == Some(SIGN_EVENT_COMPACT_METHOD)
+        && params_first_is_object(json)
+        && !json.as_bytes().contains(&b'\\')
+    {
         object_compact
     } else {
         standard
@@ -1247,9 +1259,10 @@ pub fn scan_method(json: &str) -> Option<&str> {
 ///
 /// NIP-46 specifies `params[0]` as a *stringified* event, so the event's own
 /// quotes are escaped a second time and unescaping them grows a Vec by
-/// doubling: that doubling is what aborts the chip. An object costs no unescape
-/// pass at all. Heartwood accepts either (see `parse_unsigned_event`), so a
-/// client that sends the object form can be allowed a much larger event.
+/// doubling: that doubling is what aborts the chip. An object with nothing
+/// escaped in it costs no unescape pass at all (`request_ceiling` checks that
+/// half). Heartwood accepts either (see `parse_unsigned_event`), so a client
+/// that sends the object form can be allowed a much larger event.
 ///
 /// Only a unique, envelope-depth-1 `"params"` key is consulted (see
 /// `scan_envelope_key`); anything nested, escaped, or duplicated returns
@@ -2021,6 +2034,50 @@ mod tests {
         // Unparseable or unrelated takes the conservative answer.
         assert_eq!(request_ceiling("{}", STD, BIG), STD);
         assert_eq!(request_ceiling("", STD, BIG), STD);
+    }
+
+    #[test]
+    fn request_ceiling_needs_an_escape_free_request() {
+        // Any escape makes serde_json unescape that string into a buffer that
+        // grows by doubling, wherever it sits, so the object form loses the
+        // headroom it was measured for.
+        const STD: usize = 12288;
+        const BIG: usize = 18432;
+        let compact = |params0: &str, rest: &str| {
+            format!(r#"{{"id":"a","method":"sign_event_compact","params":[{params0}]{rest}}}"#)
+        };
+        let plain = r#"{"kind":1,"created_at":1,"tags":[],"content":"hi"}"#;
+        assert_eq!(request_ceiling(&compact(plain, ""), STD, BIG), BIG);
+
+        for (what, json) in [
+            (
+                "a newline in the content",
+                compact(r#"{"kind":1,"created_at":1,"tags":[],"content":"a\nb"}"#, ""),
+            ),
+            (
+                "a quote in a tag",
+                compact(r#"{"kind":1,"created_at":1,"tags":[["t","a\"b"]],"content":"hi"}"#, ""),
+            ),
+            (
+                "an escaped key in the event",
+                compact(r#"{"kind":1,"created_at":1,"tags":[],"con\u0074ent":"hi"}"#, ""),
+            ),
+            (
+                "an escaped id after a field the parse refuses",
+                format!(
+                    r#"{{"method":"sign_event_compact","params":[{plain}],"heartwood":1,"id":"\nAAAA\nAAAA"}}"#
+                ),
+            ),
+            ("an escape in an unknown envelope field", compact(plain, r#","x":"\u0041""#)),
+        ] {
+            assert_eq!(request_ceiling(&json, STD, BIG), STD, "{what}: {json}");
+        }
+
+        // A duplicated envelope key still takes the standard ceiling.
+        let duplicated = format!(
+            r#"{{"id":"a","method":"sign_event_compact","method":"sign_event_compact","params":[{plain}]}}"#
+        );
+        assert_eq!(request_ceiling(&duplicated, STD, BIG), STD);
     }
 
     #[test]

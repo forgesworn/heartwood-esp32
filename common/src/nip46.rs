@@ -31,6 +31,13 @@ pub struct HeartwoodContext {
     pub index: u32,
 }
 
+fn null_as_empty_params<'de, D>(deserializer: D) -> Result<Vec<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Vec<Value>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// A NIP-46 JSON-RPC request from the remote client.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Nip46Request {
@@ -38,8 +45,11 @@ pub struct Nip46Request {
     pub id: String,
     /// Method name, e.g. `"sign_event"`, `"get_public_key"`.
     pub method: String,
-    /// Method parameters (method-specific JSON values).
-    #[serde(default)]
+    /// Method parameters (method-specific JSON values). A missing field and
+    /// `null` both read as no parameters: NIP-46 specifies an array, but Go
+    /// clients built on go-nostr marshal a nil slice as `null`. Any other
+    /// non-array value is still refused.
+    #[serde(default, deserialize_with = "null_as_empty_params")]
     pub params: Vec<Value>,
     /// Optional Heartwood extension context.
     pub heartwood: Option<HeartwoodContext>,
@@ -2300,6 +2310,48 @@ mod tests {
         assert_eq!(req.id, "req1");
         assert_eq!(req.method, "sign_event");
         assert!(req.heartwood.is_none());
+    }
+
+    /// Go clients built on go-nostr marshal a nil `[]string` as `null`, so a
+    /// parameterless call such as `get_public_key` arrives with
+    /// `"params": null`. NIP-46 specifies an array, but refusing it made the
+    /// client time out waiting for a reply it could not correlate.
+    #[test]
+    fn test_parse_request_accepts_null_params() {
+        let json = r#"{"id":"req3","method":"get_public_key","params":null}"#;
+        let req = parse_request(json.as_bytes()).unwrap();
+        assert_eq!(req.id, "req3");
+        assert_eq!(req.method, "get_public_key");
+        assert!(req.params.is_empty());
+    }
+
+    #[test]
+    fn test_parse_request_missing_and_empty_params_stay_empty() {
+        for json in [
+            r#"{"id":"a","method":"ping"}"#,
+            r#"{"id":"a","method":"ping","params":[]}"#,
+        ] {
+            let req = parse_request(json.as_bytes()).unwrap();
+            assert!(req.params.is_empty(), "{json}");
+        }
+    }
+
+    #[test]
+    fn test_parse_request_still_rejects_non_array_params() {
+        for json in [
+            r#"{"id":"a","method":"ping","params":"x"}"#,
+            r#"{"id":"a","method":"ping","params":{}}"#,
+            r#"{"id":"a","method":"ping","params":1}"#,
+        ] {
+            assert!(parse_request(json.as_bytes()).is_err(), "{json}");
+        }
+    }
+
+    #[test]
+    fn test_null_params_does_not_widen_request_ceiling() {
+        let json = r#"{"id":"a","method":"sign_event_compact","params":null}"#;
+        assert!(!params_first_is_object(json));
+        assert_eq!(request_ceiling(json, 1, 2), 1);
     }
 
     #[test]

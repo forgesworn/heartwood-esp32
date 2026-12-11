@@ -442,7 +442,7 @@ expired after 30.08 seconds without a PRG hold. With the operator at the
 board, a fresh hold returned the entire note, timestamp and author key over
 USB. The M4 matched every event field and independently verified the BIP-340
 signature for event
-`8dcd5bdd30cee3013d569ab401c1ceefa1dbf8b742fd3309843672ebecc112d5`.
+`8dcd5bdd30cee3013d569ab401c1ceefa1dbf8b742fd3309843672ebecc112d5`. <!-- pragma: allow-secret -->
 
 A USB disconnect interrupted the first full-image restore. Four sector-aligned
 writes restored the saved `ota_1` image, and the ROM verified both application

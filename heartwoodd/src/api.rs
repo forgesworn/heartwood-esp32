@@ -80,16 +80,37 @@ struct CreateSlotBody {
     label: String,
 }
 
+/// The fields a slot update may change. Absent fields stay out of the patch
+/// (not `null`): the board names every field present on its approval card.
 #[derive(Debug, Serialize, Deserialize)]
 struct UpdateSlotBody {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     label: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     allowed_methods: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     allowed_kinds: Option<Vec<u64>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_approve: Option<bool>,
+    /// x-only hex pubkey of the identity (a persona of this master) the app
+    /// signs as. Hard mode only; the board keeps the current binding for a
+    /// value that is not 64 hex digits, so that is refused here instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bound_identity: Option<String>,
+}
+
+impl UpdateSlotBody {
+    /// Check and canonicalise the fields the board would otherwise drop
+    /// without saying so.
+    fn checked(mut self) -> Result<Self, &'static str> {
+        if let Some(id) = self.bound_identity.as_mut() {
+            if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("bound_identity must be 64 hex characters");
+            }
+            id.make_ascii_lowercase();
+        }
+        Ok(self)
+    }
 }
 
 #[derive(Deserialize)]
@@ -335,6 +356,10 @@ async fn update_slot(
     Path((master, index)): Path<(u8, u8)>,
     Json(body): Json<UpdateSlotBody>,
 ) -> Response {
+    let body = match body.checked() {
+        Ok(body) => body,
+        Err(why) => return api_err(StatusCode::BAD_REQUEST, why),
+    };
     let snapshot_state = state.clone();
     let result = join_backend(tokio::task::spawn_blocking(move || {
         let patch = serde_json::to_value(&body).unwrap_or(serde_json::Value::Object(Default::default()));
@@ -1051,6 +1076,25 @@ pub fn router(state: AppState, sapwood_dir: Option<&str>, enable_cors: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slot_update_carries_bound_identity_and_only_the_fields_given() {
+        let body: UpdateSlotBody =
+            serde_json::from_value(serde_json::json!({"bound_identity": "AB".repeat(32)})).unwrap();
+        let patch = serde_json::to_value(body.checked().unwrap()).unwrap();
+        assert_eq!(patch, serde_json::json!({"bound_identity": "ab".repeat(32)}));
+
+        let body: UpdateSlotBody = serde_json::from_value(serde_json::json!({"label": "phone"})).unwrap();
+        assert_eq!(serde_json::to_value(body.checked().unwrap()).unwrap(), serde_json::json!({"label": "phone"}));
+    }
+
+    #[test]
+    fn a_bound_identity_the_board_would_ignore_is_refused() {
+        for bad in ["ab".repeat(31), "ab".repeat(33), "zz".repeat(32), String::new()] {
+            let body: UpdateSlotBody = serde_json::from_value(serde_json::json!({"bound_identity": bad})).unwrap();
+            assert!(body.checked().is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn a_backup_matches_hard_mode_rows_by_npub_and_never_a_persona() {

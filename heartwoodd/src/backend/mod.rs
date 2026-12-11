@@ -160,14 +160,21 @@ pub trait SigningBackend: Send + Sync {
         self.handle_encrypted_request(master_pubkey, client_pubkey, created_at, ciphertext)
     }
 
-    /// Current master signing pubkeys this backend can answer for, beyond
-    /// any passed to the relay loop at startup. Soft mode's set changes at
-    /// runtime (unlock, master creation) and the relay loop polls this to
-    /// keep its subscription current. Backends whose pubkeys are fixed at
+    /// Current signing pubkeys this backend can answer for, beyond any
+    /// passed to the relay loop at startup. Both modes' sets change at
+    /// runtime (Soft: unlock, master creation; Hard: identities created,
+    /// personas derived over NIP-46 or restored) and the relay loop polls
+    /// this to keep its subscription current. It must not do I/O: the relay
+    /// loop also calls it inline. Backends whose pubkeys are fixed at
     /// startup can rely on the default empty implementation.
     fn signing_pubkeys(&self) -> Vec<[u8; 32]> {
         Vec::new()
     }
+
+    /// Bring what `signing_pubkeys` returns up to date, when the backend
+    /// has to ask a device for it. Blocking; the relay loop calls it off the
+    /// async runtime before each poll. The default does nothing.
+    fn refresh_signing_pubkeys(&self) {}
 
     /// Deprecated: envelope signing is now inline in handle_encrypted_request.
     /// Kept for backward compatibility with the approval flow.

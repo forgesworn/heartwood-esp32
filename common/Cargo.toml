@@ -40,7 +40,7 @@ ed25519-compact = { version = "2", optional = true, default-features = false, fe
 # PIN-derived seed encryption (P5). PBKDF2-HMAC-SHA256 for the slow KDF; the
 # AEAD itself reuses the chacha20 + hmac + sha2 already present (encrypt-then-MAC,
 # same construction as NIP-44), so no new cipher dep. no_std.
-pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"], optional = true }
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"], optional = true }
 # Ledger secure-element backend (the heartwood-ledger app): curve ops through
 # the BOLOS cx syscalls. Only compiles inside a Ledger app build — the
 # syscalls exist nowhere else — so it is never part of a host or ESP set.

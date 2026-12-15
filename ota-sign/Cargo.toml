@@ -8,6 +8,6 @@ license = "MIT"
 [dependencies]
 heartwood-common = { path = "../common", default-features = false, features = ["k256-backend", "ota-sign"] }
 clap = { version = "4", features = ["derive"] }
-sha2 = "0.10"
+sha2 = "0.11"
 getrandom = "0.2"
 zeroize = "1"

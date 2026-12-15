@@ -32,7 +32,7 @@ cbc = { version = "0.1", default-features = false, features = ["alloc", "block-p
 bip39 = { version = "2", optional = true, default-features = false }
 # Unify bip39's existing hash dependency onto its upstream compact routines.
 # Same digests and derivation; avoid the unrolled SHA-512 code exceeding OTA.
-bitcoin_hashes = { version = "0.14", optional = true, default-features = false, features = ["small-hash"] }
+bitcoin_hashes = { version = "1.2", optional = true, default-features = false, features = ["small-hash"] }
 # OTA release-signature scheme (ed25519 over the image digest). Pure Rust and
 # no_std; `opt_size` trades verify speed for code size — the Heltec app must
 # still fit its 2 MB OTA slot.

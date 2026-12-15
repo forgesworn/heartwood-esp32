@@ -297,7 +297,7 @@ jobs:
       # Kept for a week so a branch can be benched on a board this machine
       # cannot build for (the T-Display's classic ESP32): an app-only write at
       # the board's app offset, never a full flash over its NVS.
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: app-${{ matrix.board }}
           path: /tmp/app.bin
@@ -305,7 +305,7 @@ jobs:
       # The ELF that image came from, for the same week: which section a
       # function landed in (an IRAM-only callback, say) and what an address
       # in a crash report points at.
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: elf-${{ matrix.board }}
           path: firmware/target/${{ matrix.target }}/release/heartwood-esp32
@@ -393,12 +393,12 @@ jobs:
           fi
       # The same week-long image and ELF as the Xtensa boards keep, so the C6
       # can be benched (an app-only write at 0x10000) and its sections read.
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: app-c6
           path: /tmp/app.bin
           retention-days: 7
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: elf-c6
           path: firmware/target/riscv32imac-esp-espidf/release/heartwood-esp32

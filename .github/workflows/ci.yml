@@ -253,7 +253,7 @@ jobs:
           # built the last release. Change it together with the C6 job's
           # --toolchain-version, in this file and release.yml.
           version: "1.97.0.0"
-      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: firmware
           # Per-board cache: the boards now span esp32s3 and esp32, and esp-idf-sys
@@ -358,7 +358,7 @@ jobs:
           echo "$HOME/.local/riscv32-esp-elf/bin" >> "$GITHUB_PATH"
       - name: Install ldproxy (esp-idf linker shim)
         run: cargo install ldproxy
-      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: firmware
           key: c6
@@ -435,7 +435,7 @@ jobs:
           mkdir -p "$HOME/.local"
           tar -xzf /tmp/lx106.tar.gz -C "$HOME/.local"
           echo "$HOME/.local/xtensa-lx106-elf/bin" >> "$GITHUB_PATH"
-      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: esp8266-firmware
           key: esp8266

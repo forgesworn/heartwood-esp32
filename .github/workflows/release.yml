@@ -52,7 +52,7 @@ jobs:
           # built the last release. Change it together with the C6 job's
           # --toolchain-version, in this file and ci.yml.
           version: "1.97.0.0"
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: firmware
           # Per-board cache: the boards span esp32s3 and esp32, and esp-idf-sys
@@ -186,7 +186,7 @@ jobs:
           echo "$HOME/.local/riscv32-esp-elf/bin" >> "$GITHUB_PATH"
       - name: Install ldproxy (esp-idf linker shim)
         run: cargo install ldproxy
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: firmware
           key: c6
@@ -275,7 +275,7 @@ jobs:
           echo "$HOME/.local/xtensa-lx106-elf/bin" >> "$GITHUB_PATH"
       - name: Install esptool (elf2image — the lx106 has no espflash support)
         run: pipx install esptool
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: esp8266-firmware
           key: esp8266

@@ -116,7 +116,8 @@ jobs:
   # Supply-chain gate over the host-buildable crates: RUSTSEC advisories,
   # licence allow-list and source registries, enforced against the shared
   # deny.toml. There is no workspace root here (each crate is standalone), so
-  # cargo-deny is pointed at each manifest with an explicit --config. The
+  # cargo-deny is pointed at each manifest with an explicit --config (a root
+  # option since cargo-deny 0.20, so it goes before `check`). The
   # firmware crate cross-compiles for Xtensa/RISC-V and is covered by the
   # per-board builds; its dependency surface is shared with `common`, which is
   # scanned. serialport (provision/heartwoodd) needs libudev to resolve.
@@ -137,8 +138,8 @@ jobs:
             || { echo "RUSTSEC-2026-0620 exception requires common on stable" >&2; exit 1; }
           for crate in common heartwoodd provision ota ota-sign sign-test sprite-gen ui-preview; do
             echo "::group::cargo-deny $crate"
-            cargo deny --manifest-path "$crate/Cargo.toml" \
-              check --config deny.toml advisories licenses sources bans
+            cargo deny --manifest-path "$crate/Cargo.toml" --config deny.toml \
+              check advisories licenses sources bans
             echo "::endgroup::"
           done
 

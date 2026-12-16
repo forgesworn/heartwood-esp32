@@ -116,7 +116,8 @@ jobs:
   # Supply-chain gate over the host-buildable crates: RUSTSEC advisories,
   # licence allow-list and source registries, enforced against the shared
   # deny.toml. There is no workspace root here (each crate is standalone), so
-  # cargo-deny is pointed at each manifest with an explicit --config. The
+  # cargo-deny is pointed at each manifest with an explicit --config (a root
+  # option since cargo-deny 0.20, so it goes before `check`). The
   # firmware crate cross-compiles for Xtensa/RISC-V and is covered by the
   # per-board builds; its dependency surface is shared with `common`, which is
   # scanned. serialport (provision/heartwoodd) needs libudev to resolve.
@@ -125,7 +126,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
-      - uses: taiki-e/install-action@16b05812d776ae1dfaabc8277e421fb6d2506419 # v2
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: cargo-deny
       - name: cargo-deny (host crates)
@@ -137,8 +138,8 @@ jobs:
             || { echo "RUSTSEC-2026-0620 exception requires common on stable" >&2; exit 1; }
           for crate in common heartwoodd provision ota ota-sign sign-test sprite-gen ui-preview; do
             echo "::group::cargo-deny $crate"
-            cargo deny --manifest-path "$crate/Cargo.toml" \
-              check --config deny.toml advisories licenses sources bans
+            cargo deny --manifest-path "$crate/Cargo.toml" --config deny.toml \
+              check advisories licenses sources bans
             echo "::endgroup::"
           done
 
@@ -239,7 +240,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: esp-rs/xtensa-toolchain@b989c80ffd4be88d30c09606ee9b449bd0d41958 # v1.5
+      - uses: esp-rs/xtensa-toolchain@ec6d36527049a7f4fb2cb0c1a644668c1bb8a2a4 # v1.7.0
         # Authenticate the action's "latest Xtensa Rust" GitHub API lookup so it
         # uses the 5000/hr limit, not the 60/hr unauthenticated one that has
         # 403'd under concurrent matrix jobs.
@@ -260,7 +261,7 @@ jobs:
           # keeps a STICKY generated sdkconfig keyed to the chip — a shared cache
           # would let one board's sdkconfig bleed into another board's build.
           key: ${{ matrix.board }}
-      - uses: taiki-e/install-action@5b4d68e2e660441203ab128a23676f1e4faf1532 # v2
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: espflash
       - name: Build firmware (${{ matrix.board }}, release)
@@ -362,7 +363,7 @@ jobs:
         with:
           workspaces: firmware
           key: c6
-      - uses: taiki-e/install-action@5b4d68e2e660441203ab128a23676f1e4faf1532 # v2
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: espflash
       - name: Build firmware (c6, release)
@@ -415,7 +416,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: esp-rs/xtensa-toolchain@b989c80ffd4be88d30c09606ee9b449bd0d41958 # v1.5
+      - uses: esp-rs/xtensa-toolchain@ec6d36527049a7f4fb2cb0c1a644668c1bb8a2a4 # v1.7.0
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:

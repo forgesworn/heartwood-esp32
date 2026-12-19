@@ -432,7 +432,7 @@ Management API on `:3100` (bearer token required except where noted):
 | `GET /api/status` | Masters and daemon summary |
 | `POST /api/masters`, `DELETE /api/masters/{slot}` | Add or remove a master |
 | `GET`/`POST /api/slots/{master}` | List or create connection slots (`{"label": ...}`) |
-| `PUT`/`DELETE /api/slots/{master}/{index}` | Update (label, policy) or revoke a slot |
+| `PUT`/`DELETE /api/slots/{master}/{index}` | Update (label, policy, and in Hard mode `bound_identity`: the persona's 64-hex pubkey) or revoke a slot |
 | `GET /api/slots/{master}/{index}/uri` | `{"bunker_uri": ...}` for that slot |
 | `GET /api/vault/status`, `POST /api/vault/enable`, `POST /api/vault/disable`, `GET /api/vault/export` | At-rest vault key |
 | `POST /api/unlock`, `POST /api/lock` | Soft mode keystore unlock and lock |

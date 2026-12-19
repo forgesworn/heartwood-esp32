@@ -36,6 +36,17 @@ const LOCK_RETRIES: usize = 10;
 /// Pause between retries.
 const LOCK_RETRY_DELAY: Duration = Duration::from_millis(50);
 
+/// Least time between two identity-list reads made only to catch keys the
+/// board may have added while answering NIP-46 (`refresh_signing_pubkeys`).
+const KEY_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Whether to read the identity list again: something since the last read
+/// may have added a key, and the last such read is at least
+/// [`KEY_REFRESH_INTERVAL`] old.
+fn key_refresh_due(may_have_changed: bool, last: Option<Instant>, now: Instant) -> bool {
+    may_have_changed && last.is_none_or(|at| now.saturating_duration_since(at) >= KEY_REFRESH_INTERVAL)
+}
+
 // ---------------------------------------------------------------------------
 // SerialBackend
 // ---------------------------------------------------------------------------
@@ -46,15 +57,18 @@ pub struct SerialBackend {
     serial: Arc<Mutex<RawSerial>>,
     log_tx: broadcast::Sender<String>,
     session_lost: AtomicBool,
-    /// The board's signing pubkeys (masters and personas) as PROVISION_LIST
-    /// last named them after a restore: the relay loop subscribes to any it
-    /// does not know (`signing_pubkeys`). Empty until a restore, since the
-    /// startup subscription covers what the board held then.
-    restored_pubkeys: Mutex<Vec<[u8; 32]>>,
     /// Every key PROVISION_LIST named at its last read (`list_masters`,
-    /// which the import route calls just before a restore, or the read
-    /// after one): a restore whose personas are all here added none.
+    /// which startup, the identity routes, `create_master` and the import
+    /// route call, or the read after a restore): a restore whose personas
+    /// are all here added none, and the relay loop subscribes to any it does
+    /// not know (`signing_pubkeys`).
     listed: Mutex<Vec<[u8; 32]>>,
+    /// Set when the board answered a NIP-46 request, which may have derived
+    /// a persona (`heartwood_derive_persona` and kin are encrypted end to
+    /// end, so the bridge cannot tell which request did).
+    keys_may_have_changed: AtomicBool,
+    /// When `refresh_signing_pubkeys` last read the list.
+    last_key_refresh: Mutex<Option<Instant>>,
 }
 
 impl SerialBackend {
@@ -64,8 +78,9 @@ impl SerialBackend {
             serial,
             log_tx,
             session_lost: AtomicBool::new(false),
-            restored_pubkeys: Mutex::new(Vec::new()),
             listed: Mutex::new(Vec::new()),
+            keys_may_have_changed: AtomicBool::new(false),
+            last_key_refresh: Mutex::new(None),
         }
     }
 
@@ -443,6 +458,32 @@ mod timeout_tests {
     use super::*;
 
     #[test]
+    fn the_key_list_is_read_only_after_a_possible_change_and_not_too_often() {
+        let now = Instant::now();
+        // Nothing answered since the last read: never.
+        assert!(!key_refresh_due(false, None, now));
+        assert!(!key_refresh_due(false, now.checked_sub(KEY_REFRESH_INTERVAL * 2), now));
+        // Something answered: at once the first time, then not before the interval.
+        assert!(key_refresh_due(true, None, now));
+        assert!(!key_refresh_due(true, now.checked_sub(KEY_REFRESH_INTERVAL / 2), now));
+        assert!(key_refresh_due(true, now.checked_sub(KEY_REFRESH_INTERVAL), now));
+    }
+
+    #[test]
+    fn signing_pubkeys_is_the_last_list_read() {
+        let file = std::fs::File::open("/dev/null").expect("open test file");
+        let serial = Arc::new(Mutex::new(RawSerial { file }));
+        let (log_tx, _) = broadcast::channel(1);
+        let backend = SerialBackend::new(serial, log_tx);
+        assert!(backend.signing_pubkeys().is_empty());
+        *backend.listed.lock().unwrap() = vec![[1u8; 32], [2u8; 32]];
+        assert_eq!(backend.signing_pubkeys(), vec![[1u8; 32], [2u8; 32]]);
+        // Nothing answered yet: no read is attempted.
+        backend.refresh_signing_pubkeys();
+        assert!(backend.last_key_refresh.lock().unwrap().is_none());
+    }
+
+    #[test]
     fn timeout_poison_prevents_the_next_request_from_acquiring_the_port() {
         let file = std::fs::File::open("/dev/null").expect("open test file");
         let serial = Arc::new(Mutex::new(RawSerial { file }));
@@ -607,7 +648,11 @@ impl SigningBackend for SerialBackend {
 
         // The firmware signs the envelope inline and returns
         // SIGN_ENVELOPE_RESPONSE with the signed event JSON.
-        self.read_any_response(&mut port)
+        let answered = self.read_any_response(&mut port);
+        if answered.is_ok() {
+            self.keys_may_have_changed.store(true, Ordering::Relaxed);
+        }
+        answered
     }
 
     // -- Master management ---------------------------------------------------
@@ -889,8 +934,7 @@ impl SigningBackend for SerialBackend {
         if super::backup_stream::reread_identities(payload, board, &result, &known) {
             match super::backup_stream::signing_pubkeys(&mut exchange) {
                 Ok(keys) => {
-                    *self.listed.lock().unwrap_or_else(|p| p.into_inner()) = keys.clone();
-                    *self.restored_pubkeys.lock().unwrap_or_else(|p| p.into_inner()) = keys;
+                    *self.listed.lock().unwrap_or_else(|p| p.into_inner()) = keys;
                 }
                 Err(e) => log::warn!("identity list not re-read after the restore: {e}; restart heartwoodd to serve new personas"),
             }
@@ -900,7 +944,24 @@ impl SigningBackend for SerialBackend {
     }
 
     fn signing_pubkeys(&self) -> Vec<[u8; 32]> {
-        self.restored_pubkeys.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.listed.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn refresh_signing_pubkeys(&self) {
+        let now = Instant::now();
+        {
+            let mut last = self.last_key_refresh.lock().unwrap_or_else(|p| p.into_inner());
+            if !key_refresh_due(self.keys_may_have_changed.load(Ordering::Relaxed), *last, now) {
+                return;
+            }
+            *last = Some(now);
+        }
+        self.keys_may_have_changed.store(false, Ordering::Relaxed);
+        // list_masters stores what it reads in `listed`.
+        if let Err(e) = self.list_masters() {
+            self.keys_may_have_changed.store(true, Ordering::Relaxed);
+            log::debug!("identity list not re-read for new keys: {e}");
+        }
     }
 
     fn ota_upload(&self, firmware: &[u8], signature: Option<&[u8; 64]>) -> Result<(), BackendError> {

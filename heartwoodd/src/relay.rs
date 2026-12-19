@@ -53,8 +53,9 @@ pub async fn run_event_loop(
     );
 
     let backend = Arc::clone(backend);
-    // Soft mode grows masters at runtime (unlock, master creation), and the
-    // startup subscription only covers the pubkeys known then. Poll the
+    // Both modes gain signing keys at runtime (Soft: unlock, master
+    // creation; Hard: identities created, personas derived or restored), and
+    // the startup subscription only covers the pubkeys known then. Poll the
     // backend and subscribe to any new pubkeys so their requests reach us
     // without restarting the loop.
     let refresher = {
@@ -64,8 +65,16 @@ pub async fn run_event_loop(
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                let fresh: Vec<[u8; 32]> = backend
-                    .signing_pubkeys()
+                let current = {
+                    let backend = Arc::clone(&backend);
+                    tokio::task::spawn_blocking(move || {
+                        backend.refresh_signing_pubkeys();
+                        backend.signing_pubkeys()
+                    })
+                    .await
+                    .unwrap_or_default()
+                };
+                let fresh: Vec<[u8; 32]> = current
                     .into_iter()
                     .filter(|pk| !known.contains(pk))
                     .collect();
@@ -82,7 +91,7 @@ pub async fn run_event_loop(
                     .since(Timestamp::now());
                 match client.subscribe(filter).await {
                     Ok(_) => {
-                        log::info!("Subscribed to {} new master pubkey(s)", fresh.len());
+                        log::info!("Subscribed to {} new signing pubkey(s)", fresh.len());
                         known.extend(fresh);
                     }
                     Err(e) => log::warn!("Subscription refresh failed: {e}"),

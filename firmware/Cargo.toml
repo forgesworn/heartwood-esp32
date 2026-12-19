@@ -50,6 +50,8 @@ allocation-crypto-selfcheck-fail = []
 # making it obvious the real signer still has to be flashed. Opt-in so normal
 # firmware builds never compile or ship it.
 demo-game = []
+# USB and OLED review fixture. It uses a public test key and lives in its own binary.
+owner-signer-bench = ["heltec-v4", "dep:heartwood-owner-signer"]
 
 [dependencies]
 chacha20poly1305 = { version = "=0.10.1", default-features = false }
@@ -59,6 +61,7 @@ vmls-core = { git = "https://github.com/forgesworn/vmls-core", rev = "1c0adece2e
 # Writer public-key derivation uses the same backend; secret keys erase on Drop.
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["zeroize"] }
 heartwood-common = { path = "../common", default-features = false, features = ["compact-hashes", "nip46", "nip44", "nip04", "secp256k1-backend", "mnemonic-gen", "ota-sign", "device-identity", "seed-encrypt", "cash", "std"] }
+heartwood-owner-signer = { path = "../owner-signer", optional = true }
 
 # Crypto — libsecp256k1 C FFI (alignment-safe on Xtensa, unlike k256)
 # BIP-340 verification otherwise links libsecp256k1's ~1.1 MB default
@@ -104,6 +107,11 @@ log = "0.4"
 name = "heartwood-demo"
 path = "src/bin/demo.rs"
 required-features = ["tdisplay", "demo-game"]
+
+[[bin]]
+name = "heartwood-owner-signer-bench"
+path = "src/bin/owner_signer_bench.rs"
+required-features = ["owner-signer-bench"]
 
 [build-dependencies]
 embuild = "0.33"

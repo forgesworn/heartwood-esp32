@@ -1230,6 +1230,7 @@ dependencies = [
  "esp-idf-hal",
  "esp-idf-svc",
  "heartwood-common",
+ "heartwood-owner-signer",
  "hmac",
  "log",
  "mipidsi",
@@ -1240,6 +1241,16 @@ dependencies = [
  "sha2 0.10.9",
  "ssd1306",
  "vmls-core",
+ "zeroize",
+]
+
+[[package]]
+name = "heartwood-owner-signer"
+version = "0.1.0"
+dependencies = [
+ "heartwood-common",
+ "secp256k1",
+ "sha2 0.10.9",
  "zeroize",
 ]
 

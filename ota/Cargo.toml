@@ -9,5 +9,5 @@ license = "MIT"
 heartwood-common = { path = "../common", default-features = false, features = ["k256-backend"] }
 clap = { version = "4", features = ["derive"] }
 serialport = { version = "4", default-features = false }
-sha2 = "0.10"
+sha2 = "0.11"
 indicatif = "0.17"

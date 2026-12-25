@@ -2,14 +2,14 @@
 
 # Heartwood ESP32
 
-> **Beta:** firmware [`0.18.0-beta.51`](https://github.com/forgesworn/heartwood-esp32/releases/tag/v0.18.0-beta.51)
+> **Beta:** firmware [`0.18.0-beta.52`](https://github.com/forgesworn/heartwood-esp32/releases/tag/v0.18.0-beta.52)
 > ships T-Display, Waveshare C6, and experimental ESP8266 builds (Heltec V3/V4
 > release builds are currently paused; take those from `v0.18.0-beta.39`) with
 > USB-bridged and opt-in WiFi-standalone signing, compact pairing tables (up to
 > 32 pairings per identity and paged `list_clients`), streamed backups carrying
-> the persona registry, and relay/USB phone unlock. This branch adds the
-> post-`beta.51` NVS scrub (`nvs_scrub_v1`) that zeroes deleted NVS entries at
-> boot, after revokes, and after at-rest changes.
+> the persona registry, relay/USB phone unlock, and the NVS scrub
+> (`nvs_scrub_v1`) that zeroes deleted NVS entries at boot, after revokes, and
+> after at-rest changes.
 > **On a board with a PIN or vault key, turn it off before going back to
 > beta.16 or older:** earlier firmware cannot read the sealed seed format.
 > Keep an independent recovery copy and use small values while hardware bench

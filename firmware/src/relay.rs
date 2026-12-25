@@ -4235,13 +4235,15 @@ fn answer_auth(s: &mut RelaySession, raw: &[u8], ctx: &mut SignCtx) -> Result<()
     if created_at == 0 {
         log::warn!("[relay] AUTH from {}: no wall clock to stamp a sign-in with", relay_host(&s.url));
     } else {
-        let keys = ctx
-            .masters
-            .iter()
-            .filter(|m| !m.locked)
-            .map(|m| (hex_encode(&m.pubkey), &m.secret))
-            .chain(core::iter::once((ctx.probe_key.pk_hex.clone(), &ctx.probe_key.sk)));
-        for (pk_hex, sk) in keys {
+        let unlocked: Vec<_> = ctx.masters.iter().filter(|m| !m.locked).collect();
+        for role in relay_auth::auth_sign_order(unlocked.len()) {
+            let (pk_hex, sk) = match role {
+                relay_auth::AuthKeyRole::Probe => (ctx.probe_key.pk_hex.clone(), &ctx.probe_key.sk),
+                relay_auth::AuthKeyRole::Master(idx) => {
+                    let m = unlocked[idx];
+                    (hex_encode(&m.pubkey), &m.secret)
+                }
+            };
             match sign_auth_event(ctx.secp, sk, pk_hex, &s.url, &challenge, created_at) {
                 Ok(ev) => {
                     ws_send_auth(&mut s.tls, &ev)?;

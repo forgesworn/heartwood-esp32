@@ -1006,7 +1006,8 @@ fn durable_rollback_restores_prior_authority_after_failed_write() {
     engine.assign_pubkey_to_slot(0, slot, pubkey_hex(0x55));
     assert!(engine.persist_slots(&mut nvs, 0));
 
-    let snapshot = engine.snapshot_slot_state(0);
+    let snapshot = engine.try_snapshot_slot_state(0).expect("fallible snapshot");
+    assert!(engine.try_snapshot_slot_state(7).is_some());
 
     // Mutate: add another client, then fail the persist.
     engine.assign_pubkey_to_slot(0, slot, pubkey_hex(0x66));

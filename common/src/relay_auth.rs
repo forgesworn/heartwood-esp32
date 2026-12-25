@@ -37,6 +37,29 @@ use crate::nip46::UnsignedEvent;
 
 /// NIP-42 client authentication event kind.
 pub const AUTH_KIND: u64 = 22242;
+
+/// Key slot role when ordering NIP-42 `AUTH` responses on a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthKeyRole {
+    /// Ephemeral per-boot delivery-probe key: signs first so relays that retain
+    /// only the last authenticated identity (such as khatru) keep a real
+    /// allowlisted master active rather than the throwaway probe key.
+    Probe,
+    /// Index into the caller's unlocked-masters slice, ordered in reverse so
+    /// index 0 (the primary master) signs last.
+    Master(usize),
+}
+
+/// Ordering for NIP-42 `AUTH` signing across `master_count` unlocked masters
+/// and the per-boot probe key.
+pub fn auth_sign_order(master_count: usize) -> Vec<AuthKeyRole> {
+    let mut order = Vec::with_capacity(master_count.saturating_add(1));
+    order.push(AuthKeyRole::Probe);
+    for idx in (0..master_count).rev() {
+        order.push(AuthKeyRole::Master(idx));
+    }
+    order
+}
 /// Longest challenge the board will sign. Relays use a UUID or a few dozen
 /// hex digits; anything far past that is not a challenge worth a signature.
 pub const CHALLENGE_MAX: usize = 256;
@@ -590,5 +613,23 @@ mod tests {
         assert_eq!(a.ok("someone-elses", true), None);
         assert_eq!(a.ok("id0", true), Some(Step::Nothing));
         assert_eq!(a.ok("id0", true), None);
+    }
+
+    #[test]
+    fn auth_sign_order_puts_probe_first_and_primary_master_last() {
+        assert_eq!(auth_sign_order(0), vec![AuthKeyRole::Probe]);
+        assert_eq!(
+            auth_sign_order(1),
+            vec![AuthKeyRole::Probe, AuthKeyRole::Master(0)]
+        );
+        assert_eq!(
+            auth_sign_order(3),
+            vec![
+                AuthKeyRole::Probe,
+                AuthKeyRole::Master(2),
+                AuthKeyRole::Master(1),
+                AuthKeyRole::Master(0),
+            ]
+        );
     }
 }

@@ -852,6 +852,30 @@ impl PolicyEngine {
         }
     }
 
+    /// Fallibly capture the complete slot state for one master before mutating it.
+    /// Reserves the outer `Vec` capacity via `try_reserve_exact` so a low-heap
+    /// connect cannot abort while cloning up to 32 pairings.
+    pub fn try_snapshot_slot_state(&self, master_slot: u8) -> Option<SlotStateSnapshot> {
+        let slots = match self
+            .master_slots
+            .iter()
+            .find(|entry| entry.master_slot == master_slot)
+        {
+            Some(entry) => {
+                let mut copy = Vec::new();
+                copy.try_reserve_exact(entry.slots.len()).ok()?;
+                copy.extend(entry.slots.iter().cloned());
+                Some(copy)
+            }
+            None => None,
+        };
+        Some(SlotStateSnapshot {
+            master_slot,
+            slots,
+            slots_dirty: self.slots_dirty,
+        })
+    }
+
     /// Restore a request's slot state after its durable write failed.
     pub fn restore_slot_state(&mut self, snapshot: SlotStateSnapshot) {
         self.invalidate_approvals();

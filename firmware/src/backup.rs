@@ -931,6 +931,7 @@ fn restore_staged(
             }));
         }
         if let Some(code) = answer.refusal {
+            crate::nvs_scrub::run("backup import");
             // Ending (b), entries this restore wrote left past a count that
             // is back, is cleared by retrying the same backup (design 7.9
             // item 14), after a restart when a key that retry writes is

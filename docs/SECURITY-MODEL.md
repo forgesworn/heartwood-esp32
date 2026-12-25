@@ -537,13 +537,14 @@ Procedure:
    on the board (Sapwood's operator panel). A thief with the operator key
    still cannot add a phone of their own without a press on the board.
 
-Residual: revoking deletes the record but does not wipe it. Someone who has S
-(which means breaking the phone's Keystore) **and** a later dump of the board's
-flash may still recover the data key from the leftover record, and with it the
-seeds. Re-keying would not help: the old sealed seeds are left behind the same
-way, and S still opens them through the old record. See *Leftover bytes in
-NVS* below. If phone and board are both lost, treat the identities on the board
-as exposed.
+Residual: revoking deletes the record and the NVS scrub zeroes the erased
+entry straight afterwards (`complete: true` in the answer). Someone who holds
+S (which means breaking the phone's Keystore) **and** either a dump taken
+before the scrub or a later dump after a pass that reported `complete: false`
+may still recover the data key from a leftover record, and with it the seeds;
+re-keying does not replace the need for a complete scrub. See *Leftover bytes
+in NVS* below. If phone and board are both lost, treat the identities on the
+board as exposed.
 
 ## Threat: malicious firmware (OTA or the web flasher) — **signed USB OTA; flasher is trust-on-first-use**
 
@@ -652,7 +653,9 @@ cannot be read"): such a record may be sealed under the note key, and turning
 at-rest off forgets the data key that note key is wrapped under, taking the
 note's value with it. There is
 no way yet to remove such a record short of a factory reset. Turning it off
-does not wipe the sealed bytes already on flash (see *Leftover bytes in NVS*).
+triggers the NVS scrub straight afterwards (`firmware/src/pin.rs`) to zero
+the erased sealed entries on flash; an earlier dump or a pass reporting
+`complete: false` can still leave residue (see *Leftover bytes in NVS*).
 
 **Honest limitation:** with no secure element and no eFuses, the key is derived
 **entirely from the PIN**. An attacker who owns the flash can brute-force the
@@ -1113,8 +1116,8 @@ programs to zero every entry the bitmap marks erased.
 **When it runs.** At every boot, after the journal recoveries and boot-time
 config reads and before any unlock or WiFi, so a locked board runs it too and a
 pass a power cut stopped is finished. Straight after `revoke_unlock_phone`
-(USB 0x64 and the relay), `revoke_client` and `remove_authorized_pubkey`
-(relay), and `CONNSLOT_REVOKE` (USB 0x46), after an identity is removed
+(USB 0x64 and the relay), `revoke_client`, `heartwood_link_revoke` and
+`remove_authorized_pubkey` (relay), and `CONNSLOT_REVOKE` (USB 0x46), after an identity is removed
 (`PROVISION_REMOVE`), after a backup import completes, after a PIN or vault
 key is set, changed or cleared, after a seed migration at unlock, and after
 every note-locker sealing sync. Anything else deleted (a network change, a

@@ -6,9 +6,10 @@
 // parse, which entries are safe to touch, the recheck before each write) are
 // `heartwood_common::nvs_scrub`, host-tested; this is only the flash glue.
 //
-// Runs at boot, straight after a phone revoke, a pairing revoke or an
-// identity removal, and after every at-rest encryption change (PIN or vault
-// key set, changed or cleared, a seed migration, the note locker's sealing).
+// Runs at boot, straight after a phone revoke, a pairing revoke, an
+// identity removal or a backup import, and after every at-rest encryption
+// change (PIN or vault key set, changed or cleared, a seed migration, the note
+// locker's sealing).
 //
 // Concurrency: the scrub bypasses NVS's own lock, so nothing may write NVS
 // while it runs. Every firmware NVS write happens on the main task (the relay

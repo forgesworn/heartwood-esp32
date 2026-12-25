@@ -184,14 +184,19 @@ fn enable_encryption(
             crate::nvs_scrub::run("at-rest enabled");
             Ok(())
         }
-        Err(ChangeError::NoDataKey) => {
-            Err("storage upgrade unfinished: reboot and unlock, then retry")
+        Err(err) => {
+            crate::nvs_scrub::run("at-rest enable");
+            Err(match err {
+                ChangeError::NoDataKey => {
+                    "storage upgrade unfinished: reboot and unlock, then retry"
+                }
+                ChangeError::Verify(what) => {
+                    log::error!("at-rest enable: {what}");
+                    "encrypt self-check failed"
+                }
+                ChangeError::Storage => "failed to write encrypted secret",
+            })
         }
-        Err(ChangeError::Verify(what)) => {
-            log::error!("at-rest enable: {what}");
-            Err("encrypt self-check failed")
-        }
-        Err(ChangeError::Storage) => Err("failed to write encrypted secret"),
     }
 }
 
@@ -205,13 +210,16 @@ fn disable_encryption(
     let mut seeds = ram_seeds(masters);
     let outcome = data_key::clear_secret(&mut NvsBlobs(nvs), &seeds);
     scrub(&mut seeds);
-    outcome.map_err(|_| "failed to write secret")?;
-    data_key_store::forget();
-    // Courtesy cleanup, not required for correctness: `read_secret_kind`
-    // already refuses once the wrapper it binds to is gone.
-    let _ = data_key::clear_secret_kind(&mut NvsBlobs(nvs));
-    // The wrapper and the phone records are gone; zero their bytes too.
+    if outcome.is_ok() {
+        data_key_store::forget();
+        // Courtesy cleanup, not required for correctness: `read_secret_kind`
+        // already refuses once the wrapper it binds to is gone.
+        let _ = data_key::clear_secret_kind(&mut NvsBlobs(nvs));
+    }
+    // The wrapper and the phone records (or partial rewrites) are gone; zero
+    // their bytes regardless of whether the change completed.
     crate::nvs_scrub::run("at-rest cleared");
+    outcome.map_err(|_| "failed to write secret")?;
     Ok(())
 }
 

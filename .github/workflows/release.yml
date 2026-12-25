@@ -61,7 +61,7 @@ jobs:
           # keeps a STICKY generated sdkconfig keyed to the chip — a shared cache
           # would let one board's sdkconfig bleed into another board's build.
           key: ${{ matrix.board }}
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
         with:
           tool: espflash
 
@@ -195,7 +195,7 @@ jobs:
         with:
           workspaces: firmware
           key: c6
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
         with:
           tool: espflash
 

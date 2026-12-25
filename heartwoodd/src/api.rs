@@ -80,6 +80,30 @@ struct CreateSlotBody {
     label: String,
 }
 
+/// Deserialise an optional field while preserving explicit JSON `null`
+/// (`Some(None)`) vs field omission (`None`).
+fn deserialize_optional_nullable<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
+}
+
+fn serialize_optional_nullable<S>(
+    value: &Option<Option<String>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match value {
+        Some(Some(s)) => serializer.serialize_str(s),
+        _ => serializer.serialize_none(),
+    }
+}
+
 /// The fields a slot update may change. Absent fields stay out of the patch
 /// (not `null`): the board names every field present on its approval card.
 #[derive(Debug, Serialize, Deserialize)]
@@ -92,22 +116,32 @@ struct UpdateSlotBody {
     allowed_kinds: Option<Vec<u64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_approve: Option<bool>,
-    /// x-only hex pubkey of the identity (a persona of this master) the app
-    /// signs as. Hard mode only; the board keeps the current binding for a
-    /// value that is not 64 hex digits, so that is refused here instead.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    bound_identity: Option<String>,
+    /// x-only hex pubkey of an existing persona on this master to bind the
+    /// slot to (Hard mode only; `/api/slots/{master}/{index}/uri` still emits
+    /// the master `bunker://` URI). Explicit `null` or malformed values are
+    /// refused rather than dropped silently.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_nullable",
+        serialize_with = "serialize_optional_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    bound_identity: Option<Option<String>>,
 }
 
 impl UpdateSlotBody {
     /// Check and canonicalise the fields the board would otherwise drop
     /// without saying so.
     fn checked(mut self) -> Result<Self, &'static str> {
-        if let Some(id) = self.bound_identity.as_mut() {
-            if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err("bound_identity must be 64 hex characters");
+        match self.bound_identity.as_mut() {
+            Some(None) => return Err("clearing bound_identity is not supported"),
+            Some(Some(id)) => {
+                if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err("bound_identity must be 64 hex characters");
+                }
+                id.make_ascii_lowercase();
             }
-            id.make_ascii_lowercase();
+            None => {}
         }
         Ok(self)
     }
@@ -1094,6 +1128,9 @@ mod tests {
             let body: UpdateSlotBody = serde_json::from_value(serde_json::json!({"bound_identity": bad})).unwrap();
             assert!(body.checked().is_err(), "{bad}");
         }
+        let null_body: UpdateSlotBody =
+            serde_json::from_value(serde_json::json!({"bound_identity": null})).unwrap();
+        assert!(null_body.checked().is_err());
     }
 
     #[test]

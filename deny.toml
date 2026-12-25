@@ -1,6 +1,7 @@
-# cargo-deny config across all repository crates (host tools, `firmware`, and
-# `esp8266-firmware`). `firmware` and `esp8266-firmware` cross-compile for
-# Xtensa/RISC-V and are checked with `RUSTUP_TOOLCHAIN=stable`.
+# cargo-deny config across all active repository crates (host tools,
+# `firmware`, and `esp8266-firmware`, excluding the historical `esp8266-spike`
+# prototype). `firmware` and `esp8266-firmware` cross-compile for Xtensa/RISC-V
+# and are checked with `RUSTUP_TOOLCHAIN=stable`.
 #
 # Run locally:  cargo deny --manifest-path <crate>/Cargo.toml check
 

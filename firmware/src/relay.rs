@@ -8958,9 +8958,30 @@ fn handle_nip46_event(
         .policy_engine
         .find_slot_by_pubkey(slot, &ev.pubkey)
         .is_some_and(heartwood_common::owner_pairing::is_owner_pairing);
-    let slot_snapshot =
-        crate::nip46_handler::request_may_mutate_slot_state(&request, tier, owner_pairing)
-            .then(|| ctx.policy_engine.snapshot_slot_state(slot));
+    let slot_snapshot = if crate::nip46_handler::request_may_mutate_slot_state(&request, tier, owner_pairing) {
+        let Some(snap) = ctx.policy_engine.try_snapshot_slot_state(slot) else {
+            let err_json = nip46::build_error_response(
+                &request_id,
+                -4,
+                "device low on memory; retry shortly",
+            )
+            .unwrap_or_default();
+            return sign_and_publish(
+                tls,
+                ctx.secp,
+                &signing_secret,
+                &conversation_key,
+                &ev.pubkey,
+                NIP46_KIND,
+                ctx.reply_clock
+                    .stamp(ev.created_at, received_uptime, crate::uptime_s()),
+                err_json,
+            );
+        };
+        Some(snap)
+    } else {
+        None
+    };
 
     // C4 escalation (schema §1.1): an interactive ask on an escalate-flagged
     // slot parks and notifies the guardian's phone instead of blocking the

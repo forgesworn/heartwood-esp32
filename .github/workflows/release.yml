@@ -19,7 +19,7 @@ on:
     tags: ['v*']
 
 permissions:
-  contents: write # create the release + upload assets via the built-in token
+  contents: read # least privilege by default; only the release job writes
 
 jobs:
   # The Xtensa esp-idf boards. One isolated build per board (own runner, own
@@ -38,6 +38,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: esp-rs/xtensa-toolchain@ec6d36527049a7f4fb2cb0c1a644668c1bb8a2a4 # v1.7.0
         # Authenticate the action's GitHub API lookup so concurrent matrix jobs
         # don't trip the 60/hr unauthenticated rate limit (a transient 403 here
@@ -154,6 +156,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install the esp Rust toolchain (espup — nightly Rust + LLVM)
         # Authenticate espup's one GitHub API lookup (the Xtensa Rust version) so it
         # uses the token's limit, not the 60/hr unauthenticated one shared by every
@@ -256,6 +260,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: esp-rs/xtensa-toolchain@ec6d36527049a7f4fb2cb0c1a644668c1bb8a2a4 # v1.7.0
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -317,12 +323,32 @@ jobs:
             esp8266-firmware/app-esp8266.bin
             esp8266-firmware/frag-esp8266.json
 
-  # Aggregate every board's outputs into one release.
-  release:
-    needs: [build, build-c6, build-esp8266]
+  # Build the OTA release-signing binary in its own read-only job so third-party
+  # build scripts and proc macros never run in the job that holds OTA_SIGNING_SEED
+  # or contents: write.
+  build-ota-sign:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+      - run: cargo +stable build --release --locked --manifest-path ota-sign/Cargo.toml
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ota-sign-bin
+          path: ota-sign/target/release/heartwood-ota-sign
+
+  # Aggregate every board's outputs into one release.
+  release:
+    needs: [build, build-c6, build-esp8266, build-ota-sign]
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
 
       - name: Verify the tag and embedded app version agree
@@ -357,16 +383,12 @@ jobs:
           find dist -name 'bootloader-*.bin' -exec cp {} out/ \;
           find dist -name 'partition-table-*.bin' -exec cp {} out/ \;
 
-      # Build the signing binary before exposing OTA_SIGNING_SEED so third-party
-      # build scripts or proc macros never execute with the release secret in env.
-      - name: Build the OTA signing tool
-        run: cargo +stable build --release --locked --manifest-path ota-sign/Cargo.toml
-
       # Sign every app image with the release key, then verify each signature
       # against the COMMITTED public key. The verify half is the guard rail: a
       # rotated secret whose public half never landed in
       # firmware/ota-release-pubkey.hex would otherwise ship an update that
-      # every device rejects. Attaching a protected GitHub Environment (e.g.
+      # every device rejects. The binary was compiled in the separate read-only
+      # `build-ota-sign` job; attaching a protected GitHub Environment (e.g.
       # `release`) to this job once configured in repository settings further
       # isolates OTA_SIGNING_SEED.
       - name: Sign the firmware images
@@ -378,7 +400,8 @@ jobs:
             echo "::error::OTA_SIGNING_SEED secret is not set — generate the release key first (docs/ota-signing.md)"
             exit 1
           fi
-          tool="ota-sign/target/release/heartwood-ota-sign"
+          tool="dist/ota-sign-bin/heartwood-ota-sign"
+          chmod +x "$tool"
           for app in out/app-*.bin; do
             board="$(basename "$app" .bin)"; board="${board#app-}"
             # The signed message carries the board id THE DEVICE reports

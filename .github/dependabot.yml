@@ -23,7 +23,6 @@ updates:
     # a repo with `/core` and `/linux` workspaces lists both.
     directories:
       - "/common"
-      - "/esp8266-firmware"
       - "/firmware"
       - "/heartwoodd"
       - "/ota"
@@ -60,6 +59,24 @@ updates:
           - "universal-hash"
           - "poly1305"
         update-types: ["patch", "minor", "major"]
+      cargo-minor:
+        update-types: ["patch", "minor"]
+
+  # esp8266-firmware builds on pinned esp 1.87.0.0 (--locked --ignore-rust-version)
+  # because 1.95 dropped compiler-builtins-no-f16-f128 and Rust 1.87 lacks
+  # slice_as_chunks needed by sha2 >= 0.11.1. Keep sha2 pinned below 0.11.1 here.
+  - package-ecosystem: cargo
+    directory: "/esp8266-firmware"
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: chore
+      include: scope
+    ignore:
+      - dependency-name: "sha2"
+        versions: [">= 0.11.1"]
+    groups:
       cargo-minor:
         update-types: ["patch", "minor"]
 

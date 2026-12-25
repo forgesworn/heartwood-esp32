@@ -38,7 +38,11 @@ const LOCK_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// Least time between two identity-list reads made only to catch keys the
 /// board may have added while answering NIP-46 (`refresh_signing_pubkeys`).
-const KEY_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+const KEY_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Timeout for background identity-list refreshes. Matches the signing path
+/// so a board dialling a relay or holding a 30 s card never poisons the session.
+const REFRESH_TIMEOUT_SECS: u64 = 60;
 
 /// Whether to read the identity list again: something since the last read
 /// may have added a key, and the last such read is at least
@@ -96,6 +100,33 @@ impl SerialBackend {
 
     // -- Private helpers -----------------------------------------------------
 
+    fn list_masters_on_port(
+        &self,
+        port: &mut RawSerial,
+        timeout_secs: u64,
+    ) -> Result<Vec<Value>, BackendError> {
+        let frame_bytes = frame::build_frame(FRAME_TYPE_PROVISION_LIST, &[])
+            .map_err(|e| BackendError::Internal(format!("frame build failed: {e:?}")))?;
+
+        let resp = self.send_and_receive(
+            port,
+            &frame_bytes,
+            &[FRAME_TYPE_PROVISION_LIST_RESPONSE],
+            timeout_secs,
+        )?;
+
+        let json: Value = serde_json::from_slice(&resp.payload)
+            .map_err(|e| BackendError::Internal(format!("JSON parse failed: {e:?}")))?;
+        match json {
+            Value::Array(arr) => {
+                *self.listed.lock().unwrap_or_else(|p| p.into_inner()) =
+                    super::backup_stream::listed_keys(&arr);
+                Ok(arr)
+            }
+            _ => Err(BackendError::Internal("provision list was not a JSON array".into())),
+        }
+    }
+
     /// Attempt to acquire the serial mutex, retrying up to LOCK_RETRIES times
     /// with LOCK_RETRY_DELAY between attempts. Returns DeviceBusy if the lock
     /// cannot be obtained after all retries.
@@ -117,6 +148,20 @@ impl SerialBackend {
             std::thread::sleep(LOCK_RETRY_DELAY);
         }
         Err(BackendError::DeviceBusy)
+    }
+
+    /// Non-blocking single attempt to acquire the serial mutex for background
+    /// housekeeping so normal NIP-46 requests never contend with refreshes.
+    fn try_acquire_once(&self) -> Result<MutexGuard<'_, RawSerial>, BackendError> {
+        if self.session_lost.load(Ordering::Acquire) {
+            return Err(BackendError::DeviceSessionLost);
+        }
+        let guard = self.serial.try_lock().map_err(|_| BackendError::DeviceBusy)?;
+        if self.session_lost.load(Ordering::Acquire) {
+            drop(guard);
+            return Err(BackendError::DeviceSessionLost);
+        }
+        Ok(guard)
     }
 
     /// A timed-out exchange cannot be correlated with a response that arrives
@@ -484,6 +529,22 @@ mod timeout_tests {
     }
 
     #[test]
+    fn refresh_signing_pubkeys_skips_when_serial_port_is_busy() {
+        let file = std::fs::File::open("/dev/null").expect("open test file");
+        let serial = Arc::new(Mutex::new(RawSerial { file }));
+        let (log_tx, _) = broadcast::channel(1);
+        let backend = SerialBackend::new(Arc::clone(&serial), log_tx);
+        backend.keys_may_have_changed.store(true, Ordering::Relaxed);
+
+        let _held = serial.lock().unwrap();
+        backend.refresh_signing_pubkeys();
+
+        assert!(!backend.session_lost.load(Ordering::Acquire));
+        assert!(backend.keys_may_have_changed.load(Ordering::Relaxed));
+        assert!(backend.last_key_refresh.lock().unwrap().is_none());
+    }
+
+    #[test]
     fn timeout_poison_prevents_the_next_request_from_acquiring_the_port() {
         let file = std::fs::File::open("/dev/null").expect("open test file");
         let serial = Arc::new(Mutex::new(RawSerial { file }));
@@ -658,26 +719,8 @@ impl SigningBackend for SerialBackend {
     // -- Master management ---------------------------------------------------
 
     fn list_masters(&self) -> Result<Vec<Value>, BackendError> {
-        let frame_bytes = frame::build_frame(FRAME_TYPE_PROVISION_LIST, &[])
-            .map_err(|e| BackendError::Internal(format!("frame build failed: {e:?}")))?;
-
         let mut port = self.acquire()?;
-        let resp = self.send_and_receive(
-            &mut port,
-            &frame_bytes,
-            &[FRAME_TYPE_PROVISION_LIST_RESPONSE],
-            10,
-        )?;
-
-        let json: Value = serde_json::from_slice(&resp.payload)
-            .map_err(|e| BackendError::Internal(format!("JSON parse failed: {e}")))?;
-        match json {
-            Value::Array(arr) => {
-                *self.listed.lock().unwrap_or_else(|p| p.into_inner()) = super::backup_stream::listed_keys(&arr);
-                Ok(arr)
-            }
-            _ => Err(BackendError::Internal("provision list was not a JSON array".into())),
-        }
+        self.list_masters_on_port(&mut port, 10)
     }
 
     /// Create a new master by asking the DEVICE to generate the key itself
@@ -950,15 +993,17 @@ impl SigningBackend for SerialBackend {
     fn refresh_signing_pubkeys(&self) {
         let now = Instant::now();
         {
-            let mut last = self.last_key_refresh.lock().unwrap_or_else(|p| p.into_inner());
+            let last = self.last_key_refresh.lock().unwrap_or_else(|p| p.into_inner());
             if !key_refresh_due(self.keys_may_have_changed.load(Ordering::Relaxed), *last, now) {
                 return;
             }
-            *last = Some(now);
         }
+        let Ok(mut port) = self.try_acquire_once() else {
+            return;
+        };
+        *self.last_key_refresh.lock().unwrap_or_else(|p| p.into_inner()) = Some(now);
         self.keys_may_have_changed.store(false, Ordering::Relaxed);
-        // list_masters stores what it reads in `listed`.
-        if let Err(e) = self.list_masters() {
+        if let Err(e) = self.list_masters_on_port(&mut port, REFRESH_TIMEOUT_SECS) {
             self.keys_may_have_changed.store(true, Ordering::Relaxed);
             log::debug!("identity list not re-read for new keys: {e}");
         }

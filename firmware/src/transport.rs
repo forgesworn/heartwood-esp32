@@ -315,8 +315,29 @@ pub fn handle_encrypted_request(
         let owner_pairing = policy_engine
             .find_slot_by_pubkey(owning_slot, &client_pubkey_hex)
             .is_some_and(heartwood_common::owner_pairing::is_owner_pairing);
-        crate::nip46_handler::request_may_mutate_slot_state(&request, tier, owner_pairing)
-            .then(|| policy_engine.snapshot_slot_state(owning_slot))
+        if crate::nip46_handler::request_may_mutate_slot_state(&request, tier, owner_pairing) {
+            let Some(snap) = policy_engine.try_snapshot_slot_state(owning_slot) else {
+                let err_json = nip46::build_error_response(
+                    &request_id,
+                    -4,
+                    "device low on memory; retry shortly",
+                )
+                .unwrap_or_default();
+                send_encrypted_reply(
+                    usb,
+                    secp,
+                    &signing_secret,
+                    &conversation_key,
+                    client_pubkey_hex,
+                    created_at,
+                    err_json,
+                );
+                return;
+            };
+            Some(snap)
+        } else {
+            None
+        }
     };
 
     // Breadcrumb the in-flight request so a crash while handling it is

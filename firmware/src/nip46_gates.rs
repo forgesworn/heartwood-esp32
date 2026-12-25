@@ -67,15 +67,12 @@ pub(crate) fn request_may_mutate_slot_state(
     match nip46::Nip46Method::from_str(&request.method) {
         // One-hold pairing (spec 4.5): the setup hold grants, narrow narrows,
         // and a derive on an owner pairing records (Rule D).
+        // `connect` captures its own fallible `try_snapshot_slot_state` and
+        // calls `persist_bind_or_rollback` internally inside `nip46_handler`
+        // (and skips snapshotting completely on a `Current` reconnect).
         nip46::Nip46Method::HeartwoodApproveBundle
         | nip46::Nip46Method::HeartwoodOwnerNarrow => true,
         nip46::Nip46Method::HeartwoodDerivePersona => owner_pairing,
-        nip46::Nip46Method::Connect => request
-            .params
-            .get(1)
-            .and_then(|value| value.as_str())
-            .map(|secret| !secret.is_empty())
-            .unwrap_or(false),
         nip46::Nip46Method::SignEvent => {
             tier == heartwood_common::policy::ApprovalTier::ButtonRequired
         }
@@ -155,9 +152,11 @@ mod tests {
     }
 
     #[test]
-    fn slot_mutation_snapshot_is_needed_only_for_connect_binding_or_first_sign() {
+    fn slot_mutation_snapshot_is_needed_only_for_first_sign_and_owner_bundle_methods() {
+        // `connect` owns its own fallible snapshot inside `nip46_handler` so
+        // `Current` reconnects never clone the pairing table.
         let connect = request("connect", serde_json::json!([CLIENT_HEX, "22".repeat(32)]));
-        assert!(request_may_mutate_slot_state(&connect, ApprovalTier::AutoApprove, false));
+        assert!(!request_may_mutate_slot_state(&connect, ApprovalTier::AutoApprove, false));
 
         let reconnect_without_secret = request("connect", serde_json::json!([CLIENT_HEX]));
         assert!(!request_may_mutate_slot_state(&reconnect_without_secret, ApprovalTier::AutoApprove, false));

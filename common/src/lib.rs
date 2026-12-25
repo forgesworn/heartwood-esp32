@@ -37,6 +37,10 @@ pub mod backup_stream;
 #[cfg(feature = "nip46")]
 pub mod nip46;
 
+/// What a request will cost to parse, before anything parses it.
+#[cfg(feature = "nip46")]
+pub mod request_cost;
+
 #[cfg(feature = "nip44")]
 pub mod nip44;
 
@@ -91,6 +95,8 @@ pub mod mgmt;
 /// Masked client WebSocket frames streamed through a small buffer.
 #[cfg(any(test, feature = "std"))]
 pub mod ws_frame;
+
+pub mod ws_inbound;
 
 /// Crash cause and location recorded beside the firmware's breadcrumb.
 pub mod crash_record;

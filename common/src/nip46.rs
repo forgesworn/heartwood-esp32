@@ -1223,7 +1223,23 @@ fn scan_envelope_key(json: &str, key: &str) -> KeyScan {
 /// Returns `None` when absent, ambiguous, non-string, escaped, or
 /// unterminated — every one of those selects the tighter budget.
 pub fn scan_method(json: &str) -> Option<&str> {
-    let after_colon = match scan_envelope_key(json, "method") {
+    scan_envelope_string(json, "method")
+}
+
+/// The `id` a refusal of an unparsed request goes back on.
+///
+/// Unlike [`scan_rpc_id`], which takes the first `"id":"` it meets, only the
+/// envelope's own unique `id` counts, in any key order and with any legal
+/// whitespace: an event sent as an object can carry an `id` of its own ahead
+/// of the request's. `None` when it is absent, repeated, escaped, not a
+/// string, or longer than [`MAX_RECOVERED_ID_LEN`].
+pub fn scan_request_id(json: &str) -> Option<&str> {
+    scan_envelope_string(json, "id").filter(|id| id.len() <= MAX_RECOVERED_ID_LEN)
+}
+
+/// The plainly spelt string value of the envelope's unique `key`.
+fn scan_envelope_string<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let after_colon = match scan_envelope_key(json, key) {
         KeyScan::Unique(at) => at,
         KeyScan::Absent | KeyScan::Ambiguous => return None,
     };
@@ -1235,9 +1251,8 @@ pub fn scan_method(json: &str) -> Option<&str> {
     if bytes.get(i) != Some(&b'"') {
         return None;
     }
-    // The value must be a plainly-spelt, terminated string. A method spelling
-    // with escapes cannot be matched with certainty this cheaply, so it takes
-    // the tighter budget like everything else unusual.
+    // The value must be a plainly-spelt, terminated string. One with escapes
+    // cannot be read with certainty this cheaply, so it counts as absent.
     let value = &json[after_colon + i + 1..];
     let vbytes = value.as_bytes();
     let mut end = 0usize;
@@ -1309,6 +1324,44 @@ pub fn parse_unsigned_event(params: &[Value]) -> Result<UnsignedEvent, String> {
     };
 
     Ok(event)
+}
+
+/// Bytes of text in a `sign_event`'s `params[0]`, whichever form it takes:
+/// the stringified event's length, or every string in the object's content
+/// and tags. Copies nothing.
+///
+/// For the places that parse a second copy of a small event for its preview.
+/// Reading an object's size as a string's gives nothing, and they then copied
+/// the whole tree of an event of any size.
+pub fn unsigned_event_text_len(params: &[Value]) -> usize {
+    match params.first() {
+        Some(Value::String(raw)) => raw.len(),
+        Some(Value::Object(object)) => {
+            let content = object.get("content").and_then(Value::as_str).map_or(0, str::len);
+            let tags = object.get("tags").and_then(Value::as_array);
+            tags.into_iter()
+                .flatten()
+                .flat_map(|tag| tag.as_array().into_iter().flatten())
+                // The quotes and comma as well, so a crowd of empty strings
+                // is not free.
+                .map(|part| part.as_str().map_or(0, str::len).saturating_add(3))
+                .fold(content, usize::saturating_add)
+        }
+        _ => 0,
+    }
+}
+
+/// The name and first value of each tag of an event sent as an object, read
+/// in place. Nothing for the string form.
+pub fn object_event_tags(params: &[Value]) -> impl Iterator<Item = (&str, &str)> {
+    params
+        .first()
+        .and_then(Value::as_object)
+        .and_then(|object| object.get("tags"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|tag| Some((tag.get(0)?.as_str()?, tag.get(1)?.as_str()?)))
 }
 
 /// Extract only the event kind without materialising its tags or content.
@@ -1408,13 +1461,8 @@ pub fn parse_unsigned_event_owned(params: Vec<Value>) -> Result<UnsignedEvent, S
     }
 }
 
-/// Build a `sign_event` success response containing the signed event JSON.
-pub fn build_sign_response(request_id: &str, signed_event: &SignedEvent) -> Result<String, String> {
-    // NIP-46's result is itself a JSON-encoded event string. Building the
-    // inner event with serde_json::to_string and then serialising that String
-    // again briefly holds two full escaped copies. On a no-PSRAM signer that
-    // is enough to abort the allocator for an otherwise relay-safe document.
-    // Write both escaping layers directly into the final response instead.
+/// The buffer [`build_sign_response`] allocates, in one block.
+pub fn sign_response_capacity(request_id: &str, signed_event: &SignedEvent) -> usize {
     let mut capacity = 256usize.saturating_add(json_string_content_len(request_id));
     for value in [
         signed_event.id.as_str(),
@@ -1430,7 +1478,17 @@ pub fn build_sign_response(request_id: &str, signed_event: &SignedEvent) -> Resu
             capacity = capacity.saturating_add(nested_json_string_len(value).saturating_add(1));
         }
     }
-    let mut response = String::with_capacity(capacity);
+    capacity
+}
+
+/// Build a `sign_event` success response containing the signed event JSON.
+pub fn build_sign_response(request_id: &str, signed_event: &SignedEvent) -> Result<String, String> {
+    // NIP-46's result is itself a JSON-encoded event string. Building the
+    // inner event with serde_json::to_string and then serialising that String
+    // again briefly holds two full escaped copies. On a no-PSRAM signer that
+    // is enough to abort the allocator for an otherwise relay-safe document.
+    // Write both escaping layers directly into the final response instead.
+    let mut response = String::with_capacity(sign_response_capacity(request_id, signed_event));
     response.push_str("{\"id\":");
     push_json_string(&mut response, request_id);
     response.push_str(",\"result\":\"");
@@ -1777,15 +1835,28 @@ pub fn build_capabilities_response(
     build_result_response(request_id, &result.to_string())
 }
 
+/// The length of [`build_result_response`]'s reply, and the one block it
+/// allocates.
+pub fn result_response_len(request_id: &str, result: &str) -> usize {
+    r#"{"id":"","result":""}"#
+        .len()
+        .saturating_add(json_string_content_len(request_id))
+        .saturating_add(json_string_content_len(result))
+}
+
 /// Build a generic string result response.
+///
+/// Written straight into one buffer of its exact length. Copying `result`
+/// into a [`Nip46Response`] and growing the serialised form by doubling held
+/// about four times a large ciphertext at once.
 pub fn build_result_response(request_id: &str, result: &str) -> Result<String, String> {
-    let response = Nip46Response {
-        id: request_id.to_string(),
-        result: Some(result.to_string()),
-        error: None,
-    };
-    serde_json::to_string(&response)
-        .map_err(|e| format!("failed to serialise response: {e}"))
+    let mut response = String::with_capacity(result_response_len(request_id, result));
+    response.push_str("{\"id\":");
+    push_json_string(&mut response, request_id);
+    response.push_str(",\"result\":");
+    push_json_string(&mut response, result);
+    response.push('}');
+    Ok(response)
 }
 
 /// The `result` string of a NIP-46 `switch_relays` answer: the board's
@@ -2005,6 +2076,46 @@ mod tests {
         assert_eq!(scan_rpc_id("{\"id\":\"unterminated"), None);
         // Empty id is a real (if useless) value, not a failure.
         assert_eq!(scan_rpc_id("{\"id\":\"\",\"result\":\"x\"}"), Some(""));
+    }
+
+    #[test]
+    fn a_result_reply_is_what_serde_would_write_in_one_exact_buffer() {
+        for (id, result) in [
+            ("1", "ack"),
+            ("a\"b\\\n", "{\"k\":\"v\\n\"}\u{0}\u{1f}\u{7f}\u{8}\u{c}\r\t/雪"),
+            ("", ""),
+        ] {
+            let serde = serde_json::to_string(&Nip46Response {
+                id: id.to_string(),
+                result: Some(result.to_string()),
+                error: None,
+            })
+            .unwrap();
+            let built = build_result_response(id, result).unwrap();
+            assert_eq!(built, serde);
+            assert_eq!(built.len(), result_response_len(id, result));
+            assert_eq!(built.capacity(), built.len());
+        }
+    }
+
+    #[test]
+    fn an_object_events_size_and_tags_are_read_in_place() {
+        let hex = "ab".repeat(32);
+        let tags = vec![serde_json::json!(["x", hex]); 240];
+        let object = [serde_json::json!({"kind": 1, "tags": tags, "content": "hello"})];
+        assert!(unsigned_event_text_len(&object) > 240 * 64);
+        assert!(unsigned_event_text_len(&object) > 2_048, "too large to copy for a preview");
+        assert_eq!(object_event_tags(&object).count(), 240);
+        assert_eq!(object_event_tags(&object).next(), Some(("x", hex.as_str())));
+
+        let small = [serde_json::json!({"kind": 1, "tags": [["p"], ["p", 7], ["p", "a"]], "content": "hi"})];
+        assert!(unsigned_event_text_len(&small) <= 2_048);
+        assert_eq!(object_event_tags(&small).collect::<Vec<_>>(), [("p", "a")]);
+
+        let string = [Value::String(object[0].to_string())];
+        assert_eq!(unsigned_event_text_len(&string), object[0].to_string().len());
+        assert_eq!(object_event_tags(&string).count(), 0);
+        assert_eq!(unsigned_event_text_len(&[]), 0);
     }
 
     #[test]

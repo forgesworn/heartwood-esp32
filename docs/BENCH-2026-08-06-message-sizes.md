@@ -338,8 +338,9 @@ sizes and a counting allocator, is that the same bytes cost far more as tags:
 | 240 tags | 17,643 B | 27,829 B | 53.7 KB | 134.8 KB | 74.7 KB |
 | one long text | 18,552 B | -- | 19.8 KB | -- | -- |
 
-mbedTLS's own buffers are extra and are not in these figures. "Before" is a
-reconstruction of the old steps: a read buffer that doubled to 32,768 B, a
+mbedTLS's own buffers are extra and are not in these figures. "Before" was
+measured on a reconstruction of the old steps, which is not in the repository:
+a read buffer that doubled to 32,768 B, a
 copy of the frame, the ciphertext and two copies of the plaintext, with the
 first two held until the request had been answered.
 
@@ -362,7 +363,8 @@ and `largest` are the idle heap before the message arrives):
 | 63 KB | 32 KB | 129 | 129 | 131 |
 | 45 KB | 32 KB | 79 | 79 | 79 |
 
-The top row is the byte ceiling (18,432 or 12,288, plus 512), not memory.
+257, 173 and 164 are where the byte ceilings (18,432 or 12,288, plus 512) stop
+an event of these tags. Every smaller figure is memory.
 
 ### The parse guard belongs on every transport, not just the relay
 

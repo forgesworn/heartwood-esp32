@@ -986,6 +986,10 @@ fn restore_staged(
     }
     drop(bridge_secret);
 
+    // Zero any superseded pairing tables, persona chunks or secrets the restore
+    // replaced or rolled back.
+    crate::nvs_scrub::run("backup import");
+
     log::info!("Backup import complete; {added} persona(s) added");
     let done = match (writes_tables, added) {
         (_, 0) => "App pairings imported",

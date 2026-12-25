@@ -9782,6 +9782,7 @@ fn save_unsaved_client_revocation(
     req: &serde_json::Value,
     master_slot: u8,
     slot_index: u8,
+    is_device_op: bool,
 ) -> Result<serde_json::Value, String> {
     let stored = ctx
         .policy_engine
@@ -9789,19 +9790,34 @@ fn save_unsaved_client_revocation(
         .ok_or_else(|| no_such_slot(slot_index))?;
     let secret_fingerprint = require_expected_slot_fingerprint(req, &stored)?;
     ctx.policy_engine.mark_slots_unsaved();
-    persist_revocation(ctx, master_slot, "client revocation")?;
+    let saved = persist_revocation(ctx, master_slot, "client revocation");
+    // The old table, slot secret included, is left as erased entries by the
+    // rewrite; zero them whatever the save did.
+    let scrub = crate::nvs_scrub::run("pairing revoke");
+    saved?;
     log::info!("[relay] mgmt: saved the earlier revocation of client slot {slot_index} (operator)");
-    Ok(client_revoked_reply(slot_index, secret_fingerprint))
+    Ok(client_revoked_reply(slot_index, secret_fingerprint, is_device_op, &scrub))
 }
 
 /// `revoke_client`'s reply, live or saving an earlier revocation.
 #[inline(never)]
-fn client_revoked_reply(slot_index: u8, secret_fingerprint: String) -> serde_json::Value {
-    serde_json::json!({
+fn client_revoked_reply(
+    slot_index: u8,
+    secret_fingerprint: String,
+    is_device_op: bool,
+    scrub: &heartwood_common::nvs_scrub::ScrubReport,
+) -> serde_json::Value {
+    let mut reply = serde_json::json!({
         "slot_index": slot_index,
         "secret_fingerprint": secret_fingerprint,
         "revoked": true,
-    })
+    });
+    // The scrub covers the whole partition, every identity's entries
+    // included, so only the device operator is told.
+    if is_device_op {
+        reply["scrub"] = scrub.to_json();
+    }
+    reply
 }
 
 /// `remove_authorized_pubkey` for a key the pairing no longer has in RAM. If
@@ -9820,7 +9836,9 @@ fn save_unsaved_key_removal(
         return Err("authorized_pubkey_not_found".into());
     }
     ctx.policy_engine.mark_slots_unsaved();
-    persist_revocation(ctx, master_slot, "authorised client-key removal")?;
+    let saved = persist_revocation(ctx, master_slot, "authorised client-key removal");
+    let _ = crate::nvs_scrub::run("authorised key removal");
+    saved?;
     Ok(key_removed_reply(slot_index, pubkey, secret_fingerprint))
 }
 
@@ -11249,13 +11267,17 @@ fn dispatch_mgmt(
                 .iter()
                 .find(|slot| slot.slot_index == slot_index)
             else {
-                return save_unsaved_client_revocation(ctx, req, master_slot, slot_index);
+                return save_unsaved_client_revocation(ctx, req, master_slot, slot_index, is_device_op);
             };
             let secret_fingerprint = require_expected_slot_fingerprint(req, target)?;
             if ctx.policy_engine.revoke_slot(master_slot, slot_index) {
-                persist_revocation(ctx, master_slot, "client revocation")?;
+                let saved = persist_revocation(ctx, master_slot, "client revocation");
+                // The old table, slot secret included, is left as erased
+                // entries by the rewrite; zero them whatever the save did.
+                let scrub = crate::nvs_scrub::run("pairing revoke");
+                saved?;
                 log::info!("[relay] mgmt: revoked client slot {slot_index} (operator)");
-                Ok(client_revoked_reply(slot_index, secret_fingerprint))
+                Ok(client_revoked_reply(slot_index, secret_fingerprint, is_device_op, &scrub))
             } else {
                 Err(no_such_slot(slot_index))
             }
@@ -11293,7 +11315,9 @@ fn dispatch_mgmt(
                 .remove_authorized_pubkey(master_slot, slot_index, pubkey)
             {
                 Some(heartwood_common::policy::RemoveAuthorizedPubkey::Removed) => {
-                    persist_revocation(ctx, master_slot, "authorised client-key removal")?;
+                    let saved = persist_revocation(ctx, master_slot, "authorised client-key removal");
+                    let _ = crate::nvs_scrub::run("authorised key removal");
+                    saved?;
                     Ok(key_removed_reply(slot_index, pubkey, secret_fingerprint))
                 }
                 Some(heartwood_common::policy::RemoveAuthorizedPubkey::Current) => {
@@ -11731,6 +11755,12 @@ fn dispatch_mgmt(
                     // Phone unlock: USB frame 0x64 and the list/revoke/
                     // set_announce_operator management methods.
                     "phone_unlock_v1",
+                    // Deleted NVS entries are zeroed at boot, after a phone
+                    // or pairing revoke, an identity removal, a backup import
+                    // and every at-rest change; revoke_unlock_phone (and
+                    // revoke_client, to the device operator) answer with a
+                    // `scrub` result.
+                    "nvs_scrub_v1",
                     // enrol_unlock_phone: adding a phone over the relay, on
                     // a deferred card with the request code.
                     heartwood_common::phone_unlock::RELAY_ENROL_CAPABILITY,

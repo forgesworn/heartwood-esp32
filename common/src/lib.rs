@@ -101,6 +101,9 @@ pub mod persistent_state;
 /// fallback policy, and the gate on writes that grow the store.
 pub mod nvs_budget;
 
+/// Zeroing, in place, the NVS entries ESP-IDF has deleted but not yet erased.
+pub mod nvs_scrub;
+
 /// Identity pictures: pixel formats and the one-byte-a-pixel stored form.
 pub mod identity_avatar;
 

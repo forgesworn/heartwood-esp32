@@ -134,12 +134,17 @@ fn serve(json: &str) {
         }
         return;
     }
+    // The audit drafts, taken before dispatch.
+    if nip46::unsigned_event_text_len(&request.params) <= 2_048 {
+        nip46::unsigned_event_preview(&request.params, 80);
+    }
     nip46::unsigned_event_kind(&request.params);
     nip46::unsigned_event_is_login_challenge(&request.params);
     let params = std::mem::take(&mut request.params);
     let Ok(event) = nip46::parse_unsigned_event_owned(params) else {
         return;
     };
+    nip46::event_display_summary(&event, 50);
     let id = nip46::compute_event_id_hex(&event);
     let signed = SignedEvent {
         id,
@@ -155,7 +160,10 @@ fn serve(json: &str) {
     } else {
         nip46::build_sign_response(&request_id, &signed)
     };
-    reply.unwrap();
+    // Read back for the slot's grant and the audit records.
+    let reply = reply.unwrap();
+    assert!(nip46::response_succeeded(&reply));
+    assert_eq!(nip46::response_error(&reply), None);
 }
 
 /// Fails unless the estimate covers the measured cost; gives back both.
@@ -232,6 +240,7 @@ fn hostile_shapes_never_cost_more_than_the_estimate() {
         ("empty arrays", raw("sign_event", &repeat("[]", 4_000))),
         ("empty-string tags, object", raw(COMPACT, &sign_tags(&empties))),
         ("empty-string tags, string", raw("sign_event", &string(&sign_tags(&empties)))),
+        ("content of maps, for its label", sign("sign_event", &event(1, json!([]), &format!(r#"{{"a":[{}]}}"#, repeat(r#"{"a":1}"#, 250))), true)),
         ("maps in a string", raw("connect", &string(&format!("[{maps}]")))),
         ("maps in a string, spelt with \\u", raw(
             "connect",

@@ -699,9 +699,13 @@ fn build_sign_reply(
     } else if reply_fits(nip46::sign_response_capacity(&request.id, signed)) {
         nip46::build_sign_response(&request.id, signed)
     } else {
-        Ok(reply_too_large(&request.id))
+        log::warn!("signed reply for {} too large for free heap", request.id);
+        Err(REPLY_TOO_LARGE.to_string())
     }
 }
+
+/// The transports' own wording for a reply the heap cannot send.
+const REPLY_TOO_LARGE: &str = "response too large for this signer's memory; the request was not completed";
 
 /// Whether the heap can hold a reply of `len` bytes. The transports check
 /// that a finished reply can be sent; this is for the ones whose building is
@@ -713,11 +717,7 @@ fn reply_fits(len: usize) -> bool {
 
 fn reply_too_large(request_id: &str) -> String {
     log::warn!("reply for {request_id} too large for free heap; returning an error instead");
-    build_error_json(
-        request_id,
-        -4,
-        "response too large for this signer's memory; the request was not completed",
-    )
+    build_error_json(request_id, -4, REPLY_TOO_LARGE)
 }
 
 /// The reply to an encrypt or decrypt, whose size follows its payload's.
@@ -1918,9 +1918,7 @@ fn dispatch_inner(
                             event,
                         )
                     };
-                    let is_success = serde_json::from_str::<serde_json::Value>(&result)
-                        .map(|v| v.get("error").is_none())
-                        .unwrap_or(false);
+                    let is_success = nip46::response_succeeded(&result);
                     if has_client && is_success {
                         // Upgrade the slot to full signing if not already.
                         if let Some(slot) =
@@ -3192,7 +3190,8 @@ fn sign_approved_event(
             Err(e) => {
                 log::error!("Failed to build sign response: {e}");
                 crate::oled::show_result(display, "Sign error");
-                build_error_json(&request.id, -4, "signing failed")
+                let error = if e == REPLY_TOO_LARGE { REPLY_TOO_LARGE } else { "signing failed" };
+                build_error_json(&request.id, -4, error)
             }
         },
         Err(ref e) => {

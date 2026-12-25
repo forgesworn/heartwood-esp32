@@ -4135,9 +4135,14 @@ fn audit_rail_draft(req: &nip46::Nip46Request) -> Option<RailDraft> {
         "sign_event" | "sign_event_compact" => {
             let kind = nip46::unsigned_event_kind(&req.params)?;
             let encoded_bytes = nip46::unsigned_event_text_len(&req.params);
-            // Mirror sign_audit_draft's bound: never re-parse a large event
-            // just for a metadata tag.
-            let counterparty = if encoded_bytes <= 2_048 {
+            // An object's tags are read where they are. A string is parsed
+            // for them only under sign_audit_draft's bound: never re-parse a
+            // large event just for a metadata tag.
+            let counterparty = if req.params.first().is_some_and(|event| event.is_object()) {
+                nip46::object_event_tags(&req.params)
+                    .find(|(name, value)| *name == "p" && is_hex64(value))
+                    .map(|(_, value)| value.to_ascii_lowercase())
+            } else if encoded_bytes <= 2_048 {
                 nip46::parse_unsigned_event(&req.params).ok().and_then(|event| {
                     event
                         .tags
@@ -4146,11 +4151,7 @@ fn audit_rail_draft(req: &nip46::Nip46Request) -> Option<RailDraft> {
                         .map(|t| t[1].to_ascii_lowercase())
                 })
             } else {
-                // An object's tags can be read where they are, whatever its
-                // size. A large string stays unread, as it always was.
-                nip46::object_event_tags(&req.params)
-                    .find(|(name, value)| *name == "p" && is_hex64(value))
-                    .map(|(_, value)| value.to_ascii_lowercase())
+                None
             };
             Some(RailDraft { event_kind: Some(kind), method_tag: None, counterparty })
         }
@@ -4193,15 +4194,6 @@ fn audit_rail_draft_from_event(event: &UnsignedEvent) -> RailDraft {
         method_tag: None,
         counterparty,
     }
-}
-
-/// The NIP-46 error string of a response, if it carried one.
-fn response_error_of(response_json: &str) -> Option<String> {
-    serde_json::from_str::<serde_json::Value>(response_json)
-        .ok()?
-        .get("error")?
-        .as_str()
-        .map(str::to_string)
 }
 
 /// Derive the guardian NP identity (secret + x-only pubkey) of the owning
@@ -4715,7 +4707,7 @@ fn complete_parked(
     crate::transport::persist_fresh_identities(ctx.nvs, ctx.identity_caches, ctx.personas, slot);
 
     if let Some(draft) = rail {
-        let error = response_error_of(&response_json);
+        let error = nip46::response_error(&response_json);
         if let Some(outcome) = heartwood_common::escalate::audit_outcome(
             heartwood_common::policy::ApprovalTier::AutoApprove,
             error.as_deref(),
@@ -6008,7 +6000,7 @@ fn resolve_button_card(
         }
 
         if let Some(draft) = rail {
-            let error = response_error_of(&response_json);
+            let error = nip46::response_error(&response_json);
             if let Some(rail_outcome) = heartwood_common::escalate::audit_outcome(
                 heartwood_common::policy::ApprovalTier::ButtonRequired,
                 error.as_deref(),
@@ -6049,7 +6041,7 @@ fn resolve_button_card(
         }
         if index == 0 && matches!(outcome, CardTick::Approved) && not_done.is_none() {
             not_done = heartwood_common::approval_queue::approved_but_not_done(
-                response_error_of(&response_json).as_deref(),
+                nip46::response_error(&response_json).as_deref(),
             );
         }
 
@@ -7075,9 +7067,7 @@ fn sign_audit_draft(
             // Preserve descriptive previews for normal notes, but never parse
             // and allocate a second copy of a large document just for audit UI.
             let preview = if encoded_bytes <= 2_048 {
-                nip46::parse_unsigned_event(&req.params)
-                    .ok()
-                    .map(|event| nip46::event_display_summary(&event, 80).1)
+                nip46::unsigned_event_preview(&req.params, 80)
                     .unwrap_or_else(|| format!("event content ({encoded_bytes} bytes)"))
             } else {
                 format!("large event ({encoded_bytes} bytes)")
@@ -7113,13 +7103,8 @@ fn sign_audit_draft(
 }
 
 fn push_sign_audit(ctx: &mut SignCtx, draft: SignAuditDraft, response_json: &str) {
-    let outcome = serde_json::from_str::<serde_json::Value>(response_json)
-        .ok()
-        .and_then(|v| {
-            v.get("error")
-                .and_then(|e| e.as_str())
-                .map(|e| format!("error: {e}"))
-        })
+    let outcome = nip46::response_error(response_json)
+        .map(|e| format!("error: {e}"))
         .unwrap_or_else(|| draft.success_outcome.clone());
     ctx.sign_audit_seq = ctx.sign_audit_seq.wrapping_add(1);
     if ctx.sign_audit.len() >= SIGN_AUDIT_MAX {
@@ -7848,7 +7833,7 @@ fn handle_nip46_event(
     // personas emit the gift-wrapped kind-31000 record the app's Activity
     // page already reads. Best effort — never fails the signing path.
     if let Some(draft) = rail_draft {
-        let error = response_error_of(&response_json);
+        let error = nip46::response_error(&response_json);
         if let Some(outcome) =
             heartwood_common::escalate::audit_outcome(tier, error.as_deref(), false)
         {

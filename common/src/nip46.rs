@@ -705,15 +705,63 @@ fn truncate_with_ellipsis(value: &str, max_chars: usize) -> String {
     }
 }
 
-fn json_string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
+const STRUCTURED_PREVIEW_MAX_BYTES: usize = 2_048;
+
+/// The strings app-data JSON may label itself with. Everything else in it is
+/// skipped where it lies: a client chooses the content, and 2 KB of small maps
+/// is over 80 KB as a tree.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ContentLabels {
+    description: Option<TextOnly>,
+    desription: Option<TextOnly>,
+    subkey: Option<TextOnly>,
+    title: Option<TextOnly>,
+    name: Option<TextOnly>,
+    display_name: Option<TextOnly>,
 }
 
-const STRUCTURED_PREVIEW_MAX_BYTES: usize = 2_048;
+/// A JSON value, kept only if it is a string.
+struct TextOnly(Option<String>);
+
+impl<'de> Deserialize<'de> for TextOnly {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
+
+        struct Text;
+        impl<'de> Visitor<'de> for Text {
+            type Value = TextOnly;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E: Error>(self, text: &str) -> Result<TextOnly, E> {
+                Ok(TextOnly(Some(text.to_string())))
+            }
+            fn visit_bool<E: Error>(self, _: bool) -> Result<TextOnly, E> {
+                Ok(TextOnly(None))
+            }
+            fn visit_i64<E: Error>(self, _: i64) -> Result<TextOnly, E> {
+                Ok(TextOnly(None))
+            }
+            fn visit_u64<E: Error>(self, _: u64) -> Result<TextOnly, E> {
+                Ok(TextOnly(None))
+            }
+            fn visit_f64<E: Error>(self, _: f64) -> Result<TextOnly, E> {
+                Ok(TextOnly(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<TextOnly, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(TextOnly(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<TextOnly, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(TextOnly(None))
+            }
+        }
+        deserializer.deserialize_any(Text)
+    }
+}
 
 fn content_display_preview(content: &str, max_chars: usize) -> String {
     let trimmed = content.trim();
@@ -721,31 +769,27 @@ fn content_display_preview(content: &str, max_chars: usize) -> String {
         return String::new();
     }
 
-    // Parsing JSON into Value can allocate a second copy of every string in
-    // the content. Large sign_event bodies (documents and terminal art) only
-    // need a short OLED preview, so never materialise their whole body here.
-    // Small app-data JSON still gets the richer label extraction below.
-    let value = if trimmed.len() <= STRUCTURED_PREVIEW_MAX_BYTES {
-        serde_json::from_str::<Value>(trimmed).ok()
+    // Large sign_event bodies (documents and terminal art) only need a short
+    // OLED preview, so never materialise their whole body here. Small
+    // app-data JSON still gets the richer label extraction below.
+    let labels = if trimmed.starts_with('{') && trimmed.len() <= STRUCTURED_PREVIEW_MAX_BYTES {
+        serde_json::from_str::<ContentLabels>(trimmed).unwrap_or_default()
     } else {
-        None
+        ContentLabels::default()
     };
+    fn text(label: &Option<TextOnly>) -> Option<&str> {
+        label.as_ref()?.0.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
 
-    if let Some(value) = value {
-        if let Some(description) = json_string_field(&value, "description")
-            .or_else(|| json_string_field(&value, "desription"))
-        {
-            return truncate_with_ellipsis(description, max_chars);
-        }
-
-        if let Some(subkey) = json_string_field(&value, "subkey") {
-            return truncate_with_ellipsis(&format!("subkey: {subkey}"), max_chars);
-        }
-
-        for key in ["title", "name", "display_name"] {
-            if let Some(label) = json_string_field(&value, key) {
-                return truncate_with_ellipsis(label, max_chars);
-            }
+    if let Some(description) = text(&labels.description).or_else(|| text(&labels.desription)) {
+        return truncate_with_ellipsis(description, max_chars);
+    }
+    if let Some(subkey) = text(&labels.subkey) {
+        return truncate_with_ellipsis(&format!("subkey: {subkey}"), max_chars);
+    }
+    for label in [&labels.title, &labels.name, &labels.display_name] {
+        if let Some(label) = text(label) {
+            return truncate_with_ellipsis(label, max_chars);
         }
     }
 
@@ -1330,9 +1374,9 @@ pub fn parse_unsigned_event(params: &[Value]) -> Result<UnsignedEvent, String> {
 /// the stringified event's length, or every string in the object's content
 /// and tags. Copies nothing.
 ///
-/// For the places that parse a second copy of a small event for its preview.
-/// Reading an object's size as a string's gives nothing, and they then copied
-/// the whole tree of an event of any size.
+/// For the audit records, which name a large event only by its size. Read as a
+/// string's, an object's size came out as nothing, and they copied the whole
+/// tree of an event of any size.
 pub fn unsigned_event_text_len(params: &[Value]) -> usize {
     match params.first() {
         Some(Value::String(raw)) => raw.len(),
@@ -1349,6 +1393,50 @@ pub fn unsigned_event_text_len(params: &[Value]) -> usize {
         }
         _ => 0,
     }
+}
+
+/// The preview [`event_display_summary`] gives, for a request not yet turned
+/// into an event. An object's content is read in place.
+pub fn unsigned_event_preview(params: &[Value], max_chars: usize) -> Option<String> {
+    match params.first()? {
+        Value::Object(object) => {
+            Some(content_display_preview(object.get("content")?.as_str()?, max_chars))
+        }
+        _ => {
+            let event = parse_unsigned_event(params).ok()?;
+            Some(content_display_preview(&event.content, max_chars))
+        }
+    }
+}
+
+/// A finished reply's error, if it carried one. The result is skipped where
+/// it lies: it can be a whole signed event, which the audit records do not
+/// need a second copy of.
+pub fn response_error(response_json: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct ErrorOnly {
+        #[serde(default)]
+        error: Option<TextOnly>,
+    }
+
+    serde_json::from_str::<ErrorOnly>(response_json).ok()?.error?.0
+}
+
+/// Whether a finished reply is a result: readable JSON with no `error` in it,
+/// not even a null one. As [`response_error`], it copies none of the result.
+/// A slot's authority can rest on this, so anything unreadable is not one.
+pub fn response_succeeded(response_json: &str) -> bool {
+    fn present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<bool, D::Error> {
+        serde::de::IgnoredAny::deserialize(value).map(|_| true)
+    }
+    #[derive(Deserialize)]
+    struct HasError {
+        #[serde(default, deserialize_with = "present")]
+        error: bool,
+    }
+
+    response_json.trim_start().starts_with('{')
+        && serde_json::from_str::<HasError>(response_json).is_ok_and(|reply| !reply.error)
 }
 
 /// The name and first value of each tag of an event sent as an object, read
@@ -2096,6 +2184,61 @@ mod tests {
             assert_eq!(built.len(), result_response_len(id, result));
             assert_eq!(built.capacity(), built.len());
         }
+    }
+
+    #[test]
+    fn a_replys_error_is_read_past_its_result() {
+        let error = build_error_response("1", -4, "signing \"failed\"").unwrap();
+        assert_eq!(response_error(&error).as_deref(), Some("signing \"failed\""));
+        let result = build_result_response("1", "{\"error\":\"not this one\"}").unwrap();
+        assert_eq!(response_error(&result), None);
+        for (json, expected) in [
+            (r#"{"result":{"error":"inner"},"error":"outer"}"#, Some("outer")),
+            (r#"{"error":null}"#, None),
+            (r#"{"error":{"code":1}}"#, None),
+            (r#"{"error":7}"#, None),
+            ("", None),
+        ] {
+            assert_eq!(response_error(json).as_deref(), expected, "{json}");
+        }
+    }
+
+    #[test]
+    fn a_reply_succeeds_exactly_when_its_tree_has_no_error() {
+        let signed = build_result_response("1", "{\"error\":\"inner\"}").unwrap();
+        let failed = build_error_response("1", -1, "timeout").unwrap();
+        for json in [
+            signed.as_str(),
+            &signed[..signed.len() - 1],
+            failed.as_str(),
+            r#"{"result":{"error":"inner"}}"#,
+            r#"{"id":"1","error":null}"#,
+            r#"{"id":"1","error":{"a":[1]}}"#,
+            r#"{"id":"1","err\u006fr":"x"}"#,
+            r#"{"id":"1"} {"error":1}"#,
+            "{}",
+            "",
+            "ack",
+        ] {
+            let tree = serde_json::from_str::<Value>(json).is_ok_and(|v| v.get("error").is_none());
+            assert_eq!(response_succeeded(json), tree, "{json}");
+        }
+        assert!(response_succeeded(&signed) && !response_succeeded(&failed));
+        assert!(!response_succeeded("[]"), "no reply is an array");
+    }
+
+    #[test]
+    fn a_label_is_found_among_values_of_every_kind() {
+        let content = r#"{"description":["x"],"n":[1,-2,3.5,true,null],"title":{"a":"b"},"subkey":9,"name":" Shelf "}"#;
+        assert_eq!(content_display_preview(content, 80), "Shelf");
+        assert_eq!(content_display_preview(r#"["title"]"#, 80), r#"["title"]"#);
+        for event in [
+            serde_json::json!({"kind": 1, "tags": [], "content": content}),
+            Value::String(format!(r#"{{"created_at":1,"kind":1,"tags":[],"content":{}}}"#, Value::from(content))),
+        ] {
+            assert_eq!(unsigned_event_preview(&[event], 80).as_deref(), Some("Shelf"));
+        }
+        assert_eq!(unsigned_event_preview(&[serde_json::json!({"kind": 1})], 80), None);
     }
 
     #[test]

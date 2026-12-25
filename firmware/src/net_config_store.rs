@@ -800,7 +800,7 @@ pub fn handle_set_operator(
         protocol::write_frame(usb, FRAME_TYPE_NACK, b"invalid operator request");
         return;
     }
-    let requested_revision = u32::from_be_bytes(payload[..4].try_into().unwrap());
+    let requested_revision = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
     let canonical = match XOnlyPublicKey::from_slice(&payload[4..]) {
         Ok(key) => key.serialize(),
         Err(_) => {

@@ -249,7 +249,7 @@ pub(super) fn pump(tls: &mut Tls, rx: &mut Vec<u8>) -> Result<usize, String> {
     // suspect for the healthy-memory crashes since dynamic buffers landed —
     // the next boot reports "relay reading" instead of a blank breadcrumb.
     crate::crash_crumb::set("relay reading");
-    let mut tmp = [0u8; 1024];
+    let mut tmp = [0u8; heartwood_common::ws_inbound::READ_CHUNK];
     match tls.read(&mut tmp) {
         Ok(0) => Err("relay closed (eof)".into()),
         Ok(n) => {
@@ -272,110 +272,41 @@ pub(super) fn pump(tls: &mut Tls, rx: &mut Vec<u8>) -> Result<usize, String> {
 }
 
 /// Pop one complete WebSocket frame from the front of `rx` if fully buffered.
-/// `Ok(None)` means "need more bytes". An oversize frame is SKIPPED, not fatal —
-/// see below. Server→client frames are unmasked per RFC 6455, but we honour the
-/// mask bit.
+/// `Ok(None)` means "need more bytes". A frame over the cap, or one `room`
+/// says the heap cannot hold, is SKIPPED, not fatal: the rules and their
+/// tests are in `heartwood_common::ws_inbound`.
 ///
-/// `skip` carries the bytes still owed from an over-cap frame across calls,
+/// `skip` carries the bytes still owed from a skipped frame across calls,
 /// since one can span several reads.
-pub(super) fn try_parse(rx: &mut Vec<u8>, skip: &mut usize) -> Result<Option<WsMsg>, String> {
-    // Finish discarding an oversize frame before looking for the next header,
-    // otherwise its body would be parsed as one.
-    if *skip > 0 {
-        let n = (*skip).min(rx.len());
-        rx.drain(0..n);
-        *skip -= n;
-        if *skip > 0 {
-            return Ok(None); // more of the doomed frame still to come
+pub(super) fn try_parse(
+    rx: &mut Vec<u8>,
+    skip: &mut usize,
+    room: &mut dyn FnMut(usize) -> bool,
+) -> Result<Option<WsMsg>, String> {
+    use heartwood_common::ws_inbound::{next_frame, BadLength, Inbound};
+
+    let found = next_frame(rx, skip, MAX_WS_FRAME, room)
+        .map_err(|BadLength(declared)| format!("ws frame length {declared} is not credible"))?;
+    // A skipped frame counts as activity (`Other`), so the silence watchdog
+    // does not then trip.
+    Ok(match found {
+        Inbound::Incomplete => None,
+        Inbound::Frame { opcode, payload } => Some(match opcode {
+            OP_TEXT => WsMsg::Text(payload),
+            OP_PING => WsMsg::Ping(payload),
+            OP_PONG => WsMsg::Pong,
+            OP_CLOSE => WsMsg::Close,
+            _ => WsMsg::Other,
+        }),
+        Inbound::OverCap { len } => {
+            log::warn!("[relay] skipping oversize frame ({len}B > {MAX_WS_FRAME}B cap); session kept");
+            Some(WsMsg::Other)
         }
-    }
-    if rx.len() < 2 {
-        return Ok(None);
-    }
-    let opcode = rx[0] & 0x0F;
-    let masked = rx[1] & 0x80 != 0;
-    let mut len = (rx[1] & 0x7F) as usize;
-    let mut off = 2;
-    if len == 126 {
-        if rx.len() < 4 {
-            return Ok(None);
+        Inbound::NoRoom { len } => {
+            log::warn!("[relay] no memory for a {len}B frame; skipping it, session kept");
+            Some(WsMsg::Other)
         }
-        len = u16::from_be_bytes([rx[2], rx[3]]) as usize;
-        off = 4;
-    } else if len == 127 {
-        if rx.len() < 10 {
-            return Ok(None);
-        }
-        let declared = u64::from_be_bytes([
-            rx[2], rx[3], rx[4], rx[5], rx[6], rx[7], rx[8], rx[9],
-        ]);
-        // `usize` is 32 bits on this chip, so a declared length above u32 would
-        // TRUNCATE — 0x1_0000_0000 would read as a 0-byte frame and desync the
-        // stream against a body that is still arriving. No relay sends one
-        // legitimately, so treat it as a broken peer rather than trying to
-        // resync. Anything merely over the cap falls through to the skip below,
-        // which is the path a >64KB event addressed to us takes.
-        if declared > u32::MAX as u64 {
-            return Err(format!("ws frame length {declared} is not credible"));
-        }
-        len = declared as usize;
-        off = 10;
-    }
-    if len > MAX_WS_FRAME {
-        // Drop the frame, KEEP the session.
-        //
-        // This used to return Err, which `session_step` propagates as "the
-        // session is dead". That handed anyone a remote off-switch: the
-        // subscription is `{"kinds":[24133],"#p":[<our pubkeys>]}`, and our
-        // pubkey is public — it is the host of every bunker URI we issue. So
-        // any unauthenticated party could publish an over-cap kind-24133 event
-        // p-tagged to us and knock us off the relay, before a single byte was
-        // decrypted or the sender was even looked at. The primary session then
-        // fails over to a DIFFERENT relay (relay_idx advances) and a pinned one
-        // backs off 15s doubling to 600s; either way the client watching the
-        // old relay sees silence. Worse, the subscription is `limit:0` with no
-        // `since`, so every request published during the gap is lost for good
-        // rather than replayed on reconnect.
-        //
-        // Nothing about the STREAM is broken here, only this one message: the
-        // header tells us exactly where the next frame starts. So skip it. The
-        // body may not have arrived yet, hence `skip` carries the remainder.
-        let total = off + if masked { 4 } else { 0 } + len;
-        let n = total.min(rx.len());
-        rx.drain(0..n);
-        *skip = total - n;
-        log::warn!("[relay] skipping oversize frame ({len}B > {MAX_WS_FRAME}B cap); session kept");
-        // Counts as activity so the silence watchdog doesn't then trip, and
-        // lets session_step reclaim any rx capacity the frame forced.
-        return Ok(Some(WsMsg::Other));
-    }
-    let mask = if masked {
-        if rx.len() < off + 4 {
-            return Ok(None);
-        }
-        let m = [rx[off], rx[off + 1], rx[off + 2], rx[off + 3]];
-        off += 4;
-        Some(m)
-    } else {
-        None
-    };
-    if rx.len() < off + len {
-        return Ok(None); // payload not fully arrived yet
-    }
-    let mut payload = rx[off..off + len].to_vec();
-    if let Some(m) = mask {
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= m[i & 3];
-        }
-    }
-    rx.drain(0..off + len);
-    Ok(Some(match opcode {
-        OP_TEXT => WsMsg::Text(payload),
-        OP_PING => WsMsg::Ping(payload),
-        OP_PONG => WsMsg::Pong,
-        OP_CLOSE => WsMsg::Close,
-        _ => WsMsg::Other,
-    }))
+    })
 }
 
 fn tls_socket_fd(tls: &Tls) -> Result<core::ffi::c_int, String> {

@@ -18,6 +18,7 @@ use heartwood_common::frame::Frame;
 use heartwood_common::hex::hex_encode;
 use heartwood_common::nip44;
 use heartwood_common::nip46::{self, SignedEvent, UnsignedEvent};
+use heartwood_common::request_cost;
 use heartwood_common::types::{
     FRAME_TYPE_NACK, FRAME_TYPE_SIGN_ENVELOPE_RESPONSE, MasterMode,
 };
@@ -184,6 +185,14 @@ pub fn handle_encrypted_request(
         }
     };
 
+    // The request's id is inside the ciphertext, so a payload there is no
+    // memory to decrypt can only be NACKed.
+    if !crate::relay::heap_now().fits(request_cost::decrypt_cost(ciphertext_b64.len())) {
+        log::warn!("No memory to decrypt a {} B request", ciphertext_b64.len());
+        protocol::write_frame(usb, FRAME_TYPE_NACK, request_cost::LOW_MEMORY_ERROR.as_bytes());
+        return;
+    }
+
     let plaintext_json = match nip44::decrypt(&conversation_key, ciphertext_b64) {
         Ok(pt) => pt,
         Err(e) => {
@@ -210,13 +219,32 @@ pub fn handle_encrypted_request(
         crate::board::MAX_SIGN_BYTES,
         crate::board::MAX_SIGN_BYTES_OBJECT,
     ) + heartwood_common::types::SIGN_RESPONSE_OVERHEAD;
-    if plaintext_json.len() > request_budget {
+    // The same two limits as the relay's: the byte ceiling, then what the
+    // request would take of the heap as it is now.
+    if let Err(refusal) =
+        request_cost::admit_request(&plaintext_json, request_budget, crate::relay::heap_now())
+    {
         log::warn!(
-            "NIP-46 request of {} bytes exceeds the {} byte parse budget; refusing",
+            "NIP-46 request of {} bytes refused ({refusal:?}; byte budget {request_budget})",
             plaintext_json.len(),
-            request_budget
         );
-        protocol::write_frame(usb, FRAME_TYPE_NACK, b"request is too large for this signer");
+        // Answered on the request's own id, as an unreadable request is
+        // below, and NACKed where that one is.
+        match request_cost::refusal_response(&plaintext_json, refusal) {
+            Some(response) if !bundle_only => {
+                drop(plaintext_json);
+                send_encrypted_reply(
+                    usb,
+                    secp,
+                    &signing_secret,
+                    &conversation_key,
+                    hex_encode(&client_pubkey),
+                    created_at,
+                    response,
+                );
+            }
+            _ => protocol::write_frame(usb, FRAME_TYPE_NACK, refusal.message().as_bytes()),
+        }
         return;
     }
 

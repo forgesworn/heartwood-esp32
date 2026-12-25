@@ -27,6 +27,7 @@ use heartwood_common::hex::hex_encode;
 use heartwood_common::nip04;
 use heartwood_common::nip44;
 use heartwood_common::nip46::{self, HeartwoodContext, SignedEvent, UnsignedEvent};
+use heartwood_common::request_cost::{self, Cost};
 use heartwood_common::rendezvous_receipts::{ProvisionReplay, RendezvousProvisionReceipt, MAX_RECEIPTS};
 use heartwood_common::types::MasterMode;
 use heartwood_common::validate::validate_persona_name;
@@ -695,9 +696,36 @@ fn build_sign_reply(
 ) -> Result<String, String> {
     if request.method == SIGN_EVENT_COMPACT {
         nip46::build_sign_response_compact(&request.id, signed)
-    } else {
+    } else if reply_fits(nip46::sign_response_capacity(&request.id, signed)) {
         nip46::build_sign_response(&request.id, signed)
+    } else {
+        Ok(reply_too_large(&request.id))
     }
+}
+
+/// Whether the heap can hold a reply of `len` bytes. The transports check
+/// that a finished reply can be sent; this is for the ones whose building is
+/// itself large, and may come a whole approval window after the request was
+/// admitted.
+fn reply_fits(len: usize) -> bool {
+    crate::relay::heap_now().fits(Cost::block(len))
+}
+
+fn reply_too_large(request_id: &str) -> String {
+    log::warn!("reply for {request_id} too large for free heap; returning an error instead");
+    build_error_json(
+        request_id,
+        -4,
+        "response too large for this signer's memory; the request was not completed",
+    )
+}
+
+/// The reply to an encrypt or decrypt, whose size follows its payload's.
+fn build_crypto_reply(request_id: &str, result: &str) -> String {
+    if !reply_fits(nip46::result_response_len(request_id, result)) {
+        return reply_too_large(request_id);
+    }
+    nip46::build_result_response(request_id, result).unwrap_or_default()
 }
 
 /// Persist a connect-slot bind or identity approval, undoing it if the write
@@ -837,28 +865,28 @@ pub fn handle_request(
     // in one contiguous block: the allocator aborts and the chip reboots rather
     // than refusing. The guard below runs after parsing and cannot help.
     //
-    // This is the plaintext frame, so the payload IS the request. It is not
-    // valid UTF-8 by construction, hence the lossy check: a non-UTF-8 payload
-    // will fail to parse anyway, and taking the standard ceiling for it is the
-    // conservative answer.
-    if let Ok(json) = core::str::from_utf8(&frame.payload) {
-        let budget = nip46::request_ceiling(
-            json,
-            crate::board::MAX_SIGN_BYTES,
-            crate::board::MAX_SIGN_BYTES_OBJECT,
-        ) + heartwood_common::types::SIGN_RESPONSE_OVERHEAD;
-        if json.len() > budget {
-            log::warn!(
-                "NIP-46 request of {} bytes exceeds the {budget} byte parse budget; refusing",
-                json.len()
-            );
-            return nip46::build_error_response(
-                nip46::scan_rpc_id(json).unwrap_or("unknown"),
-                -3,
-                "request is too large for this signer",
-            )
-            .unwrap_or_default();
-        }
+    // This is the plaintext frame, so the payload IS the request. JSON is
+    // UTF-8, so one that is not is refused here, where it cannot reach the
+    // parser without having been measured.
+    let Ok(json) = core::str::from_utf8(&frame.payload) else {
+        log::warn!("NIP-46 request is not UTF-8; refusing");
+        return nip46::build_invalid_request_response(
+            nip46::recover_request_id(&frame.payload).unwrap_or("unknown"),
+            -3,
+        );
+    };
+    let budget = nip46::request_ceiling(
+        json,
+        crate::board::MAX_SIGN_BYTES,
+        crate::board::MAX_SIGN_BYTES_OBJECT,
+    ) + heartwood_common::types::SIGN_RESPONSE_OVERHEAD;
+    if let Err(refusal) = request_cost::admit_request(json, budget, crate::relay::heap_now()) {
+        log::warn!(
+            "NIP-46 request of {} bytes refused ({refusal:?}; byte budget {budget})",
+            json.len()
+        );
+        return request_cost::refusal_response(json, refusal)
+            .unwrap_or_else(|| build_error_json("unknown", -3, refusal.message()));
     }
 
     let request = match nip46::parse_request(&frame.payload) {
@@ -3333,7 +3361,7 @@ fn handle_nip44_encrypt(
     let nonce = random_nonce_32();
     match nip44::encrypt(&conv_key, plaintext, &nonce) {
         Ok(ciphertext) => {
-            nip46::build_result_response(&request.id, &ciphertext).unwrap_or_default()
+            build_crypto_reply(&request.id, &ciphertext)
         }
         Err(e) => {
             log::error!("nip44_encrypt: encrypt failed: {e}");
@@ -3385,7 +3413,7 @@ fn handle_nip44_decrypt(
     signing_secret.zeroize();
 
     match nip44::decrypt(&conv_key, ciphertext_b64) {
-        Ok(plaintext) => nip46::build_result_response(&request.id, &plaintext).unwrap_or_default(),
+        Ok(plaintext) => build_crypto_reply(&request.id, &plaintext),
         Err(e) => {
             log::error!("nip44_decrypt: decrypt failed: {e}");
             build_error_json(&request.id, -4, "decryption failed")
@@ -3438,7 +3466,7 @@ fn handle_nip04_encrypt(
     let iv = random_iv_16();
     match nip04::encrypt(&shared_secret, plaintext, &iv) {
         Ok(ciphertext) => {
-            nip46::build_result_response(&request.id, &ciphertext).unwrap_or_default()
+            build_crypto_reply(&request.id, &ciphertext)
         }
         Err(e) => {
             log::error!("nip04_encrypt: encrypt failed: {e}");
@@ -3490,7 +3518,7 @@ fn handle_nip04_decrypt(
     signing_secret.zeroize();
 
     match nip04::decrypt(&shared_secret, ciphertext) {
-        Ok(plaintext) => nip46::build_result_response(&request.id, &plaintext).unwrap_or_default(),
+        Ok(plaintext) => build_crypto_reply(&request.id, &plaintext),
         Err(e) => {
             log::error!("nip04_decrypt: decrypt failed: {e}");
             build_error_json(&request.id, -4, "decryption failed")

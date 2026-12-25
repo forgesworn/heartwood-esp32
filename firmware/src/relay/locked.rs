@@ -384,7 +384,7 @@ pub(super) fn locked_relay_phase(
             }
 
             // Drain one buffered frame, else one read (recv-timeout paced).
-            match try_parse(&mut s.rx, &mut s.skip) {
+            match try_parse(&mut s.rx, &mut s.skip, &mut frame_fits) {
                 Ok(Some(WsMsg::Text(raw))) => {
                     s.last_rx = Instant::now();
                     let tag = nip46::relay_message_tag(&raw);
@@ -405,7 +405,9 @@ pub(super) fn locked_relay_phase(
                                 continue;
                             }
                         }
-                    } else if tag == Some("EVENT") {
+                    } else if tag == Some("EVENT")
+                        && request_cost::relay_event_cost(&raw).is_some_and(|cost| heap_now().fits(cost))
+                    {
                         if let Ok(msg) =
                             serde_json::from_slice::<nip46::RelayEventMessage>(&raw)
                         {
@@ -817,7 +819,7 @@ fn publish_once(
     crate::wdt::feed();
     let until = Instant::now() + PUBLISH_ONCE_ACK_WAIT;
     while !tally.done() && Instant::now() < until {
-        match try_parse(&mut s.rx, &mut s.skip) {
+        match try_parse(&mut s.rx, &mut s.skip, &mut frame_fits) {
             Ok(Some(WsMsg::Text(raw))) => tally.feed(&raw),
             Ok(Some(WsMsg::Ping(p))) => {
                 let _ = ws_send(&mut s.tls, OP_PONG, &p);

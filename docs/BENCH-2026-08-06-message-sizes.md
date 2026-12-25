@@ -324,6 +324,46 @@ permissions, approval tier, OLED prompt and audit entry are the same code and
 cannot drift into a laxer parallel path. The name is consulted once more, only to
 choose how the answer is serialised.
 
+### Bytes are not the whole limit: events of many tags (added 2026-12-25)
+
+Every figure above was measured with one long text. A later bench report from
+a real board had events of 174 and 240 `["x", <64 hex>]` tags time out over a
+relay while small events signed. The crash note was not read, so what happened
+on that board is not established. What is measured, on a host with 32-bit type
+sizes and a counting allocator, is that the same bytes cost far more as tags:
+
+| `sign_event_compact`, object form | Request | On the wire | Request handling, peak | Whole relay path before | Now |
+|---|---|---|---|---|---|
+| 174 tags | 12,825 B | 19,637 B | 40.8 KB | 107.6 KB | 55.6 KB |
+| 240 tags | 17,643 B | 27,829 B | 53.7 KB | 134.8 KB | 74.7 KB |
+| one long text | 18,552 B | -- | 19.8 KB | -- | -- |
+
+mbedTLS's own buffers are extra and are not in these figures. "Before" is a
+reconstruction of the old steps: a read buffer that doubled to 32,768 B, a
+copy of the frame, the ciphertext and two copies of the plaintext, with the
+first two held until the request had been answered.
+
+The byte ceilings are unchanged. Beside them, `common::request_cost` now works
+out what a request will cost before anything parses it, and the live heap has
+to hold that plus 16 KB. If it does not, the redundant secondary relay session
+is closed when that could be enough; otherwise the client is told `request is
+too large for this signer's free memory` on its own request id. A message the
+heap cannot even decrypt is dropped, because its id is inside it.
+
+So the largest event of `["x", <64 hex>]` tags depends on the heap. Worked out
+from the estimate with the ESP32's type sizes, NOT measured on a board (`free`
+and `largest` are the idle heap before the message arrives):
+
+| Free | Largest block | object + compact | object | string |
+|---|---|---|---|---|
+| 100 KB or more | 48 KB | 253 to 257 | 173 | 164 |
+| 85 KB | 40 KB | 202 | 173 | 164 |
+| 70 KB | 32 KB | 152 | 152 | 157 |
+| 63 KB | 32 KB | 129 | 129 | 131 |
+| 45 KB | 32 KB | 79 | 79 | 79 |
+
+The top row is the byte ceiling (18,432 or 12,288, plus 512), not memory.
+
 ### The parse guard belongs on every transport, not just the relay
 
 The first fix bounded the request only in `relay.rs`. That was the transport the

@@ -4842,3 +4842,32 @@ switched USB power supply or hub.
    namespace appears at all.
 
 8. **Size.** Record the release `app.bin` size against the previous baseline build.
+
+## 53. Large requests and free memory (added 2026-12-25, NOT YET BENCH-RUN)
+
+A request is now refused on what it would cost in memory, not only on its
+bytes, and the relay path holds fewer copies of it. Host tests:
+`common/tests/request_memory.rs`. Record `last_reset`, `crashed_during`,
+`crash_detail` and free heap before and after each item; no item may restart
+the board.
+
+1. **The reported sizes.** Over a relay, sign events of 174 and 240
+   `["x", <64 hex>]` tags with `sign_event_compact` in object form, five times
+   each, then 174 tags as a string-form `sign_event`. Each is signed or
+   answered with an error on its own id; none times out. The string-form one
+   is over the byte ceiling and always answers `request is too large for this
+   signer`.
+
+2. **A tight heap.** Repeat item 1 on a T-Display. Expect `request is too
+   large for this signer's free memory` for the larger ones, and a small event
+   signed straight after each.
+
+3. **Two relay sessions.** On a board with a secondary session up, repeat item
+   1. If the log says it is closing the secondary to make room, the request
+   that caused it is answered and the secondary is back within ten minutes.
+
+4. **Ordinary use is unchanged.** Pair, sign a small event, approve on the
+   button, set a 48 px identity picture, encrypt and decrypt a long message.
+
+5. **USB.** Send the 240-tag request over the cable: signed, or an error on
+   its own id.

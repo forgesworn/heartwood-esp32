@@ -135,10 +135,10 @@ pub fn resolve(
 }
 
 /// Keys in the reduced status reply a per-identity delegate receives
-/// (`dispatch_mgmt`'s `get_status` arm, `firmware/src/relay.rs`). Kept here,
-/// not just typed out in `relay.rs`, so the fallback-is-a-subset test below
-/// cannot silently drift from what the firmware actually sends — the
-/// property the closed heap-pressure leak depended on.
+/// (`dispatch_mgmt`'s `get_status` arm, `firmware/src/relay/mgmt.rs`). Kept
+/// here, not just typed out in `relay/mgmt.rs`, so the fallback-is-a-subset
+/// test below cannot silently drift from what the firmware actually sends —
+/// the property the closed heap-pressure leak depended on.
 pub const DELEGATE_STATUS_KEYS: &[&str] = &[
     "master_npub_hex",
     "mode",

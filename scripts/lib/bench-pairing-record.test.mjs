@@ -90,7 +90,7 @@ function guardFor(ledger = new Ledger(), opts = {}) {
 const read = (p) => readFileSync(new URL(`../../${p}`, import.meta.url), 'utf8')
 
 test('the cap and storage refusals are the firmware\'s words', () => {
-  const relay = read('firmware/src/relay.rs')
+  const relay = read('firmware/src/relay/mgmt.rs')
   assert.ok(relay.includes(`create_slot failed (${CAP_REFUSAL_TEXT}?)`), 'create_client cap text moved')
   const policy = read('firmware/src/policy.rs')
   assert.ok(policy.includes(`"${STORAGE_FULL_PREFIX} not enough storage left for another pairing`))
@@ -113,7 +113,7 @@ test('the frame types and reply fields the runner reads still exist', () => {
   for (const key of ['"apps"', '"locked"', '"persona"', '"npub"', '"slot"']) {
     assert.ok(provision.includes(key), `PROVISION_LIST no longer carries ${key}`)
   }
-  const relay = read('firmware/src/relay.rs')
+  const relay = read('firmware/src/relay/mgmt.rs')
   for (const key of ['"secret_fingerprint": secret_fingerprint', '"signing_approved": auto_sign', '"slot_index": index']) {
     assert.ok(relay.includes(key), `create_client reply lost ${key}`)
   }
@@ -311,7 +311,7 @@ test('list_clients pages are walked to next: null, and an older whole list ends 
   // The firmware answers this shape and advertises it.
   assert.ok(read('common/src/mgmt.rs').includes('sink.text(",\\"next\\":");'))
   assert.match(read('common/src/mgmt.rs'), /LIST_CLIENTS_PAGED_CAPABILITY: &str = "list_clients_paged_v1"/)
-  assert.ok(read('firmware/src/relay.rs').includes('mgmt::LIST_CLIENTS_PAGED_CAPABILITY'))
+  assert.ok(read('firmware/src/relay/mgmt.rs').includes('mgmt::LIST_CLIENTS_PAGED_CAPABILITY'))
 })
 
 test('methods outside the four are refused on any identity', () => {

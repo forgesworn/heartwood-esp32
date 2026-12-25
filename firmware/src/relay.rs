@@ -7405,11 +7405,12 @@ fn handle_nip46_event(
         &ev.pubkey,
     );
 
-    // Only connect binding and first-sign TOFU can change durable slot
-    // authority. Snapshot those uncommon requests before dispatch so an NVS
-    // failure can roll RAM back without cloning the slot table on every
-    // unattended auto-sign. The tier is also what the C4 escalation gate and
-    // the C5 outcome mapping key off, so compute it once here.
+    // Only first-sign TOFU can change durable slot authority before dispatch.
+    // Snapshot those uncommon requests here so an NVS failure can roll RAM
+    // back without cloning the slot table on every unattended auto-sign;
+    // `connect` takes its own fallible snapshot inside `nip46_handler.rs` once
+    // a rebind is actually needed. The tier is also what the C4 escalation gate
+    // and the C5 outcome mapping key off, so compute it once here.
     let request_id = request.id.clone();
     let method_enum = nip46::Nip46Method::from_str(&request.method);
     let event_kind = if matches!(method_enum, nip46::Nip46Method::SignEvent) {

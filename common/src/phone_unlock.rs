@@ -2143,8 +2143,9 @@ mod tests {
     }
 
     /// The relay's order: the challenge is spent before this runs (every
-    /// mutation's, handle_mgmt_event in relay.rs, pinned by the mgmt test that
-    /// enrol_unlock_phone requires one); then who is asking, then the request,
+    /// mutation's, handle_mgmt_event in relay/mgmt.rs, pinned by the mgmt test
+    /// that enrol_unlock_phone requires one); then who is asking, then the
+    /// request,
     /// then the board, then room in the queue, and only then is the key
     /// claimed, so no refusal burns the phone's code.
     #[test]

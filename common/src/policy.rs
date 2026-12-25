@@ -1863,7 +1863,7 @@ mod tests {
             let rest = &text[at..];
             &rest[..rest.find(to).unwrap_or_else(|| panic!("{to} after {from}"))]
         }
-        let relay = src("firmware/src/relay.rs");
+        let relay = src("firmware/src/relay/mgmt.rs");
         let create = between(&relay, "\"create_client\" | \"create_client_v2\" => {", "\"nostrconnect\" | \"nostrconnect_v2\" => {");
         let check = create.find("check_slot_label(&label)?").unwrap();
         assert!(check < create.find(".create_slot(").unwrap() && check < create.find("create_slot_with_exact_policy(").unwrap());

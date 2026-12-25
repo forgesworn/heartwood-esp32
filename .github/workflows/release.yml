@@ -181,11 +181,12 @@ jobs:
           # directly and add it to PATH for the build (mirrors the esp8266 lx106 step).
           curl -fL -o /tmp/riscv-gcc.tar.xz \
             https://github.com/espressif/crosstool-NG/releases/download/esp-13.2.0_20240530/riscv32-esp-elf-13.2.0_20240530-x86_64-linux-gnu.tar.xz
+          echo "f69a491d2f42f63e119f9077da995f7743ea8e1bf6944166a42a312cf60728a8  /tmp/riscv-gcc.tar.xz" | sha256sum -c -  # pragma: allow-secret -- public riscv32-esp-elf SHA-256
           mkdir -p "$HOME/.local"
           tar -xJf /tmp/riscv-gcc.tar.xz -C "$HOME/.local"
           echo "$HOME/.local/riscv32-esp-elf/bin" >> "$GITHUB_PATH"
       - name: Install ldproxy (esp-idf linker shim)
-        run: cargo install ldproxy
+        run: cargo install ldproxy --version 0.3.5 --locked
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: firmware
@@ -270,11 +271,12 @@ jobs:
           set -eu
           curl -fL -o /tmp/lx106.tar.gz \
             https://dl.espressif.com/dl/xtensa-lx106-elf-gcc8_4_0-esp-2020r3-linux-amd64.tar.gz
+          echo "0a1804b5e2231c6db8b72af6bc2a0f9a5b6994cfba29956d412651109f13fe7e  /tmp/lx106.tar.gz" | sha256sum -c -  # pragma: allow-secret -- public xtensa-lx106-elf SHA-256
           mkdir -p "$HOME/.local"
           tar -xzf /tmp/lx106.tar.gz -C "$HOME/.local"
           echo "$HOME/.local/xtensa-lx106-elf/bin" >> "$GITHUB_PATH"
       - name: Install esptool (elf2image — the lx106 has no espflash support)
-        run: pipx install esptool
+        run: pipx install esptool==5.7.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: esp8266-firmware
@@ -282,7 +284,9 @@ jobs:
 
       - name: Build esp8266 firmware (release)
         working-directory: esp8266-firmware
-        run: cargo build --release
+        # Mirror ci.yml's esp8266-build on esp 1.87.0.0 (--locked keeps sha2 0.11.0;
+        # --ignore-rust-version handles crypto-bigint's declared 1.87 MSRV).
+        run: cargo build --release --locked --ignore-rust-version
 
       - name: Make the flashable image + describe it
         working-directory: esp8266-firmware
@@ -353,11 +357,18 @@ jobs:
           find dist -name 'bootloader-*.bin' -exec cp {} out/ \;
           find dist -name 'partition-table-*.bin' -exec cp {} out/ \;
 
+      # Build the signing binary before exposing OTA_SIGNING_SEED so third-party
+      # build scripts or proc macros never execute with the release secret in env.
+      - name: Build the OTA signing tool
+        run: cargo +stable build --release --locked --manifest-path ota-sign/Cargo.toml
+
       # Sign every app image with the release key, then verify each signature
       # against the COMMITTED public key. The verify half is the guard rail: a
       # rotated secret whose public half never landed in
       # firmware/ota-release-pubkey.hex would otherwise ship an update that
-      # every device rejects.
+      # every device rejects. Attaching a protected GitHub Environment (e.g.
+      # `release`) to this job once configured in repository settings further
+      # isolates OTA_SIGNING_SEED.
       - name: Sign the firmware images
         env:
           OTA_SIGNING_SEED: ${{ secrets.OTA_SIGNING_SEED }}
@@ -367,7 +378,6 @@ jobs:
             echo "::error::OTA_SIGNING_SEED secret is not set — generate the release key first (docs/ota-signing.md)"
             exit 1
           fi
-          cargo +stable build --release --manifest-path ota-sign/Cargo.toml
           tool="ota-sign/target/release/heartwood-ota-sign"
           for app in out/app-*.bin; do
             board="$(basename "$app" .bin)"; board="${board#app-}"

@@ -23,6 +23,7 @@ updates:
     # a repo with `/core` and `/linux` workspaces lists both.
     directories:
       - "/common"
+      - "/esp8266-firmware"
       - "/firmware"
       - "/heartwoodd"
       - "/ota"

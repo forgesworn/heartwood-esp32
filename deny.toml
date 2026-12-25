@@ -1,14 +1,14 @@
-# cargo-deny config for the host-buildable crates (common, ota, ota-sign,
-# provision, heartwoodd). The firmware crate cross-compiles for Xtensa/RISC-V
-# and is covered by the per-board firmware builds, not this gate.
+# cargo-deny config across all repository crates (host tools, `firmware`, and
+# `esp8266-firmware`). `firmware` and `esp8266-firmware` cross-compile for
+# Xtensa/RISC-V and are checked with `RUSTUP_TOOLCHAIN=stable`.
 #
 # Run locally:  cargo deny --manifest-path <crate>/Cargo.toml check
 
 [advisories]
 # A real *vulnerability* advisory must fail CI (that is the point of this
 # gate). The entries below are *unmaintained* notices on cosmetic, non-crypto
-# transitive deps with no upgrade path — justified, and to be removed the
-# moment an upstream release drops them.
+# transitive deps or archived HAL/build deps with no upgrade path — justified,
+# and to be removed the moment an upstream release drops them.
 # The one vulnerability entry is for code no build here can compile; its CI
 # guard and removal condition are stated beside it.
 ignore = [
@@ -19,6 +19,16 @@ ignore = [
     # instant (wasm time shim) pulled transitively into heartwoodd. Host-only
     # timekeeping, no security surface; superseded upstream by web-time.
     "RUSTSEC-2024-0384",
+    # chrono (unmaintained) pulled as a host-only build dependency of
+    # esp-idf-sys via build-time. Never linked into firmware; no upstream
+    # replacement in esp-idf-sys 0.37.
+    "RUSTSEC-2026-0543",
+    # bare-metal (deprecated) pulled by archived esp8266-hal / xtensa-lx /
+    # xtensa-lx-rt in esp8266-firmware only. No safe upgrade exists on lx106.
+    "RUSTSEC-2026-0110",
+    # paste (unmaintained proc-macro) pulled at build time by archived
+    # esp8266-hal in esp8266-firmware only. No safe upgrade exists on lx106.
+    "RUSTSEC-2024-0436",
     # curve25519-dalek 4.1.3 (through ed25519-dalek, in common and the
     # firmware) can give wrong scalar multiplications on its AVX-512 backend.
     # In 4.1.3 that backend is compiled only by a nightly compiler and used

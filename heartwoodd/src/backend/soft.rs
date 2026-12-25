@@ -835,6 +835,11 @@ impl SigningBackend for SoftBackend {
     }
 
     fn update_slot(&self, master: u8, index: u8, patch: Value) -> Result<Value, BackendError> {
+        // Soft mode has no personas to bind an app to; saying so beats
+        // answering 200 with the binding dropped.
+        if patch.get("bound_identity").is_some() {
+            return Err(BackendError::NotSupported);
+        }
         // A rename is refused over the cap; no label leaves a stored one of
         // any length alone.
         if let Some(label) = patch.get("label").and_then(|v| v.as_str()) {

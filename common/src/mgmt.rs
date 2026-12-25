@@ -1526,7 +1526,7 @@ mod tests {
         let main = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../firmware/src/main.rs")).unwrap();
         let info = &main[main.find("pub fn firmware_info_json(").unwrap()..];
         assert!(info[..info.find("\n}\n").unwrap()].contains("MAX_CLIENT_SLOTS_KEY"));
-        let relay = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../firmware/src/relay.rs")).unwrap();
+        let relay = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../firmware/src/relay/mgmt.rs")).unwrap();
         let delegate_return = relay.find("return Ok(serde_json::Value::Object(fields));").unwrap();
         let written = relay.find("status[mgmt::MAX_CLIENT_SLOTS_KEY]").unwrap();
         assert!(delegate_return < written);
@@ -1690,7 +1690,7 @@ mod tests {
         // gate runs on the routed master before anything is decrypted, and
         // the `list_clients` arm reads that master's table and nothing the
         // params could name.
-        let relay = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../firmware/src/relay.rs")).unwrap();
+        let relay = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../firmware/src/relay/mgmt.rs")).unwrap();
         let handler = &relay[relay.find("fn handle_mgmt_event(").unwrap()..];
         let handler = &handler[..handler.find("\nfn ").unwrap()];
         let gate = handler.find("mgmt::is_authorised_operator(&author, identity_op.as_ref(), device_op.as_ref())").unwrap();

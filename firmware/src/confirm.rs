@@ -58,9 +58,13 @@ fn draw(display: &mut Display<'_>, card: &Card) {
     }
 }
 
+fn state() -> std::sync::MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Show a confirmation card now, or queue it behind the one already held.
 pub fn present(display: &mut Display<'_>, card: Card) {
-    let mut st = STATE.lock().unwrap();
+    let mut st = state();
     let holding = st.hold_until.map(|t| Instant::now() < t).unwrap_or(false);
     if holding || !st.queue.is_empty() {
         if st.queue.len() >= MAX_QUEUED {
@@ -78,7 +82,7 @@ pub fn present(display: &mut Display<'_>, card: Card) {
 /// Returns true exactly once, when the last card's hold ends — the caller
 /// restores its idle screen.
 pub fn service(display: &mut Display<'_>) -> bool {
-    let mut st = STATE.lock().unwrap();
+    let mut st = state();
     let Some(until) = st.hold_until else {
         return false;
     };
@@ -100,7 +104,7 @@ pub fn service(display: &mut Display<'_>) -> bool {
 /// Returns true when something was dismissed — the caller restores its idle
 /// screen instead of paging the carousel.
 pub fn dismiss() -> bool {
-    let mut st = STATE.lock().unwrap();
+    let mut st = state();
     if st.hold_until.is_none() && st.queue.is_empty() {
         return false;
     }
@@ -116,6 +120,6 @@ pub fn dismiss() -> bool {
 /// True while a confirmation is on screen or queued — callers that would
 /// redraw the idle screen unconditionally skip it and let `service` restore.
 pub fn active() -> bool {
-    let st = STATE.lock().unwrap();
+    let st = state();
     st.hold_until.map(|t| Instant::now() < t).unwrap_or(false) || !st.queue.is_empty()
 }

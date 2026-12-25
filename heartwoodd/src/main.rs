@@ -530,6 +530,21 @@ fn hex_nibble(b: u8) -> Result<u8, String> {
 // Request-logging label maps
 // ---------------------------------------------------------------------------
 
+/// Whether a PROVISION_LIST row is a derived persona. The firmware lists
+/// personas after the masters, flagged `persona: true` and carrying their
+/// parent master's slot.
+fn is_persona_row(row: &serde_json::Value) -> bool {
+    row.get("persona").and_then(|v| v.as_bool()) == Some(true)
+}
+
+/// Whether a PROVISION_LIST row is the master whose bunker URI goes in
+/// bunker-uri.txt. A persona row carries its parent's slot and comes after
+/// it, so without the persona check the last persona of the --slot master
+/// would overwrite the master's own URI.
+fn is_default_bunker_row(row: &serde_json::Value, target_slot: u8) -> bool {
+    row.get("slot").and_then(|v| v.as_u64()) == Some(u64::from(target_slot)) && !is_persona_row(row)
+}
+
 /// Build a map of master x-only pubkey -> human label, for request logging.
 /// Returns an empty map if the backend is locked or has no masters.
 fn build_master_labels(
@@ -829,14 +844,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     relay_params,
                 );
 
-                log::info!(
-                    "Device master: slot={slot} label={label} mode={mode} npub={npub}"
-                );
+                let persona = is_persona_row(m);
+                if persona {
+                    log::info!("Device persona: of slot={slot} label={label} npub={npub}");
+                } else {
+                    log::info!(
+                        "Device master: slot={slot} label={label} mode={mode} npub={npub}"
+                    );
+                }
                 log::info!("  bunker URI: {bunker_uri}");
 
                 signing_master_pubkeys.push(pubkey_bytes);
 
-                if slot == target_slot {
+                if is_default_bunker_row(m, target_slot) {
                     default_bunker_uri = Some((slot, label.clone(), bunker_uri));
                 }
             }
@@ -863,6 +883,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 None => {
                     let available: Vec<String> = masters.iter()
+                        .filter(|m| !is_persona_row(m))
                         .filter_map(|m| m.get("slot").and_then(|v| v.as_u64()).map(|s| s.to_string()))
                         .collect();
                     log::warn!(
@@ -1057,5 +1078,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
         backoff_secs = (backoff_secs * 2).min(60);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_default_bunker_row, is_persona_row};
+
+    #[test]
+    fn only_a_row_flagged_persona_is_a_persona() {
+        assert!(is_persona_row(&serde_json::json!({"slot": 0, "npub": "x", "persona": true})));
+        assert!(!is_persona_row(&serde_json::json!({"slot": 0, "npub": "x", "mode": 1})));
+        assert!(!is_persona_row(&serde_json::json!({"slot": 0, "npub": "x", "persona": false})));
+    }
+
+    #[test]
+    fn the_default_bunker_uri_is_the_masters_not_its_last_personas() {
+        // PROVISION_LIST order: masters, then personas carrying their parent's slot.
+        let rows = [
+            serde_json::json!({"slot": 0, "label": "main", "npub": "m0", "mode": 1}),
+            serde_json::json!({"slot": 1, "label": "work", "npub": "m1", "mode": 1}),
+            serde_json::json!({"slot": 0, "label": "anon", "npub": "p0", "persona": true}),
+            serde_json::json!({"slot": 1, "label": "shop", "npub": "p1", "persona": true}),
+        ];
+        let chosen = |slot: u8| -> Vec<&str> {
+            rows.iter()
+                .filter(|r| is_default_bunker_row(r, slot))
+                .filter_map(|r| r["npub"].as_str())
+                .collect()
+        };
+        assert_eq!(chosen(0), ["m0"]);
+        assert_eq!(chosen(1), ["m1"]);
+        assert!(chosen(2).is_empty());
     }
 }

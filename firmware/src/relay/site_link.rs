@@ -256,7 +256,9 @@ fn lookup(ctx: &mut SignCtx, request: &Nip46Request, slot: u8, client_hex: &str)
     };
     let snapshot = ctx.policy_engine.snapshot_slot_state(master);
     ctx.policy_engine.revoke_slot(master, slot_index);
-    super::persist_slot_mutation_or_rollback(ctx, master, snapshot, "client revocation").map_err(|e| (-1, e))?;
+    let saved = super::persist_slot_mutation_or_rollback(ctx, master, snapshot, "client revocation");
+    crate::nvs_scrub::run("link revoke");
+    saved.map_err(|e| (-1, e))?;
     links().clear_slot(master, slot_index);
     Ok(sl::revoked_reply(slot_index, &fingerprint))
 }

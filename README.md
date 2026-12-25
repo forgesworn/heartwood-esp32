@@ -2,17 +2,18 @@
 
 # Heartwood ESP32
 
-> **Beta:** firmware [`0.18.0-beta.19`](https://github.com/forgesworn/heartwood-esp32/releases/tag/v0.18.0-beta.19)
-> adds an unlock phone over WiFi: Sapwood asks, the board shows five words to
-> compare with the phone, and a hold adds it. Phone unlock needs the Cambium
-> app, 0.6.0 or later; Cambium 0.7.0 can also scan a code from Sapwood instead
-> of showing one. Seeds are sealed under a data key, and an enrolled phone
-> unlocks the board after a power cut with one tap and no stable tag on the
-> wire. **On a board with a PIN or vault key, turn it off before going back to
+> **Beta:** firmware [`0.18.0-beta.51`](https://github.com/forgesworn/heartwood-esp32/releases/tag/v0.18.0-beta.51)
+> ships T-Display, Waveshare C6, and experimental ESP8266 builds (Heltec V3/V4
+> release builds are currently paused; take those from `v0.18.0-beta.39`) with
+> USB-bridged and opt-in WiFi-standalone signing, compact pairing tables (up to
+> 32 pairings per identity and paged `list_clients`), streamed backups carrying
+> the persona registry, and relay/USB phone unlock. This branch adds the
+> post-`beta.51` NVS scrub (`nvs_scrub_v1`) that zeroes deleted NVS entries at
+> boot, after revokes, and after at-rest changes.
+> **On a board with a PIN or vault key, turn it off before going back to
 > beta.16 or older:** earlier firmware cannot read the sealed seed format.
-> This release's hardware checks are in its notes.
-> Keep an independent recovery copy and use small values while the complete
-> destructive cross-board recovery matrix remains unfinished.
+> Keep an independent recovery copy and use small values while hardware bench
+> verification of recent additions remains in progress.
 
 [![GitHub Sponsors](https://img.shields.io/github/sponsors/TheCryptoDonkey?logo=githubsponsors&color=ea4aaa&label=Sponsor)](https://github.com/sponsors/TheCryptoDonkey)
 
@@ -432,7 +433,7 @@ Management API on `:3100` (bearer token required except where noted):
 | `GET /api/status` | Masters and daemon summary |
 | `POST /api/masters`, `DELETE /api/masters/{slot}` | Add or remove a master |
 | `GET`/`POST /api/slots/{master}` | List or create connection slots (`{"label": ...}`) |
-| `PUT`/`DELETE /api/slots/{master}/{index}` | Update (label, policy) or revoke a slot |
+| `PUT`/`DELETE /api/slots/{master}/{index}` | Update (label, policy, and in Hard mode `bound_identity`: the persona's 64-hex pubkey) or revoke a slot |
 | `GET /api/slots/{master}/{index}/uri` | `{"bunker_uri": ...}` for that slot |
 | `GET /api/vault/status`, `POST /api/vault/enable`, `POST /api/vault/disable`, `GET /api/vault/export` | At-rest vault key |
 | `POST /api/unlock`, `POST /api/lock` | Soft mode keystore unlock and lock |
@@ -559,7 +560,7 @@ docs/
 
 ## Roadmap
 
-### Phase 1 — Prove the crypto (current spike)
+### Phase 1 - Prove the crypto *(shipped)*
 
 - [x] nsec-tree HMAC-SHA256 derivation on ESP32-S3
 - [x] bech32 npub encoding
@@ -638,6 +639,14 @@ docs/
 - [x] Multiple prioritised WiFi networks with per-SSID password `keep`, join-loop rotation, and redacted list reporting over USB and relay
 - [x] Locked vault-unlock relay phase associates the WiFi station itself (it previously ran before the only connect call and could never reach a relay)
 - [x] Board-check demo game bin (`scripts/build-firmware.sh demo`) for pre-flashing handed-out boards — branded, two-button jump-and-duck, deliberately not the signer
+
+### Recent milestones *(shipped)*
+
+- [x] Signed USB and relay phone unlock (`phone_unlock_v1`, `phone_enrol_relay_v1`) with spoken-token verification
+- [x] Bearer-note locker (`note_locker_v1`, `note_wrap_v1`, `note_address_v2`) with sealed at-rest storage and hardware-approved releases
+- [x] Compact binary pairing tables (`connslots_N`, up to 32 pairings per identity, paged `list_clients`) and streamed backups with persona registry (`backup_stream_v1`, `backup_personas_v1`)
+- [x] NVS deleted-entry scrub (`nvs_scrub_v1`): zeroes erased NVS entries at boot, after revokes, identity removal, backup import, and at-rest changes
+- [x] Waveshare ESP32-C6 (RISC-V) target support (`scripts/build-firmware.sh c6 --release`) and relay NIP-42 authentication (`AUTH`)
 
 ### Phase 7 — Portable signer
 

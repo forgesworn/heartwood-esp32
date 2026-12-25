@@ -931,6 +931,7 @@ fn restore_staged(
             }));
         }
         if let Some(code) = answer.refusal {
+            crate::nvs_scrub::run("backup import");
             // Ending (b), entries this restore wrote left past a count that
             // is back, is cleared by retrying the same backup (design 7.9
             // item 14), after a restart when a key that retry writes is
@@ -985,6 +986,10 @@ fn restore_staged(
         }
     }
     drop(bridge_secret);
+
+    // Zero any superseded pairing tables, persona chunks or secrets the restore
+    // replaced or rolled back.
+    crate::nvs_scrub::run("backup import");
 
     log::info!("Backup import complete; {added} persona(s) added");
     let done = match (writes_tables, added) {

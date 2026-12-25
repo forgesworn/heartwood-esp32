@@ -113,32 +113,34 @@ jobs:
       # Execute the bench-only failed-backend gate: no storage open or fallback.
       - run: cargo +stable test --locked --manifest-path common/Cargo.toml --features nip44,nip46,nip04,ota-sign,device-identity,seed-encrypt,cash,compact-hashes,allocation-crypto-selfcheck-fail injected_backend_failure
 
-  # Supply-chain gate over the host-buildable crates: RUSTSEC advisories,
-  # licence allow-list and source registries, enforced against the shared
-  # deny.toml. There is no workspace root here (each crate is standalone), so
-  # cargo-deny is pointed at each manifest with an explicit --config (a root
-  # option since cargo-deny 0.20, so it goes before `check`). The
-  # firmware crate cross-compiles for Xtensa/RISC-V and is covered by the
-  # per-board builds; its dependency surface is shared with `common`, which is
-  # scanned. serialport (provision/heartwoodd) needs libudev to resolve.
+  # Supply-chain gate over all active crates (excluding the historical
+  # `esp8266-spike` prototype): RUSTSEC advisories, licence allow-list and
+  # source registries, enforced against the shared deny.toml. There is no
+  # workspace root here (each crate is standalone), so cargo-deny is pointed at
+  # each manifest with an explicit --config (a root option since cargo-deny
+  # 0.20, so it goes before `check`). `firmware` and `esp8266-firmware` pin
+  # `channel = "esp"` in rust-toolchain.toml, so RUSTUP_TOOLCHAIN=stable is
+  # passed for `cargo metadata` here. serialport (provision/heartwoodd) needs
+  # libudev to resolve.
   cargo-deny:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
       - run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: cargo-deny
-      - name: cargo-deny (host crates)
+      - name: cargo-deny (active crates)
         run: |
           set -eu
           # deny.toml ignores RUSTSEC-2026-0620 only because common builds on
           # stable; fail here if that ever changes.
           grep -q '^channel = "stable"$' common/rust-toolchain.toml \
             || { echo "RUSTSEC-2026-0620 exception requires common on stable" >&2; exit 1; }
-          for crate in common heartwoodd provision ota ota-sign sign-test sprite-gen ui-preview; do
+          for crate in common heartwoodd provision ota ota-sign sign-test sprite-gen ui-preview firmware esp8266-firmware; do
             echo "::group::cargo-deny $crate"
-            cargo deny --manifest-path "$crate/Cargo.toml" --config deny.toml \
+            RUSTUP_TOOLCHAIN=stable cargo deny --manifest-path "$crate/Cargo.toml" --config deny.toml \
               check advisories licenses sources bans
             echo "::endgroup::"
           done
@@ -318,9 +320,6 @@ jobs:
   # riscv32-esp-elf GCC for the C FFI (secp256k1-sys, esp-idf). The -fno-pic CFLAGS
   # fix lives in firmware/.cargo/config.toml. 4 MB single-OTA layout, 3 MB factory.
   firmware-build-c6:
-    # Paused while work focuses on the T-Display; release.yml still builds the
-    # C6. Remove this line to restore it.
-    if: false
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -354,11 +353,12 @@ jobs:
           # and add it to PATH for the build (mirrors the esp8266 lx106-gcc step).
           curl -fL -o /tmp/riscv-gcc.tar.xz \
             https://github.com/espressif/crosstool-NG/releases/download/esp-13.2.0_20240530/riscv32-esp-elf-13.2.0_20240530-x86_64-linux-gnu.tar.xz
+          echo "f69a491d2f42f63e119f9077da995f7743ea8e1bf6944166a42a312cf60728a8  /tmp/riscv-gcc.tar.xz" | sha256sum -c -  # pragma: allow-secret -- public riscv32-esp-elf SHA-256
           mkdir -p "$HOME/.local"
           tar -xJf /tmp/riscv-gcc.tar.xz -C "$HOME/.local"
           echo "$HOME/.local/riscv32-esp-elf/bin" >> "$GITHUB_PATH"
       - name: Install ldproxy (esp-idf linker shim)
-        run: cargo install ldproxy
+        run: cargo install ldproxy --version 0.3.5 --locked
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: firmware
@@ -433,6 +433,7 @@ jobs:
           set -eu
           curl -fL -o /tmp/lx106.tar.gz \
             https://dl.espressif.com/dl/xtensa-lx106-elf-gcc8_4_0-esp-2020r3-linux-amd64.tar.gz
+          echo "0a1804b5e2231c6db8b72af6bc2a0f9a5b6994cfba29956d412651109f13fe7e  /tmp/lx106.tar.gz" | sha256sum -c -  # pragma: allow-secret -- public xtensa-lx106-elf SHA-256
           mkdir -p "$HOME/.local"
           tar -xzf /tmp/lx106.tar.gz -C "$HOME/.local"
           echo "$HOME/.local/xtensa-lx106-elf/bin" >> "$GITHUB_PATH"

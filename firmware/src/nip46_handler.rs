@@ -1957,7 +1957,6 @@ fn dispatch_inner(
                     Some(slot) => {
                         let slot_index = slot.slot_index;
                         let slot_label = slot.label.clone();
-                        let was_signing = slot.signing_approved;
                         // The authority that matters for a rebind (DS-H2): can
                         // this slot sign RIGHT NOW. A stored signing grant whose
                         // method ceiling no longer lists sign_event is not
@@ -1967,12 +1966,12 @@ fn dispatch_inner(
                         // Classify against the pre-mutation state: this is what
                         // decides how the client's key is treated below.
                         let class = classify_connect_pubkey(slot, &client_hex);
-                        // #75: the bind must be durable before it is
-                        // acknowledged. Snapshot the prior authority so a
-                        // failed write can be undone rather than leaving the
-                        // client holding a pairing the board has no key for.
-                        let bind_snapshot = policy_engine.snapshot_slot_state(master_slot);
-                        let mut bind_mutated = false;
+                        // #75: mutations must be durable before acknowledgement.
+                        // Capture the rollback snapshot fallibly only when a
+                        // branch is actually going to mutate slot state (after
+                        // any physical hold), avoiding an OOM clone on `Current`.
+                        let mut bind_snapshot = None;
+                        let mut flash_non_signing_rebind = false;
 
                         match class {
                             ConnectPubkeyClass::Current => {
@@ -1984,6 +1983,9 @@ fn dispatch_inner(
                                 );
                             }
                             ConnectPubkeyClass::Known => {
+                                let Some(snap) = policy_engine.try_snapshot_slot_state(master_slot) else {
+                                    return build_error_json(&request.id, -4, "device low on memory; retry shortly");
+                                };
                                 // Retained client of this pairing: silent rebind
                                 // back to it. `assign_pubkey_to_slot` preserves
                                 // unique-slot ownership and the current-key
@@ -2001,9 +2003,12 @@ fn dispatch_inner(
                                     slot_index,
                                     slot_label
                                 );
-                                bind_mutated = true;
+                                bind_snapshot = Some(snap);
                             }
                             ConnectPubkeyClass::FirstUse => {
+                                let Some(snap) = policy_engine.try_snapshot_slot_state(master_slot) else {
+                                    return build_error_json(&request.id, -4, "device low on memory; retry shortly");
+                                };
                                 // First-ever binding of the slot. Preserve the
                                 // historic semantics even when sign_event is
                                 // already in the ceiling: the holder supplied
@@ -2049,7 +2054,7 @@ fn dispatch_inner(
                                     slot_label,
                                     &client_hex[..16.min(client_hex.len())]
                                 );
-                                bind_mutated = true;
+                                bind_snapshot = Some(snap);
                             }
                             ConnectPubkeyClass::Unknown => {
                                 // New ephemeral key, or an evicted/revoked one,
@@ -2087,16 +2092,10 @@ fn dispatch_inner(
                                         }
                                         Hold::Approved => {}
                                     }
-                                } else if was_signing {
-                                    // Signing grant stored but not currently in
-                                    // the method ceiling: keep the historic OLED
-                                    // flash for the swap.
-                                    crate::oled::show_auto_approved(
-                                        display,
-                                        &slot_label,
-                                        "reconnected",
-                                    );
                                 }
+                                let Some(snap) = policy_engine.try_snapshot_slot_state(master_slot) else {
+                                    return build_error_json(&request.id, -4, "device low on memory; retry shortly");
+                                };
                                 // The hold approves this new client for the served identity;
                                 // existing clients retain their own consent.
                                 if !policy_engine.assign_pubkey_to_slot(
@@ -2112,9 +2111,11 @@ fn dispatch_inner(
                                     {
                                         policy_engine.record_identity(master_slot, Err(slot_index), &served);
                                     }
+                                } else {
+                                    flash_non_signing_rebind = true;
                                 }
                                 log::info!("Slot {} ({}) pubkey swapped", slot_index, slot_label);
-                                bind_mutated = true;
+                                bind_snapshot = Some(snap);
                             }
                         }
 
@@ -2122,14 +2123,21 @@ fn dispatch_inner(
                         // full NVS let `connect` report success while the slot
                         // kept no key, so the client believed it was paired and
                         // every later request failed as an unknown client.
-                        if bind_mutated {
+                        if let Some(snap) = bind_snapshot {
                             if let Err(reason) = persist_bind_or_rollback(
                                 policy_engine,
                                 nvs,
                                 master_slot,
-                                bind_snapshot,
+                                snap,
                             ) {
                                 return build_error_json(&request.id, -4, &reason);
+                            }
+                            if flash_non_signing_rebind {
+                                crate::oled::show_auto_approved(
+                                    display,
+                                    &slot_label,
+                                    "reconnected",
+                                );
                             }
                         }
 

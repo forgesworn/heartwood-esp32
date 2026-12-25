@@ -45,7 +45,11 @@ pub struct Hasher {
 
 impl Hasher {
     pub const fn new() -> Self {
-        Self { state: !0 }
+        Self::new_with_initial(0)
+    }
+
+    pub const fn new_with_initial(init: u32) -> Self {
+        Self { state: !init }
     }
 
     pub fn update(&mut self, bytes: &[u8]) {
@@ -142,5 +146,17 @@ mod tests {
         h.update(&data[20..]);
         assert_eq!(h.finalize(), ours(&[&data]));
         assert_eq!(fork.finalize(), ours(&[&data[..20]]));
+    }
+
+    #[test]
+    fn matches_crc32fast_with_initial() {
+        let data = bytes(128, 0x5A17_C0DE);
+        for init in [0u32, 0xffff_ffff, 0x1234_5678] {
+            let mut ours = Hasher::new_with_initial(init);
+            ours.update(&data);
+            let mut reference = crc32fast::Hasher::new_with_initial(init);
+            reference.update(&data);
+            assert_eq!(ours.finalize(), reference.finalize(), "init {init:#x}");
+        }
     }
 }

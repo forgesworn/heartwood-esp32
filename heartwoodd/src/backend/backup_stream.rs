@@ -345,9 +345,9 @@ pub(crate) fn import_refusal_words(code: u8) -> String {
 }
 
 /// How long the identity list read after a restore waits. A timeout
-/// disables the serial session until heartwoodd restarts, so this read,
-/// which the restore does not need, is given far longer than the board
-/// takes (it answers PROVISION_LIST at once once 0x53 is out).
+/// loses the serial session, which then has to be opened again, so this
+/// read, which the restore does not need, is given far longer than the
+/// board takes (it answers PROVISION_LIST at once once 0x53 is out).
 const LIST_SECS: u64 = 30;
 
 /// Every signing pubkey PROVISION_LIST names (masters and personas), for

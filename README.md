@@ -419,12 +419,13 @@ Secrets are read from the environment, not argv, so they stay out of
 
 **The boot PIN.** The signer erases itself on the fifth wrong PIN, and it counts
 them through restarts. So `heartwoodd` notes each try in `<data-dir>/pin-refused`
-before it sends the PIN. It does not send a PIN that was refused again: it logs
-why, and runs on with the signer locked. A PIN that gets no answer goes out at
-most twice.
+before it sends the PIN. A PIN that was refused, or that got no answer twice, is
+not sent again: `heartwoodd` logs why, and runs on with the signer locked.
+Unlocking the signer with a phone does not change that, because the signer keeps
+its count when you do.
 
-- To correct a wrong PIN, change `HEARTWOOD_PIN` and restart. If you changed the
-  signer's PIN to match instead, delete `pin-refused` first.
+- To correct a wrong PIN, change `HEARTWOOD_PIN` and restart. If the PIN was right
+  all along, or you changed the signer's PIN to match, delete `pin-refused` first.
 - `heartwoodd` must be able to write to `--data-dir`, or it does not send the PIN
   at all. The folder must also outlast a restart. In a container, that means a
   volume: without the note, every start can use another try.

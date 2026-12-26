@@ -705,63 +705,18 @@ fn truncate_with_ellipsis(value: &str, max_chars: usize) -> String {
     }
 }
 
-const STRUCTURED_PREVIEW_MAX_BYTES: usize = 2_048;
-
-/// The strings app-data JSON may label itself with. Everything else in it is
-/// skipped where it lies: a client chooses the content, and 2 KB of small maps
-/// is over 80 KB as a tree.
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct ContentLabels {
-    description: Option<TextOnly>,
-    desription: Option<TextOnly>,
-    subkey: Option<TextOnly>,
-    title: Option<TextOnly>,
-    name: Option<TextOnly>,
-    display_name: Option<TextOnly>,
+fn json_string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
 }
 
-/// A JSON value, kept only if it is a string.
-struct TextOnly(Option<String>);
+pub(crate) const STRUCTURED_PREVIEW_MAX_BYTES: usize = 2_048;
 
-impl<'de> Deserialize<'de> for TextOnly {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use serde::de::{Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
-
-        struct Text;
-        impl<'de> Visitor<'de> for Text {
-            type Value = TextOnly;
-
-            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                f.write_str("any JSON value")
-            }
-            fn visit_str<E: Error>(self, text: &str) -> Result<TextOnly, E> {
-                Ok(TextOnly(Some(text.to_string())))
-            }
-            fn visit_bool<E: Error>(self, _: bool) -> Result<TextOnly, E> {
-                Ok(TextOnly(None))
-            }
-            fn visit_i64<E: Error>(self, _: i64) -> Result<TextOnly, E> {
-                Ok(TextOnly(None))
-            }
-            fn visit_u64<E: Error>(self, _: u64) -> Result<TextOnly, E> {
-                Ok(TextOnly(None))
-            }
-            fn visit_f64<E: Error>(self, _: f64) -> Result<TextOnly, E> {
-                Ok(TextOnly(None))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<TextOnly, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(TextOnly(None))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<TextOnly, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(TextOnly(None))
-            }
-        }
-        deserializer.deserialize_any(Text)
-    }
-}
+/// Most heap a content preview may take to look for a label.
+pub(crate) const PREVIEW_TREE_MAX: usize = 4_096;
 
 fn content_display_preview(content: &str, max_chars: usize) -> String {
     let trimmed = content.trim();
@@ -769,27 +724,35 @@ fn content_display_preview(content: &str, max_chars: usize) -> String {
         return String::new();
     }
 
-    // Large sign_event bodies (documents and terminal art) only need a short
-    // OLED preview, so never materialise their whole body here. Small
-    // app-data JSON still gets the richer label extraction below.
-    let labels = if trimmed.starts_with('{') && trimmed.len() <= STRUCTURED_PREVIEW_MAX_BYTES {
-        serde_json::from_str::<ContentLabels>(trimmed).unwrap_or_default()
+    // Parsing JSON into Value can allocate a second copy of every string in
+    // the content. Large sign_event bodies (documents and terminal art) only
+    // need a short OLED preview, so never materialise their whole body here.
+    // Small app-data JSON still gets the richer label extraction below, if it
+    // is small as a tree too: 2 KB of tiny maps is over 80 KB of one.
+    let value = if trimmed.starts_with('{')
+        && trimmed.len() <= STRUCTURED_PREVIEW_MAX_BYTES
+        && crate::request_cost::tree_cost(trimmed).is_some_and(|cost| cost.peak <= PREVIEW_TREE_MAX)
+    {
+        serde_json::from_str::<Value>(trimmed).ok()
     } else {
-        ContentLabels::default()
+        None
     };
-    fn text(label: &Option<TextOnly>) -> Option<&str> {
-        label.as_ref()?.0.as_deref().map(str::trim).filter(|s| !s.is_empty())
-    }
 
-    if let Some(description) = text(&labels.description).or_else(|| text(&labels.desription)) {
-        return truncate_with_ellipsis(description, max_chars);
-    }
-    if let Some(subkey) = text(&labels.subkey) {
-        return truncate_with_ellipsis(&format!("subkey: {subkey}"), max_chars);
-    }
-    for label in [&labels.title, &labels.name, &labels.display_name] {
-        if let Some(label) = text(label) {
-            return truncate_with_ellipsis(label, max_chars);
+    if let Some(value) = value {
+        if let Some(description) = json_string_field(&value, "description")
+            .or_else(|| json_string_field(&value, "desription"))
+        {
+            return truncate_with_ellipsis(description, max_chars);
+        }
+
+        if let Some(subkey) = json_string_field(&value, "subkey") {
+            return truncate_with_ellipsis(&format!("subkey: {subkey}"), max_chars);
+        }
+
+        for key in ["title", "name", "display_name"] {
+            if let Some(label) = json_string_field(&value, key) {
+                return truncate_with_ellipsis(label, max_chars);
+            }
         }
     }
 
@@ -1276,10 +1239,15 @@ pub fn scan_method(json: &str) -> Option<&str> {
 /// envelope's own unique `id` counts, in any key order and with any legal
 /// whitespace: an event sent as an object can carry an `id` of its own ahead
 /// of the request's. `None` when it is absent, repeated, escaped, not a
-/// string, or longer than [`MAX_RECOVERED_ID_LEN`].
+/// string, or longer than [`MAX_REFUSAL_ID_LEN`].
 pub fn scan_request_id(json: &str) -> Option<&str> {
-    scan_envelope_string(json, "id").filter(|id| id.len() <= MAX_RECOVERED_ID_LEN)
+    scan_envelope_string(json, "id").filter(|id| id.len() <= MAX_REFUSAL_ID_LEN)
 }
+
+/// Longest id a refusal repeats. Clients use 64 characters and fewer, but a
+/// longer one has always been answered here; this only keeps a request from
+/// choosing the size of its own refusal.
+pub const MAX_REFUSAL_ID_LEN: usize = 256;
 
 /// The plainly spelt string value of the envelope's unique `key`.
 fn scan_envelope_string<'a>(json: &'a str, key: &str) -> Option<&'a str> {
@@ -1327,15 +1295,21 @@ fn scan_envelope_string<'a>(json: &'a str, key: &str) -> Option<&'a str> {
 /// `scan_envelope_key`); anything nested, escaped, or duplicated returns
 /// false, which is the conservative answer: it selects the tighter budget.
 pub fn params_first_is_object(json: &str) -> bool {
+    params_first_char(json) == Some('{')
+}
+
+/// The first character of `params[0]`, or `None` when it cannot be found for
+/// certain.
+pub(crate) fn params_first_char(json: &str) -> Option<char> {
     let after_colon = match scan_envelope_key(json, "params") {
         KeyScan::Unique(at) => at,
-        KeyScan::Absent | KeyScan::Ambiguous => return false,
+        KeyScan::Absent | KeyScan::Ambiguous => return None,
     };
     let mut chars = json[after_colon..].chars().skip_while(|c| c.is_whitespace());
     if chars.next() != Some('[') {
-        return false;
+        return None;
     }
-    chars.find(|c| !c.is_whitespace()) == Some('{')
+    chars.find(|c| !c.is_whitespace())
 }
 
 /// Extract an `UnsignedEvent` from NIP-46 `sign_event` params.
@@ -1416,10 +1390,10 @@ pub fn response_error(response_json: &str) -> Option<String> {
     #[derive(Deserialize)]
     struct ErrorOnly {
         #[serde(default)]
-        error: Option<TextOnly>,
+        error: Option<Value>,
     }
 
-    serde_json::from_str::<ErrorOnly>(response_json).ok()?.error?.0
+    Some(serde_json::from_str::<ErrorOnly>(response_json).ok()?.error?.as_str()?.to_string())
 }
 
 /// Whether a finished reply is a result: readable JSON with no `error` in it,
@@ -2228,10 +2202,13 @@ mod tests {
     }
 
     #[test]
-    fn a_label_is_found_among_values_of_every_kind() {
-        let content = r#"{"description":["x"],"n":[1,-2,3.5,true,null],"title":{"a":"b"},"subkey":9,"name":" Shelf "}"#;
+    fn a_preview_looks_for_a_label_only_in_a_small_tree() {
+        let content = r#"{"description":["x"],"title":{"a":"b"},"name":" Shelf "}"#;
         assert_eq!(content_display_preview(content, 80), "Shelf");
-        assert_eq!(content_display_preview(r#"["title"]"#, 80), r#"["title"]"#);
+        let maps = vec![r#"{"a":1}"#; 200].join(",");
+        let content_of_maps = format!(r#"{{"name":"Shelf","a":[{maps}]}}"#);
+        assert!(content_of_maps.len() < STRUCTURED_PREVIEW_MAX_BYTES);
+        assert_eq!(content_display_preview(&content_of_maps, 12), r#"{"name":"She..."#);
         for event in [
             serde_json::json!({"kind": 1, "tags": [], "content": content}),
             Value::String(format!(r#"{{"created_at":1,"kind":1,"tags":[],"content":{}}}"#, Value::from(content))),

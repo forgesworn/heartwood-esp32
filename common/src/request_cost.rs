@@ -40,11 +40,6 @@ pub const BLOCK_MARGIN: usize = 1_024;
 /// must still answer its operator, and refusing costs about as much.
 pub const ALWAYS_FITS: usize = 4_096;
 
-/// What closing the second configured relay session can be expected to give
-/// back, at most. Measured at about 21 KB on a V4; the firmware's own comment
-/// allows 40 to 50 KB. Used only to decide whether closing it could help.
-pub const SECOND_SESSION_HEAP: usize = 50_000;
-
 /// The refusal for a request over its byte ceiling.
 pub const TOO_LARGE_ERROR: &str = "request is too large for this signer";
 
@@ -96,16 +91,6 @@ pub struct Heap {
     pub largest: usize,
 }
 
-/// What to do about work of a known cost.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Room {
-    Fits,
-    /// It does not fit, but might once the redundant relay session is closed.
-    /// Close it and look again.
-    CloseSecondary,
-    Refuse,
-}
-
 impl Heap {
     /// Whether work of this cost can go ahead with [`WORKING_MARGIN`] to
     /// spare.
@@ -113,23 +98,6 @@ impl Heap {
         cost.peak <= ALWAYS_FITS
             || (self.free >= cost.peak.saturating_add(WORKING_MARGIN)
                 && self.largest >= cost.largest.saturating_add(BLOCK_MARGIN))
-    }
-
-    /// [`Heap::fits`], or whether giving up the second relay session is worth
-    /// trying first. It is not when even that could not free enough: anyone
-    /// can send this board a huge event, and it must not cost a session for
-    /// nothing.
-    pub fn room_for(&self, cost: Cost, has_secondary: bool) -> Room {
-        if self.fits(cost) {
-            Room::Fits
-        } else if has_secondary
-            && self.free.saturating_add(SECOND_SESSION_HEAP)
-                >= cost.peak.saturating_add(WORKING_MARGIN)
-        {
-            Room::CloseSecondary
-        } else {
-            Room::Refuse
-        }
     }
 }
 
@@ -148,6 +116,15 @@ impl Refusal {
             Self::TooLarge => TOO_LARGE_ERROR,
             Self::LowMemory => LOW_MEMORY_ERROR,
         }
+    }
+
+    /// Whether the cable NACKs this instead of answering on the request's id.
+    /// While the relay loop runs, a cable request is the bridge's copy of one
+    /// the board also hears on the relay. The byte ceiling refuses both, but
+    /// memory may allow the other copy, and an answer here would be published
+    /// against it.
+    pub fn cable_nacks(self, relay_loop: bool) -> bool {
+        relay_loop && self == Self::LowMemory
     }
 }
 
@@ -307,6 +284,13 @@ impl Document {
     /// event's are. Objects cost nothing: their fields are the struct's.
     fn as_typed(&self) -> Parsed {
         self.parsed(0, &self.typed)
+    }
+
+    /// Looking for a label in an event's content. Only an object has one, and
+    /// its keys are quoted, so the content of an event with nothing escaped in
+    /// it is never parsed.
+    fn preview(&self) -> Cost {
+        Cost::block(if self.longest_escaped > 0 { nip46::PREVIEW_TREE_MAX } else { 0 })
     }
 
     /// The reply that carries this event back whole, as a JSON string inside
@@ -573,55 +557,148 @@ pub fn request_cost(json: &str) -> Cost {
 
 /// [`request_cost`] with the type sizes of another target.
 pub fn request_cost_on(json: &str, layout: &Layout) -> Cost {
+    cost_from(json, layout, |envelope| envelope.as_tree(layout))
+}
+
+/// What is left of [`request_cost`] once the request has been parsed, above
+/// the parsed request. For one that waits for a verdict and is carried out on
+/// whatever heap there is by then.
+pub fn completion_cost(json: &str) -> Cost {
+    cost_from(json, &Layout::NATIVE, |_| Parsed { cost: Cost::default(), held: 0 })
+}
+
+fn cost_from(json: &str, layout: &Layout, tree: impl Fn(&Document) -> Parsed) -> Cost {
     // Too deep: `parse_request` refuses it before allocating.
     let Some(envelope) = scan(json.as_bytes(), layout) else {
         return SMALL_PARTS;
     };
-    let tree = envelope.as_tree(layout);
-    let payload = Cost::block(envelope.longest);
-    let work = match nip46::scan_method(json) {
-        // The payload is an opaque string, decoded into a shorter one.
-        Some("nip44_decrypt" | "nip04_decrypt") => tree.then(payload),
-        // Padded beside its ciphertext, or the ciphertext beside the reply.
-        Some("nip44_encrypt" | "nip04_encrypt") => {
-            tree.then(payload.beside(Cost::block(envelope.longest.saturating_mul(2))))
-        }
-        Some("sign_event") => sign_cost(json, layout, &envelope, false),
-        Some(SIGN_EVENT_COMPACT_METHOD) => sign_cost(json, layout, &envelope, true),
-        // Another method may copy an object param, or parse a string one into
-        // a tree of its own (a connect's metadata). A method that cannot be
-        // read for certain may be any of these.
-        _ => {
-            let string = costliest_string(json, layout, |doc| doc.as_tree(layout).cost);
-            tree.then(tree.cost.max(string)).max(sign_cost(json, layout, &envelope, false))
-        }
+    let tree = tree(&envelope);
+    let method = nip46::scan_method(json);
+    let work = match method {
+        Some("sign_event") => sign_cost(json, layout, &envelope, tree, false),
+        Some(SIGN_EVENT_COMPACT_METHOD) => sign_cost(json, layout, &envelope, tree, true),
+        Some(method) => match crypto_cost(method, envelope.longest) {
+            Some(crypto) => tree.then(crypto),
+            None => tree.then(params_cost(json, layout, &envelope)),
+        },
+        // It may be any of these.
+        None => ["nip44_encrypt", "nip44_decrypt", "nip04_encrypt", "nip04_decrypt"]
+            .into_iter()
+            .filter_map(|method| crypto_cost(method, envelope.longest))
+            .fold(params_cost(json, layout, &envelope), Cost::max)
+            .max(tree.then(Cost::default()))
+            .max(tree.then(params_cost(json, layout, &envelope)))
+            .max(sign_cost(json, layout, &envelope, tree, false)),
     };
     work.beside(SMALL_PARTS)
 }
 
+/// Another method may copy an object param, or parse a string one into a tree
+/// of its own (a connect's metadata).
+fn params_cost(json: &str, layout: &Layout, envelope: &Document) -> Cost {
+    let string = costliest_string(json, layout, |doc| doc.as_tree(layout).cost);
+    envelope.as_tree(layout).cost.max(string)
+}
+
+/// What an encrypt or decrypt method allocates for `len` bytes of payload, to
+/// a built reply. `None` for any other method.
+///
+/// A decrypted text that JSON has to escape makes a longer reply than this:
+/// that is only known once it is decrypted, and is checked again then.
+pub fn crypto_cost(method: &str, len: usize) -> Option<Cost> {
+    // The reply is the result with an id and a little JSON round it.
+    let reply = |result: usize| Cost::block(result.saturating_add(512));
+    let encrypt = |padded: usize, sealed: usize| {
+        Cost::block(padded).max(reply(sealed)).beside(Cost::block(sealed))
+    };
+    Some(match method {
+        // The length and padding, and the version, nonce and MAC.
+        "nip44_encrypt" => {
+            let (padded, sealed) = nip44_lens(len).unwrap_or_default();
+            encrypt(padded, sealed)
+        }
+        "nip04_encrypt" => encrypt(len.saturating_add(16), nip04_encoded_len(len)),
+        // Decoded, and turned into the plaintext in place.
+        "nip44_decrypt" | "nip04_decrypt" => {
+            let decoded = decrypt_cost(len);
+            decoded.beside(reply(decoded.largest))
+        }
+        _ => return None,
+    })
+}
+
+/// The buffer NIP-44 encrypts `len` bytes in, and the length of its base64.
+/// `None` for a length it cannot carry.
+#[cfg(feature = "nip44")]
+fn nip44_lens(len: usize) -> Option<(usize, usize)> {
+    Some((crate::nip44::owned_capacity(len)?, crate::nip44::encoded_len(len)?))
+}
+
+/// A bound on the same, for the host tools built without `nip44`: padding
+/// adds a quarter at most.
+#[cfg(not(feature = "nip44"))]
+fn nip44_lens(len: usize) -> Option<(usize, usize)> {
+    let padded = len.saturating_add(len / 4).saturating_add(99);
+    (1..=65_535).contains(&len).then(|| (padded, padded.div_ceil(3).saturating_mul(4)))
+}
+
+/// Length of a NIP-04 message: whole blocks of 16, always with padding, in
+/// base64, then `?iv=` and the IV. `nip04` itself may not be built.
+fn nip04_encoded_len(len: usize) -> usize {
+    let padded = (len / 16).saturating_add(1).saturating_mul(16);
+    padded.div_ceil(3).saturating_mul(4).saturating_add(28)
+}
+
+/// What sealing a finished reply of `len` bytes with `nip44::encrypt_owned`
+/// allocates, above the reply. The reply's buffer grows to hold the padded
+/// text, both copies held while it moves, and the base64 is written beside
+/// it. `None` for a length NIP-44 cannot carry.
+pub fn seal_cost(len: usize) -> Option<Cost> {
+    let (grown, sealed) = nip44_lens(len)?;
+    Some(Cost {
+        peak: block(grown).max(block(grown).saturating_sub(len).saturating_add(block(sealed))),
+        largest: grown.max(sealed),
+    })
+}
+
+/// What parsing `json` into a `Value` allocates. `None` when it nests too
+/// deep to be worth it.
+pub(crate) fn tree_cost(json: &str) -> Option<Cost> {
+    scan(json.as_bytes(), &Layout::NATIVE).map(|doc| doc.as_tree(&Layout::NATIVE).cost)
+}
+
 /// A `sign_event`: the envelope's tree, then the event built out of it, then
 /// the reply.
-fn sign_cost(json: &str, layout: &Layout, envelope: &Document, compact: bool) -> Cost {
-    let tree = envelope.as_tree(layout);
-    // Parsed beside whatever is held, then replied to once that has gone.
+fn sign_cost(json: &str, layout: &Layout, envelope: &Document, tree: Parsed, compact: bool) -> Cost {
+    // Parsed beside whatever is held, then previewed and replied to once that
+    // has gone.
     let signed = |doc: &Document| {
         let reply = if compact { 0 } else { doc.full_reply() };
-        doc.as_typed().then(Cost::block(reply))
+        doc.as_typed().then(doc.preview().max(Cost::block(reply)))
     };
-    // As an object, the strings move from the tree to the event, so only the
-    // new tag arrays are extra. A login event's tags are copied as well.
-    let tags = Cost::block(envelope.longest_array.saturating_mul(layout.string));
-    let mut worst = tree.then(tags.beside(tags)).max(signed(envelope));
-    if envelope.login {
-        worst = worst.max(tree.then(envelope.as_typed().cost));
+    let as_object = || {
+        // The strings move from the tree to the event, so only the new tag
+        // arrays are extra. A login event's tags are copied as well.
+        let tags = Cost::block(envelope.longest_array.saturating_mul(layout.string));
+        let copied = if envelope.login { envelope.as_typed().cost } else { Cost::default() };
+        tree.then(tags.beside(tags).max(envelope.preview()).max(copied)).max(signed(envelope))
+    };
+    let as_string = || {
+        // The event is parsed a second time out of the tree's copy. A small
+        // one is previewed out of a copy of its own as well.
+        costliest_string(json, layout, |doc| {
+            let event = doc.as_typed();
+            let small = doc.len <= nip46::STRUCTURED_PREVIEW_MAX_BYTES;
+            let parsed = if small { event.then(doc.preview()) } else { event.cost };
+            tree.then(parsed).max(signed(doc))
+        })
+        .max(tree.cost)
+    };
+    match nip46::params_first_char(json) {
+        Some('{') => as_object(),
+        Some('"') => as_string(),
+        _ => as_object().max(as_string()),
     }
-    if nip46::params_first_is_object(json) {
-        return worst;
-    }
-    // As a string, the event is parsed a second time out of the tree's copy.
-    worst.max(costliest_string(json, layout, |doc| {
-        tree.then(doc.as_typed().cost).max(signed(doc))
-    }))
 }
 
 /// What deserialising a relay's `["EVENT", sub, event]` message allocates,
@@ -637,6 +714,32 @@ pub fn relay_event_cost(raw: &[u8]) -> Option<Cost> {
 /// [`relay_event_cost`] with the type sizes of another target.
 pub fn relay_event_cost_on(raw: &[u8], layout: &Layout) -> Option<Cost> {
     scan(raw, layout).map(|doc| doc.as_typed().cost)
+}
+
+/// [`relay_event_cost`] for an event on its own, as one is found inside
+/// another that has been decrypted.
+pub fn event_cost(json: &str) -> Option<Cost> {
+    relay_event_cost(json.as_bytes())
+}
+
+/// What a relay's other messages (`OK`, `NOTICE`, `CLOSED`, `AUTH`) cost to
+/// read, each parsed into a `Value` and at most two strings copied out of it.
+/// `None` when one nests too deep to be any of them.
+pub fn relay_message_cost(raw: &[u8]) -> Option<Cost> {
+    let doc = scan(raw, &Layout::NATIVE)?;
+    Some(doc.as_tree(&Layout::NATIVE).then(Cost::block(doc.longest).beside(Cost::block(doc.longest))))
+}
+
+/// Heap an event holds for as long as it is kept.
+pub fn held_by_event(event: &nip46::UnsignedEvent) -> usize {
+    let tag = |tag: &alloc::vec::Vec<String>| {
+        let elements = tag.iter().map(|element| block(element.capacity())).sum::<usize>();
+        block(tag.capacity() * size_of::<String>()) + elements
+    };
+    block(event.pubkey.capacity())
+        + block(event.content.capacity())
+        + block(event.tags.capacity() * size_of::<alloc::vec::Vec<String>>())
+        + event.tags.iter().map(tag).sum::<usize>()
 }
 
 #[cfg(test)]
@@ -699,19 +802,29 @@ mod tests {
     }
 
     #[test]
-    fn the_secondary_is_given_up_only_when_that_could_be_enough() {
-        let cost = Cost::block(60_000);
-        let need = cost.peak + WORKING_MARGIN;
-        let heap = |free| Heap { free, largest: free };
-        assert_eq!(heap(need).room_for(cost, true), Room::Fits);
-        assert_eq!(heap(need - 1).room_for(cost, true), Room::CloseSecondary);
-        assert_eq!(heap(need - 1).room_for(cost, false), Room::Refuse);
-        assert_eq!(heap(need - SECOND_SESSION_HEAP).room_for(cost, true), Room::CloseSecondary);
-        assert_eq!(heap(need - SECOND_SESSION_HEAP - 1).room_for(cost, true), Room::Refuse);
-        // Enough in total, but no block for it: closing a session may join
-        // some up.
-        let split = Heap { free: 200_000, largest: 40_000 };
-        assert_eq!(split.room_for(cost, true), Room::CloseSecondary);
+    fn a_low_memory_refusal_is_nacked_beside_the_relay() {
+        assert!(Refusal::LowMemory.cable_nacks(true));
+        assert!(!Refusal::LowMemory.cable_nacks(false));
+        assert!(!Refusal::TooLarge.cable_nacks(true));
+        assert!(!Refusal::TooLarge.cable_nacks(false));
+    }
+
+    #[test]
+    fn a_refusal_answers_a_long_id_up_to_a_cap() {
+        for (len, answered) in [(64, true), (72, true), (256, true), (257, false)] {
+            let id = "x".repeat(len);
+            let reply = refusal_response(&format!(r#"{{"id":"{id}"}}"#), Refusal::TooLarge);
+            assert_eq!(reply.is_some_and(|reply| reply.contains(&id)), answered, "{len}");
+        }
+    }
+
+    #[test]
+    fn what_is_left_after_parsing_is_less_than_the_whole() {
+        for method in ["sign_event", SIGN_EVENT_COMPACT_METHOD, "nip44_encrypt", "nip04_decrypt"] {
+            let json = tagged(method, 100);
+            let (whole, left) = (request_cost(&json), completion_cost(&json));
+            assert!(left.peak < whole.peak && left.peak > SMALL_PARTS.peak, "{method}: {left:?} of {whole:?}");
+        }
     }
 
     #[test]

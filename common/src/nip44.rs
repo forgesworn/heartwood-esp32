@@ -191,7 +191,8 @@ fn pad_owned(plaintext: String) -> Result<Vec<u8>, &'static str> {
 
     let total_len = 2 + calc_padded_len(msg_len);
     let mut buf = plaintext.into_bytes();
-    buf.reserve(total_len.saturating_add(65).saturating_sub(msg_len));
+    // Exact: `reserve` would double a reply that is already large.
+    buf.reserve_exact(total_len.saturating_add(65).saturating_sub(msg_len));
     buf.resize(total_len, 0);
     buf.copy_within(0..msg_len, 2);
     buf[0] = ((msg_len >> 8) & 0xff) as u8;

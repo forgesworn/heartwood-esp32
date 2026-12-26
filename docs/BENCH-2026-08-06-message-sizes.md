@@ -346,10 +346,18 @@ first two held until the request had been answered.
 
 The byte ceilings are unchanged. Beside them, `common::request_cost` now works
 out what a request will cost before anything parses it, and the live heap has
-to hold that plus 16 KB. If it does not, the redundant secondary relay session
-is closed when that could be enough; otherwise the client is told `request is
-too large for this signer's free memory` on its own request id. A message the
-heap cannot even decrypt is dropped, because its id is inside it.
+to hold that plus 16 KB. If it does not, the client is told `request is too
+large for this signer's free memory` on its own request id. A message the heap
+cannot even decrypt is dropped, because its id is inside it. A request that
+waited for a guardian is asked about again when the verdict comes, and an
+encrypt or decrypt again when it is approved. Over the cable, while the relay
+loop runs, a low-memory refusal is a NACK: the bridge would publish an answer,
+and the board may be answering the same request on the relay.
+
+`nip04_encrypt` and `nip04_decrypt` have an estimate of their own and write
+into exact buffers: 12,000 bytes encrypts in 44 KB to a built reply. Sealing a
+reply grows its buffer once, to the length NIP-44 needs, where it used to
+double: a 13,188 B reply needs a 19,204 B block.
 
 So the largest event of `["x", <64 hex>]` tags depends on the heap. Worked out
 from the estimate with the ESP32's type sizes, NOT measured on a board (`free`

@@ -229,9 +229,10 @@ pub fn handle_encrypted_request(
             plaintext_json.len(),
         );
         // Answered on the request's own id, as an unreadable request is
-        // below, and NACKed where that one is.
+        // below, and NACKed where that one is. Beside the relay loop a
+        // low-memory one is NACKed too (`Refusal::cable_nacks`).
         match request_cost::refusal_response(&plaintext_json, refusal) {
-            Some(response) if !bundle_only => {
+            Some(response) if !bundle_only && !refusal.cable_nacks(relay_loop) => {
                 drop(plaintext_json);
                 send_encrypted_reply(
                     usb,
@@ -328,6 +329,10 @@ pub fn handle_encrypted_request(
         }
     }
 
+    // Running out of memory later on is no more an answer to publish than it
+    // was at admission.
+    let nack_low_memory = request_cost::Refusal::LowMemory.cable_nacks(relay_loop);
+
     let client_pubkey_hex = hex_encode(&client_pubkey);
     let request_id = request.id.clone();
     let slot_snapshot = {
@@ -345,6 +350,10 @@ pub fn handle_encrypted_request(
             .is_some_and(heartwood_common::owner_pairing::is_owner_pairing);
         if crate::nip46_handler::request_may_mutate_slot_state(&request, tier, owner_pairing) {
             let Some(snap) = policy_engine.try_snapshot_slot_state(owning_slot) else {
+                if nack_low_memory {
+                    protocol::write_frame(usb, FRAME_TYPE_NACK, b"device low on memory; retry shortly");
+                    return;
+                }
                 let err_json = nip46::build_error_response(
                     &request_id,
                     -4,
@@ -437,7 +446,17 @@ pub fn handle_encrypted_request(
     // need several transient buffers a few times its size to re-encrypt and
     // frame — enough to abort the allocator on a fragmented no-PSRAM heap.
     // Substitute a small error rather than crash. See relay::response_transportable.
-    if !crate::relay::response_transportable(response_json.len()) {
+    let transportable = crate::relay::response_transportable(response_json.len());
+    if nack_low_memory
+        && (!transportable
+            || nip46::response_error(&response_json).as_deref() == Some(crate::nip46_handler::REPLY_TOO_LARGE))
+    {
+        log::warn!("No memory to answer {request_id} over the cable; NACK");
+        protocol::write_frame(usb, FRAME_TYPE_NACK, crate::nip46_handler::REPLY_TOO_LARGE.as_bytes());
+        crate::crash_crumb::clear();
+        return;
+    }
+    if !transportable {
         log::warn!(
             "response ({} B) too large for free heap; returning error instead of risking a crash",
             response_json.len()
@@ -527,7 +546,6 @@ fn send_encrypted_reply(
                 usb,
                 FRAME_TYPE_SIGN_ENVELOPE_RESPONSE,
                 &signed,
-                signed.content.len().saturating_add(768),
             ) {
                 Ok(event_len) => {
                     log::info!("Inline envelope: signed {event_len} byte event");

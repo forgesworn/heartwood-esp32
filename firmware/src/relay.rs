@@ -62,7 +62,7 @@ use heartwood_common::home_relay::{HomeAction, HomeReturn, HomeState};
 use heartwood_common::relay_auth::{self, RelayAuth};
 use heartwood_common::relay_cooldown::{self, RelayCooldowns};
 use heartwood_common::relay_pins;
-use heartwood_common::request_cost::{self, Cost, Heap, Room};
+use heartwood_common::request_cost::{self, Cost, Heap};
 use heartwood_common::net_config::{
     apply_remote_net_config_patch, network_activation_source_allowed,
     network_commit_source_allowed, NetConfig, NetworkConfigTransactionParams, NetworkRuntimeError,
@@ -271,25 +271,25 @@ const RELAY_HEALTH_MIN_BLOCK: usize = 16_384;
 const RELAY_HEAP_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// Whether the free heap can safely transport a response of `len` bytes.
 ///
-/// Owned encryption pads and encrypts the plaintext in its own allocation and
-/// base64-encodes it into one output-sized allocation beside it; the
+/// Owned encryption grows the plaintext's own allocation to pad and encrypt it
+/// in, and base64-encodes it into one output-sized allocation beside it; the
 /// WebSocket writer then streams the event through a 512-byte buffer
 /// (`ws_send_framed`) rather than copying it into a whole frame. Require
 /// one contiguous block large enough for the exact NIP-44 output plus envelope
-/// overhead, and enough total free heap for that allocation plus runtime
-/// working room. A genuinely starved or fragmented heap still degrades to a
+/// overhead, and enough total free heap for both (`request_cost::seal_cost`)
+/// plus runtime working room. A genuinely starved or fragmented heap still degrades to a
 /// clean error instead of aborting the allocator.
 pub(crate) fn response_transportable(len: usize) -> bool {
     const ENVELOPE_OVERHEAD: usize = 1_024;
     const WORKING_MARGIN: usize = 16_384;
 
-    let Some(encoded_len) = nip44::encoded_len(len) else {
+    let Some(seal) = request_cost::seal_cost(len) else {
         return false;
     };
-    let largest_need = encoded_len
+    let largest_need = seal.largest
         .saturating_add(ENVELOPE_OVERHEAD)
         .max(16_384);
-    let total_need = encoded_len.saturating_add(WORKING_MARGIN);
+    let total_need = seal.peak.saturating_add(WORKING_MARGIN);
     let heap = heap_now();
     heap.free >= total_need && heap.largest >= largest_need
 }
@@ -304,42 +304,9 @@ pub(crate) fn heap_now() -> Heap {
     }
 }
 
-/// Whether the read buffer may grow to `bytes`, where there is no secondary
-/// session to give up for it.
+/// Whether the read buffer may grow to `bytes`.
 fn frame_fits(bytes: usize) -> bool {
     heap_now().fits(Cost::block(bytes))
-}
-
-/// [`Heap::fits`], after closing the redundant secondary relay session if
-/// that is what it takes. A failed Rust allocation restarts the board, so
-/// this is asked before each large step of an inbound message.
-///
-/// When the message arrived on the secondary itself, that session cannot
-/// close under it: the answer is no, and the main loop closes it once this
-/// step returns, so the client's next try meets a roomier heap on the
-/// primary.
-fn make_room(cost: Cost, on_secondary: bool, ctx: &mut SignCtx, pool: &mut RelayPool) -> bool {
-    let secondary = pool.others.iter().position(|s| s.secondary);
-    match heap_now().room_for(cost, on_secondary || secondary.is_some()) {
-        Room::Fits => true,
-        Room::Refuse => false,
-        Room::CloseSecondary => {
-            ctx.secondary_shed = true;
-            let Some(pos) = secondary else {
-                ctx.shed_secondary = true;
-                return false;
-            };
-            let shed = pool.others.remove(pos);
-            log::warn!(
-                "[relay] a {} B step needs room: closing the secondary on {}",
-                cost.peak,
-                relay_host(&shed.url)
-            );
-            drop(shed);
-            ctx.network_runtime.secondary_index = None;
-            heap_now().fits(cost)
-        }
-    }
 }
 
 /// NVS key the pinned-relay list is persisted under (JSON array).
@@ -435,6 +402,9 @@ struct SignCtx<'a, 'd, 'b> {
     /// from `wrap_seen` after [`LAPSED_WRAP_RETRY`] so the catch-up can
     /// offer it again.
     wrap_lapsed: Vec<(String, Instant)>,
+    /// Wraps there was no memory to open. Never `wrap_retry_when_room`: that
+    /// asks again at once, and one that cannot fit would come straight back.
+    wrap_no_memory: heartwood_common::wrap_ledger::RetryOnce,
     /// The button was down when the card on screen resolved: the rest of
     /// that hold, and its release, belong to the card and must not page the
     /// idle carousel. Cleared the first time the button is seen up.
@@ -449,9 +419,6 @@ struct SignCtx<'a, 'd, 'b> {
     /// secondary: the main loop closes the secondary as that step returns, so
     /// the pin keeps the slot (#92).
     shed_secondary: bool,
-    /// Set by `make_room` when a large message cost the secondary its
-    /// session: the main loop then holds off redialling one.
-    secondary_shed: bool,
     /// Present only while this boot is serving a TRYING network candidate.
     network_trial_id: Option<String>,
     network_trial_deadline: Option<Instant>,
@@ -1593,12 +1560,12 @@ pub fn run_wifi_standalone<'d, 'b>(
             .and_then(|blob| heartwood_common::wrap_ledger::WrapLedger::decode(&blob))
             .unwrap_or_default(),
         wrap_retry_when_room: false,
+        wrap_no_memory: Default::default(),
         wrap_lapsed: Vec::new(),
         button_settle: false,
         catch_up: None,
         dial_cooldown: None,
         shed_secondary: false,
-        secondary_shed: false,
         network_trial_id,
         network_trial_deadline,
         network_restart_at: None,
@@ -2367,10 +2334,8 @@ pub fn run_wifi_standalone<'d, 'b>(
                 Ok(()) if s.secondary && ctx.shed_secondary => {
                     // A pairing arrived through the secondary and dialled the
                     // client's relay into the pool: the slot is the pin's now.
-                    // Or a message on it was too large for the heap
-                    // (`make_room`), and its memory is what the next needs.
                     ctx.shed_secondary = false;
-                    log::info!("[relay] secondary {} closed for its slot or its memory", relay_host(&s.url));
+                    log::info!("[relay] secondary {} closed for a pairing's relay", relay_host(&s.url));
                     ctx.network_runtime.secondary_index = None;
                     secondary_next = Instant::now() + PINNED_BACKOFF_MAX;
                     retune_recv_timeouts(&mut sessions);
@@ -2411,13 +2376,6 @@ pub fn run_wifi_standalone<'d, 'b>(
                     // a new candidate into this position.
                 }
             }
-            // `make_room` gave up the secondary in that step. If it was the
-            // session stepped, it has gone by now, whichever arm took it.
-            if std::mem::take(&mut ctx.secondary_shed) {
-                ctx.shed_secondary = false;
-                secondary_next = Instant::now() + PINNED_BACKOFF_MAX;
-                retune_recv_timeouts(&mut sessions);
-            }
         }
 
         // The persona set changed this pass (derive or removal, over any
@@ -2437,6 +2395,9 @@ pub fn run_wifi_standalone<'d, 'b>(
             && crate::notes::with_locker(|n| n.store.has_room_for_received(true))
         {
             ctx.wrap_retry_when_room = false;
+            ctx.resubscribe_needed = true;
+        }
+        if ctx.wrap_no_memory.due(crate::uptime_s()) {
             ctx.resubscribe_needed = true;
         }
         if ctx
@@ -2887,11 +2848,7 @@ fn session_step(
     // Process at most ONE buffered frame per step, so the outer loop serves
     // USB between frames — same cadence the single-session loop kept (a burst
     // of frames must never starve the cable).
-    let on_secondary = s.secondary;
-    let frame = try_parse(&mut s.rx, &mut s.skip, &mut |bytes| {
-        make_room(Cost::block(bytes), on_secondary, ctx, pool)
-    })?;
-    if let Some(msg) = frame {
+    if let Some(msg) = try_parse(&mut s.rx, &mut s.skip, &mut frame_fits)? {
         match msg {
             WsMsg::Text(p) => handle_relay_msg(s, p, ctx, pool)?,
             WsMsg::Ping(p) => ws_send(&mut s.tls, OP_PONG, &p)?,
@@ -3148,6 +3105,14 @@ fn poll_usb_frame(
                 crate::protocol::write_frame(usb, FRAME_TYPE_NACK, b"approval on screen");
             } else if ctx.policy_engine.bridge_authenticated || ctx.masters.is_empty() {
                 crate::protocol::write_frame(usb, FRAME_TYPE_NACK, &[]);
+            } else if let Some(refusal) = core::str::from_utf8(&frame.payload)
+                .ok()
+                .and_then(|json| crate::nip46_handler::admit(json).err())
+                .filter(|refusal| refusal.cable_nacks(true))
+            {
+                // Not answered: see `Refusal::cable_nacks`.
+                log::warn!("NIP-46 request of {} bytes over the cable: {refusal:?}; NACK", frame.payload.len());
+                crate::protocol::write_frame(usb, FRAME_TYPE_NACK, refusal.message().as_bytes());
             } else {
                 let master_secret = ctx.masters[0].secret;
                 let master_label = ctx.masters[0].label.clone();
@@ -3733,6 +3698,12 @@ fn handle_relay_msg(
             return Ok(());
         }
     };
+    // The other messages are a relay's own, and are short: one that would not
+    // fit is not worth a restart. An event is weighed on its own terms below.
+    if tag != "EVENT" && !request_cost::relay_message_cost(&raw).is_some_and(|cost| heap_now().fits(cost)) {
+        log::warn!("[relay] no memory to read a {} B {}; dropped", raw.len(), snippet(tag.as_bytes(), 12));
+        return Ok(());
+    }
     match tag {
         "EVENT" => {
             set_network_runtime(
@@ -3752,7 +3723,7 @@ fn handle_relay_msg(
             // the heap cannot hold is dropped, and the board stays up. One
             // nested deeper than any event is junk.
             let cost = request_cost::relay_event_cost(&raw);
-            if !cost.is_some_and(|cost| make_room(cost, s.secondary, ctx, pool)) {
+            if !cost.is_some_and(|cost| heap_now().fits(cost)) {
                 log::warn!("[relay] no memory to read a {} B EVENT; dropped", raw.len());
                 return Ok(());
             }
@@ -4011,7 +3982,7 @@ fn process_event(
         // Checked before the event counts as seen, so one dropped here can
         // still be served from its copy on the other relay. The request's id
         // is inside the ciphertext, so there is nothing to answer on.
-        if !make_room(request_cost::decrypt_cost(ev.content.len()), s.secondary, ctx, pool) {
+        if !heap_now().fits(request_cost::decrypt_cost(ev.content.len())) {
             log::warn!("[relay] no memory to decrypt a {} B request; dropped", ev.content.len());
             return Ok(());
         }
@@ -4023,7 +3994,7 @@ fn process_event(
         // the post-request hook, or heartwood_remove_persona) must reach the
         // live `#p` filters without waiting for a reconnect.
         let personas_before = ctx.personas.len();
-        let outcome = handle_nip46_event(&mut s.tls, ev, ctx, &target_pk, s.secondary, pool);
+        let outcome = handle_nip46_event(&mut s.tls, ev, ctx, &target_pk);
         if ctx.personas.len() != personas_before {
             ctx.resubscribe_needed = true;
         }
@@ -4094,6 +4065,9 @@ struct ParkedRequest {
     /// such a request is not parked at all unless its preview can be built
     /// and sent, so the guardian never approves a note movement blind (#160).
     card: Option<(String, String)>,
+    /// What carrying it out takes, above the parsed request held here. The
+    /// heap it was admitted on is long gone by the verdict.
+    completion: Cost,
     parked_at: Instant,
 }
 
@@ -4585,7 +4559,10 @@ fn service_parks(ctx: &mut SignCtx) {
 /// what makes both this dispatch and the child's own retry silent), re-derive
 /// the signing identity, dispatch through the normal handler, publish the
 /// response with the original request's timestamp, and emit the C5 `approved`
-/// record. Returns true when the response was published.
+/// record. Returns true when the request's own response was published, and
+/// false when there was no memory for it: its client gets an error instead,
+/// the activity log says so, and the guardian is told what does stand (the
+/// window, or the remembered policy).
 ///
 /// The dispatch is `VerdictApproved`, never `Interactive` (#160). The verdict
 /// is an approval of this one request: the guardian answered the notice for
@@ -4651,9 +4628,15 @@ fn complete_parked(
         return false;
     };
 
+    // Parsing the event and building the reply come now, up to a whole park
+    // after the request was admitted. One that no longer fits is refused on
+    // its id; the window above lets the client's next try through.
+    let fits = heap_now().fits(park.completion);
+    let method = park.method.clone();
+    let event_kind = park.event_kind;
     let rail = persona_purpose
         .as_deref()
-        .filter(|purpose| heartwood_common::escalate::is_dependant_purpose(purpose))
+        .filter(|purpose| fits && heartwood_common::escalate::is_dependant_purpose(purpose))
         .and_then(|_| audit_rail_draft(&park.request));
     let request_id = park.request.id.clone();
     let target_hex = hex_encode(&park.target_pk);
@@ -4671,7 +4654,10 @@ fn complete_parked(
         shown: heartwood_common::policy::ShownCard { card: None, identity: park.identity },
     };
 
-    let mut response_json = match crate::nip46_handler::dispatch(
+    let mut response_json = if !fits {
+        log::warn!("[relay] no memory to complete parked {request_id}; refusing");
+        nip46::build_error_response(&request_id, -3, request_cost::LOW_MEMORY_ERROR).unwrap_or_default()
+    } else { match crate::nip46_handler::dispatch(
         park.request,
         None,
         Some(resume),
@@ -4697,7 +4683,7 @@ fn complete_parked(
             nip46::build_error_response(&pending.request.id, -4, "internal approval error")
                 .unwrap_or_default()
         }
-    };
+    } };
     // Same rule as a card's (#137): claim what the dispatch earned next to
     // the dispatch, arm it only if the reply goes out.
     let mut earned = earned_for(crate::notes::take_earned_grant(), &client_pubkey);
@@ -4721,7 +4707,8 @@ fn complete_parked(
         }
     }
 
-    if !response_transportable(response_json.len()) {
+    let transportable = response_transportable(response_json.len());
+    if !transportable {
         response_json = nip46::build_error_response(
             &request_id,
             -4,
@@ -4729,6 +4716,18 @@ fn complete_parked(
         )
         .unwrap_or_default();
         earned = None;
+    }
+    let carried_out = fits && transportable;
+    if !carried_out {
+        let draft = SignAuditDraft {
+            method,
+            label: client_label(ctx, slot, &client_hex),
+            client: client_hex.clone(),
+            kind: event_kind,
+            preview: "approved by the guardian, not carried out".to_string(),
+            success_outcome: String::new(),
+        };
+        push_sign_audit(ctx, draft, &response_json);
     }
     let sealed = seal_reply(
         ctx.secp,
@@ -4751,7 +4750,7 @@ fn complete_parked(
             if let Some(earned) = earned {
                 crate::notes::arm_earned_grant(earned);
             }
-            true
+            carried_out
         }
         Err(e) => {
             log::warn!("[relay] park completion publish: {e}");
@@ -6116,8 +6115,15 @@ fn handle_note_wrap(ev: SignedEvent, ctx: &mut SignCtx) {
     };
     let slot = ctx.masters[midx].slot;
     let secret = zeroize::Zeroizing::new(ctx.masters[midx].secret);
-    let opened = match heartwood_common::nip59::unwrap(&ev, &secret) {
+    let opened = match heartwood_common::nip59::unwrap(&ev, &secret, |cost| heap_now().fits(cost)) {
         Ok(o) => o,
+        // Not remembered: a note that did not fit in a busy moment comes back
+        // with the next catch-up, and one is asked for in a while.
+        Err(heartwood_common::nip59::NO_ROOM) => {
+            log::warn!("[relay] no memory to open a {} B gift wrap; dropped", ev.content.len());
+            ctx.wrap_no_memory.did_not_fit(&ev.id, crate::uptime_s());
+            return;
+        }
         Err(e) => {
             log::info!("[relay] gift wrap {} not for us: {e}", &ev.id[..8.min(ev.id.len())]);
             remember_wrap(ctx, &ev.id);
@@ -6211,16 +6217,17 @@ fn handle_note_wrap(ev: SignedEvent, ctx: &mut SignCtx) {
     } else {
         format!("{host}\n{amount} from {}", &sender_hex[..8])
     };
+    let sender = opened.sender;
     queue_receive_card(
         ctx,
         slot,
         &target_pk,
-        &opened.sender,
+        &sender,
         &ev.id,
         title,
         // The rumor rides the ask the way a sign_event's event does: the
         // secret is re-read from it at resolution and zeroised there.
-        opened.rumor.clone(),
+        opened.into_rumor(),
         ev.created_at,
     );
 }
@@ -6260,7 +6267,8 @@ fn queue_receive_card(
         hex_encode(target_pk),
         format!("receive:{}", &wrap_id[..16.min(wrap_id.len())]),
     );
-    let weight = rumor.content.len() + 256;
+    // Its tags as well as its text: whoever sent it chose both.
+    let weight = request_cost::held_by_event(&rumor) + 256;
     let held_bytes: usize = ctx
         .button_cards
         .iter()
@@ -7229,8 +7237,6 @@ fn handle_nip46_event(
     mut ev: SignedEvent,
     ctx: &mut SignCtx,
     target_pk: &[u8; 32],
-    on_secondary: bool,
-    pool: &mut RelayPool,
 ) -> Result<(), String> {
     // When this request reached us, on the only monotonic counter the chip
     // has. Everything published below is stamped from it rather than from the
@@ -7379,18 +7385,10 @@ fn handle_nip46_event(
     // The ceiling counts bytes, and bytes are not what a request costs: 240
     // short tags need almost three times the memory of one text the same
     // length, in a thousand small blocks. So the heap is asked as well, for
-    // what this request would really take, with the redundant secondary
-    // session given up first if that would make the difference
-    // (`common::request_cost`).
+    // what this request would really take (`common::request_cost`).
     let request_budget = ceiling + heartwood_common::types::SIGN_RESPONSE_OVERHEAD;
-    let mut admitted = request_cost::admit_request(&plaintext, request_budget, heap_now());
-    if admitted == Err(request_cost::Refusal::LowMemory)
-        && make_room(request_cost::request_cost(&plaintext), on_secondary, ctx, pool)
-    {
-        admitted = Ok(());
-    }
-    if let Err(refusal) = admitted {
-        let heap = heap_now();
+    let heap = heap_now();
+    if let Err(refusal) = request_cost::admit_request(&plaintext, request_budget, heap) {
         log::warn!(
             "[relay] refusing a {} byte request ({refusal:?}): budget {request_budget} ({}), needs {:?}, {heap:?}",
             plaintext.len(),
@@ -7442,6 +7440,8 @@ fn handle_nip46_event(
             );
         }
     };
+    // For a request that is parked: it is carried out at the verdict.
+    let completion = request_cost::completion_cost(&plaintext);
     drop(plaintext);
     if is_waiting_bundle_copy(&ctx.button_cards, &ev.pubkey, target_pk, &request) {
         log::info!(
@@ -7666,6 +7666,7 @@ fn handle_nip46_event(
             identity: request_identity,
             explicit_context,
             card: park_card,
+            completion,
             parked_at: Instant::now(),
             request,
         };

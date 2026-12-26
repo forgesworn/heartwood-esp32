@@ -231,6 +231,10 @@ impl core::fmt::Debug for Delivery {
     }
 }
 
+/// Room for a delivery spelt with spaces. [`Delivery::to_json`] writes 97
+/// bytes at most.
+const MAX_DELIVERY_JSON: usize = 256;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeliveryWire {
@@ -253,6 +257,10 @@ impl Delivery {
 
     /// Strict parse. Anything else is not a phone delivery.
     pub fn parse(json: &str) -> Result<Self, PhoneUnlockError> {
+        // Before the parse: a longer one would only be copied to be refused.
+        if json.len() > MAX_DELIVERY_JSON {
+            return Err(PhoneUnlockError::BadJson);
+        }
         let mut wire: DeliveryWire = serde_json::from_str(json).map_err(|_| PhoneUnlockError::BadJson)?;
         let out = (|| {
             if wire.v != 1 || wire.s.len() != 64 {
@@ -1354,6 +1362,9 @@ mod tests {
         let json = d.to_json();
         assert_eq!(Delivery::parse(&json).unwrap(), d);
         assert!(!alloc::format!("{d:?}").contains("ab"), "Debug hides S");
+        let spaced = |to: usize| alloc::format!("{json}{}", " ".repeat(to - json.len()));
+        assert_eq!(Delivery::parse(&spaced(MAX_DELIVERY_JSON)).unwrap(), d);
+        assert!(Delivery::parse(&spaced(MAX_DELIVERY_JSON + 1)).is_err(), "refused unread");
         // Built, not written out: a 64-hex literal reads as a secret to the
         // repository's scanner.
         let s = "ab".repeat(32);

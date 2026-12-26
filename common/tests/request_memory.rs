@@ -17,15 +17,17 @@
 //! can run side by side. Host sizes are 64-bit; `the_limits_in_the_docs` works
 //! the figures out for the ESP32's. The binary also builds for wasm32, whose
 //! type sizes are the ESP32's, and passes there.
-#![cfg(all(feature = "nip46", feature = "nip44"))]
+#![cfg(all(feature = "nip46", feature = "nip44", feature = "nip04"))]
 
 use std::alloc::{GlobalAlloc, Layout as Block, System};
 use std::cell::Cell;
 
+use heartwood_common::nip04;
 use heartwood_common::nip44;
 use heartwood_common::nip46::{self, SignedEvent};
 use heartwood_common::request_cost::{
-    self, relay_event_cost, relay_event_cost_on, request_cost, request_cost_on, Cost, Heap, Layout,
+    self, completion_cost, relay_event_cost, relay_event_cost_on, request_cost, request_cost_on,
+    seal_cost, Cost, Heap, Layout,
 };
 use heartwood_common::ws_inbound::{next_frame, Inbound, IDLE_CAPACITY, READ_CHUNK};
 use serde_json::{json, Value};
@@ -120,9 +122,14 @@ fn sign(method: &str, event: &Value, object: bool) -> String {
 /// What the signer does with a request once it is decrypted: the relay's
 /// reads of it before dispatch, the handler's parse, the id, and the reply.
 fn serve(json: &str) {
-    let Ok(mut request) = nip46::parse_request(json.as_bytes()) else {
-        return;
-    };
+    if let Ok(request) = nip46::parse_request(json.as_bytes()) {
+        complete(request);
+    }
+}
+
+/// The part of [`serve`] after the request is parsed, which a parked one goes
+/// through later.
+fn complete(mut request: nip46::Nip46Request) {
     let request_id = request.id.clone();
     if !request.method.starts_with("sign_event") {
         // `metadata_name` copies or parses a connect's params.
@@ -174,6 +181,12 @@ fn covered(name: &str, json: &str) -> (Cost, Cost) {
     assert_eq!(scanning.peak, 0, "{name}: the estimate itself must not allocate");
     assert!(estimate.peak >= used.peak, "{name}: used {used:?}, estimate {estimate:?}");
     assert!(estimate.largest >= used.largest, "{name}: used {used:?}, estimate {estimate:?}");
+    if let Ok(request) = nip46::parse_request(json.as_bytes()) {
+        let ((), used) = measure(|| complete(request));
+        let left = completion_cost(json);
+        assert!(left.peak >= used.peak, "{name}, once parsed: used {used:?}, estimate {left:?}");
+        assert!(left.largest >= used.largest, "{name}, once parsed: used {used:?}, estimate {left:?}");
+    }
     (used, estimate)
 }
 
@@ -190,6 +203,7 @@ fn ordinary_events_never_cost_more_than_the_estimate() {
         ("content of JSON", event(30_078, json!([]), &json!({"a": tags(100)}).to_string())),
         ("a login event with many tags", event(22_242, tags(170), "")),
         ("non-Latin text", event(1, json!([]), &"雪".repeat(5_000))),
+        ("app data with a label", event(30_078, json!([]), r#"{"a":{"b":{"c":{"d":1}}},"name":"Shelf"}"#)),
         ("small", event(1, json!([["t", "nostr"]]), "hello")),
     ];
     for (name, event) in &shapes {
@@ -264,28 +278,70 @@ fn hostile_shapes_never_cost_more_than_the_estimate() {
     }
 }
 
+/// The four encrypt and decrypt methods, to a built reply.
 #[test]
 fn encrypt_and_decrypt_never_cost_more_than_the_estimate() {
-    let (key, nonce) = ([7u8; 32], [9u8; 32]);
-    let text = "a message, \"quoted\" ".repeat(400);
-    let sealed = nip44::encrypt(&key, &text, &nonce).unwrap();
-    let encrypt = request("nip44_encrypt", json!([HEX, text]));
-    let decrypt = request("nip44_decrypt", json!([HEX, sealed]));
+    let key = [7u8; 32];
+    // Each side of a padding step, and up to the byte ceiling.
+    for len in [1, 200, 4_097, 8_192, 8_193, 12_000] {
+        let text = "a".repeat(len);
+        for method in ["nip44_encrypt", "nip44_decrypt", "nip04_encrypt", "nip04_decrypt"] {
+            let work = |payload: &str| match method {
+                "nip44_encrypt" => nip44::encrypt(&key, payload, &[9; 32]).unwrap(),
+                "nip44_decrypt" => nip44::decrypt(&key, payload).unwrap(),
+                "nip04_encrypt" => nip04::encrypt(&key, payload, &[9; 16]).unwrap(),
+                _ => nip04::decrypt(&key, payload).unwrap(),
+            };
+            let payload = match method {
+                "nip44_decrypt" => nip44::encrypt(&key, &text, &[9; 32]).unwrap(),
+                "nip04_decrypt" => nip04::encrypt(&key, &text, &[9; 16]).unwrap(),
+                _ => text.clone(),
+            };
+            let json = request(method, json!([HEX, payload]));
+            let finish = |request: nip46::Nip46Request| {
+                let result = work(request.params[1].as_str().unwrap());
+                nip46::build_result_response(&request.id, &result).unwrap();
+            };
+            let name = format!("{method} of {len}");
+            let ((), used) = measure(|| finish(nip46::parse_request(json.as_bytes()).unwrap()));
+            let estimate = request_cost(&json);
+            println!("{name:<24} used {used:?}, estimate {estimate:?}");
+            assert!(estimate.peak >= used.peak, "{name}: used {used:?}, estimate {estimate:?}");
+            assert!(estimate.largest >= used.largest, "{name}: used {used:?}, estimate {estimate:?}");
+            assert!(estimate.peak <= used.peak * 5 / 4 + 4_096, "{name}: used {used:?}, estimate {estimate:?}");
 
-    let ((), used) = measure(|| {
-        let request = nip46::parse_request(encrypt.as_bytes()).unwrap();
-        let sealed = nip44::encrypt(&key, request.params[1].as_str().unwrap(), &nonce).unwrap();
-        nip46::build_result_response(&request.id, &sealed).unwrap();
-    });
-    assert!(request_cost(&encrypt).peak >= used.peak, "{used:?}");
+            if method.ends_with("decrypt") {
+                let (_, used) = measure(|| work(&payload));
+                let once = request_cost::decrypt_cost(payload.len()).peak + 64;
+                assert!(used.peak <= once, "{name} holds a second copy: {used:?}, {once}");
+            }
 
-    // To the plaintext: the reply's size depends on it, and is checked again
-    // when it is known.
-    let ((), used) = measure(|| {
-        let request = nip46::parse_request(decrypt.as_bytes()).unwrap();
-        nip44::decrypt(&key, request.params[1].as_str().unwrap()).unwrap();
-    });
-    assert!(request_cost(&decrypt).peak >= used.peak, "{used:?}");
+            // Again for the work alone, as the handler asks after a wait.
+            let parsed = nip46::parse_request(json.as_bytes()).unwrap();
+            let ((), used) = measure(|| finish(parsed));
+            let left = completion_cost(&json);
+            assert!(left.peak >= used.peak, "{name}, once parsed: used {used:?}, estimate {left:?}");
+        }
+    }
+}
+
+/// The last step of every reply: padded in its own buffer and encoded beside
+/// it. `response_transportable` asks the heap for this.
+#[test]
+fn sealing_a_reply_never_costs_more_than_the_estimate() {
+    let signed = sign("sign_event", &event(30_000, tags(170), ""), true);
+    for len in [1, 32, 600, 4_097, 8_193, signed.len(), 13_188, 16_385, 20_000] {
+        // A buffer with nothing to spare, as the replies are built.
+        let reply = "r".repeat(len);
+        assert_eq!(reply.capacity(), len);
+        let (sealed, used) = measure(|| nip44::encrypt_owned(&[7; 32], reply, &[9; 32]).unwrap());
+        let estimate = seal_cost(len).unwrap();
+        println!("sealing {len:>6} B: used {used:?}, estimate {estimate:?}");
+        assert_eq!(sealed.len(), nip44::encoded_len(len).unwrap());
+        assert!(estimate.peak >= used.peak, "{len}: used {used:?}, estimate {estimate:?}");
+        assert!(estimate.largest >= used.largest, "{len}: used {used:?}, estimate {estimate:?}");
+    }
+    assert_eq!(seal_cost(0), None);
 }
 
 fn wire(plaintext: &str) -> String {
@@ -436,4 +492,213 @@ fn a_large_request_is_taken_in_on_two_copies() {
         assert!(used.peak < raw.len() * 9 / 4, "{used:?}");
         assert!(used.largest <= raw.len() + 4 + READ_CHUNK, "{used:?}");
     }
+}
+
+/// Events that arrive inside other events. Each layer is sealed by whoever
+/// sent it, so its size and shape are known only once it has been decrypted.
+#[cfg(feature = "k256-backend")]
+mod nested {
+    use super::*;
+    use heartwood_common::hex::hex_encode;
+    use heartwood_common::nip46::UnsignedEvent;
+    use heartwood_common::{nip59, note_wrap};
+
+    fn key(seed: u8) -> ([u8; 32], [u8; 32]) {
+        let sk = k256::schnorr::SigningKey::from_bytes((&[seed; 32]).into()).unwrap();
+        ([seed; 32], sk.verifying_key().to_bytes().into())
+    }
+
+    fn sign(secret: &[u8; 32], hash: &[u8; 32]) -> Result<[u8; 64], &'static str> {
+        let sk = k256::schnorr::SigningKey::from_bytes(secret.into()).map_err(|_| "bad key")?;
+        Ok(sk.sign_raw(hash, &[0; 32]).map_err(|_| "sign failed")?.to_bytes())
+    }
+
+    fn sealed(rumor: &UnsignedEvent) -> SignedEvent {
+        let (ephemeral, ephemeral_pk) = key(0x33);
+        let times = nip59::WrapTimes { seal_created_at: 1, wrap_created_at: 2 };
+        nip59::gift_wrap(
+            rumor, &key(0x11).0, &key(0x22).1, &ephemeral, &ephemeral_pk, times, None,
+            &[1; 32], &[2; 32], &sign,
+        )
+        .unwrap()
+    }
+
+    fn note() -> UnsignedEvent {
+        note_wrap::build_note_rumor(
+            &hex_encode(&key(0x11).1), &key(0x22).1, &[0xcd; 32], "mint.example/w", 4_200, 1_700_000_000,
+        )
+    }
+
+    fn flood(tag: &[&str], n: usize) -> UnsignedEvent {
+        let tag: Vec<String> = tag.iter().map(|s| s.to_string()).collect();
+        UnsignedEvent { tags: vec![tag; n], ..note() }
+    }
+
+    fn text(kind: u64, content: String) -> UnsignedEvent {
+        UnsignedEvent { kind, content, ..note() }
+    }
+
+    /// The same wrap with a seal whose own tags are the flood.
+    fn sealed_with_tags(n: usize) -> SignedEvent {
+        let conv = |a: &[u8; 32], b: &[u8; 32]| nip44::get_conversation_key(a, b).unwrap();
+        let event = |secret: u8, kind: u64, tags: Vec<Vec<String>>, content: String| {
+            let (secret, public) = key(secret);
+            let unsigned =
+                UnsignedEvent { pubkey: hex_encode(&public), created_at: 1, kind, tags, content };
+            let id = nip46::compute_event_id(&unsigned);
+            json!({
+                "id": hex_encode(&id), "pubkey": unsigned.pubkey, "created_at": 1, "kind": kind,
+                "tags": unsigned.tags, "content": unsigned.content,
+                "sig": hex_encode(&sign(&secret, &id).unwrap()),
+            })
+        };
+        let to = key(0x22).1;
+        let inner = nip44::encrypt(&conv(&[0x11; 32], &to), "{}", &[1; 32]).unwrap();
+        let seal = event(0x11, 13, vec![vec![String::new()]; n], inner).to_string();
+        let outer = nip44::encrypt(&conv(&[0x33; 32], &to), &seal, &[2; 32]).unwrap();
+        serde_json::from_value(event(0x33, 1_059, vec![], outer)).unwrap()
+    }
+
+    fn wraps() -> Vec<(&'static str, SignedEvent)> {
+        let lnurl = {
+            let url = format!("https://mint.example/w?k1={}&x={}", "ab".repeat(32), "y".repeat(5_000));
+            bech32::encode::<bech32::NoChecksum>(bech32::Hrp::parse("lnurl").unwrap(), url.as_bytes()).unwrap()
+        };
+        vec![
+            ("a note", sealed(&note())),
+            ("2,500 empty tags", sealed(&flood(&[""], 2_500))),
+            ("4,000 tags of nothing", sealed(&flood(&[], 4_000))),
+            ("150 hex tags", sealed(&flood(&["x", HEX], 150))),
+            ("a long text", sealed(&text(14, "word ".repeat(2_700)))),
+            ("a long text of quotes", sealed(&text(14, "\"".repeat(6_000)))),
+            ("a long lnurl", sealed(&text(14, lnurl))),
+            ("a long note URL", sealed(&text(14, format!("lnurlw://mint.example/w?k1={}", "ab".repeat(6_000))))),
+            ("a seal of 2,500 empty tags", sealed_with_tags(2_500)),
+        ]
+    }
+
+    /// Each step stays inside what was asked for just before it. Work no
+    /// larger than `ALWAYS_FITS` is never asked about.
+    #[test]
+    fn every_layer_is_asked_for_before_it_is_opened() {
+        for (name, wrap) in wraps() {
+            let mut asked = Cost { peak: request_cost::ALWAYS_FITS, largest: request_cost::ALWAYS_FITS };
+            let (mut from, mut steps) = (CURRENT.get(), 0);
+            let before = from;
+            let mut worst = from;
+            let mut close = |next: Cost, steps: usize| {
+                let used = Cost { peak: PEAK.get().wrapping_sub(from), largest: LARGEST.get() };
+                let room = Cost {
+                    peak: asked.peak.max(request_cost::ALWAYS_FITS),
+                    largest: asked.largest.max(request_cost::ALWAYS_FITS),
+                };
+                worst = worst.max(PEAK.get());
+                assert!(used.peak <= room.peak, "{name}, step {steps}: used {used:?}, asked {asked:?}");
+                assert!(used.largest <= room.largest, "{name}, step {steps}: used {used:?}, asked {asked:?}");
+                asked = next;
+                from = CURRENT.get();
+                PEAK.set(from);
+                LARGEST.set(0);
+            };
+            PEAK.set(before);
+            LARGEST.set(0);
+            let opened = nip59::unwrap(&wrap, &[0x22; 32], |cost| {
+                close(cost, steps);
+                steps += 1;
+                true
+            });
+            if let Ok(opened) = &opened {
+                let _ = note_wrap::open_note_rumor(&opened.rumor, &[0x22; 32]);
+            }
+            close(Cost::default(), steps);
+            let wire = json!(["EVENT", "hw", wrap]).to_string().len();
+            println!("{name:<28} {wire:>6} B on the wire: {steps} steps, {} in all", worst - before);
+            assert!(wire < 32_768, "{name} would never arrive");
+            assert!(steps >= 3, "{name}: {steps} steps");
+        }
+    }
+
+    #[test]
+    fn a_step_that_does_not_fit_ends_it() {
+        let wrap = sealed(&note());
+        for refused in 0..4 {
+            let mut asked = 0;
+            let opened = nip59::unwrap(&wrap, &[0x22; 32], |_| {
+                asked += 1;
+                asked != refused + 1
+            });
+            assert_eq!(opened.err(), Some(nip59::NO_ROOM));
+            assert_eq!(asked, refused + 1);
+        }
+    }
+
+    #[test]
+    fn a_flood_of_tags_is_dropped_on_a_heap_that_opens_a_note() {
+        let heap = Heap { free: 100_000, largest: 48_000 };
+        for (name, wrap) in wraps() {
+            let start = CURRENT.get();
+            let now = |cost: Cost| {
+                let used = CURRENT.get().wrapping_sub(start);
+                Heap { free: heap.free.saturating_sub(used), ..heap }.fits(cost)
+            };
+            let opened = nip59::unwrap(&wrap, &[0x22; 32], now).map(|_| ()).err();
+            match name {
+                "a note" | "150 hex tags" => assert_eq!(opened, None, "{name}"),
+                _ if name.ends_with("empty tags") || name.ends_with("nothing") => {
+                    assert_eq!(opened, Some(nip59::NO_ROOM), "{name}")
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The longest text a phone's delivery is read at. An operator's is 64.
+    #[test]
+    fn a_real_delivery_fits_whatever_the_heap() {
+        let sealed = nip44::encrypt(&[7; 32], &"d".repeat(256), &[9; 32]).unwrap();
+        let none = Heap { free: 0, largest: 0 };
+        assert!(none.fits(request_cost::decrypt_cost(sealed.len())));
+        assert!(!Heap { free: 30_000, largest: 20_000 }.fits(request_cost::decrypt_cost(23_200)));
+    }
+
+    #[test]
+    fn a_kept_event_is_weighed_with_its_tags() {
+        for (name, wrap) in wraps() {
+            let Ok(opened) = nip59::unwrap(&wrap, &[0x22; 32], |_| true) else { continue };
+            let whole = opened.rumor.content.clone();
+            let (before, tags) = (CURRENT.get(), opened.rumor.tags.len());
+            let rumor = opened.into_rumor();
+            assert_eq!((rumor.content.as_str(), rumor.tags.len()), (whole.as_str(), tags));
+            assert!(CURRENT.get() <= before, "{name} was copied");
+            let weight = request_cost::held_by_event(&rumor);
+            let held = CURRENT.get();
+            drop(rumor);
+            let freed = held.wrapping_sub(CURRENT.get());
+            assert!(weight >= freed && weight <= freed * 3 / 2 + 64, "{name}: {weight}, freed {freed}");
+        }
+    }
+}
+
+#[test]
+fn a_relays_own_message_never_costs_more_than_the_estimate() {
+    use heartwood_common::relay_auth::{parse_challenge, parse_closed, parse_ok};
+    for (name, raw) in [
+        ("an OK", json!(["OK", HEX, true, ""]).to_string()),
+        ("a long NOTICE", json!(["NOTICE", "n".repeat(20_000)]).to_string()),
+        ("a long CLOSED", json!(["CLOSED", "s".repeat(9_000), "m".repeat(9_000)]).to_string()),
+        ("a long CLOSED, escaped", json!(["CLOSED", "hw", "\n".repeat(9_000)]).to_string()),
+        ("arrays", format!(r#"["OK",{}]"#, vec!["[]"; 9_000].join(","))),
+        ("maps", format!(r#"["AUTH",{}]"#, vec![r#"{"a":1}"#; 3_000].join(","))),
+    ] {
+        let estimate = request_cost::relay_message_cost(raw.as_bytes()).unwrap();
+        let (_, used) = measure(|| {
+            let bytes = raw.as_bytes();
+            (parse_challenge(bytes), parse_ok(bytes), parse_closed(bytes))
+        });
+        println!("{name:<24} {:>6} B: used {used:?}, estimate {estimate:?}", raw.len());
+        assert!(estimate.peak >= used.peak, "{name}: used {used:?}, estimate {estimate:?}");
+        assert!(estimate.largest >= used.largest, "{name}: used {used:?}, estimate {estimate:?}");
+    }
+    let nested = "[".repeat(200);
+    assert_eq!(request_cost::relay_message_cost(nested.as_bytes()), None);
 }

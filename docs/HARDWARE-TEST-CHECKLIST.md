@@ -4853,21 +4853,63 @@ the board.
 
 1. **The reported sizes.** Over a relay, sign events of 174 and 240
    `["x", <64 hex>]` tags with `sign_event_compact` in object form, five times
-   each, then 174 tags as a string-form `sign_event`. Each is signed or
-   answered with an error on its own id; none times out. The string-form one
-   is over the byte ceiling and always answers `request is too large for this
-   signer`.
+   each, then 174 tags as a string-form `sign_event`. Each is signed, answered
+   with an error on its own id, or dropped with a log line when there is no
+   memory to decrypt it. A dropped one times out at the client. The
+   string-form one is over the byte ceiling, so it is never signed: it answers
+   `request is too large for this signer` if it could be decrypted.
 
-2. **A tight heap.** Repeat item 1 on a T-Display. Expect `request is too
-   large for this signer's free memory` for the larger ones, and a small event
-   signed straight after each.
+2. **A tight heap.** Repeat item 1 on a T-Display. Expect most of the larger
+   ones to be dropped, or `request is too large for this signer's free memory`,
+   and a small event signed straight after each.
 
 3. **Two relay sessions.** On a board with a secondary session up, repeat item
-   1. If the log says it is closing the secondary to make room, the request
-   that caused it is answered and the secondary is back within ten minutes.
+   1. No message, of any size, closes either session.
 
-4. **Ordinary use is unchanged.** Pair, sign a small event, approve on the
+4. **A request that waits.** Park a large `sign_event` for a guardian, approve
+   it, and check it is signed or refused on its own id. If refused, the
+   guardian's reply says `window` (or `policy`), not `completed`, and
+   `get_status` lists the request with its error. Hold a
+   `nip44_encrypt` of about 8 KB on a card, approve it: the same.
+
+5. **NIP-04.** `nip04_encrypt` and `nip04_decrypt` of 100 B, 8,193 B and
+   12,000 B: each answered, and each round-trips with another client.
+
+6. **Ordinary use is unchanged.** Pair, sign a small event, approve on the
    button, set a 48 px identity picture, encrypt and decrypt a long message.
 
-5. **USB.** Send the 240-tag request over the cable: signed, or an error on
-   its own id.
+7. **USB.** Send the 240-tag request over the cable. With WiFi off: signed, or
+   an error on its own id. With WiFi on and the heap too low for it, or for its
+   reply: a NACK, and the only published answer is the relay's. Decrypt 12,000 B
+   over the cable: the whole reply arrives, and other cable commands still work.
+
+## 54. Inbound events and free memory (added 2026-12-26, NOT YET BENCH-RUN)
+
+Events the board reads from a relay are checked against free memory before
+each decrypt and parse. The host tests (`mod nested` in
+`common/tests/request_memory.rs`) build the oversized ones used here. Use a
+relay on the bench and a test identity, never a board with real keys. Record
+`last_reset`, `crashed_during` and free heap before and after each item; no
+item may restart the board.
+
+1. **An event too large to open.** The board logs `no memory to open`, stays
+   connected and signs a small event straight after. Reconnect the relay: it is
+   dropped again, with no restart.
+
+2. **One more try.** Leave the board from item 1 connected for ten minutes. It
+   asks for stored wraps again once, not repeatedly. A real note sent meanwhile
+   shows its card.
+
+3. **An oversized delivery while locked.** On a board locked with a PIN and an
+   enrolled phone, then on one locked with a vault key: the board neither
+   unlocks nor restarts, and a delivery with a wrong signature logs `delivery
+   ignored`. Straight afterwards unlock it over USB: it works at the first
+   attempt.
+
+4. **Real deliveries still work.** Restart and unlock over the relay, once from
+   the enrolled phone and once by the operator's vault delivery.
+
+Emulator record, 2026-12-26: the T-Display build under QEMU, with the heap a
+relay session leaves, did not restart on any of these where the previous
+release did, and every genuine unlock worked at the first attempt. That says
+nothing about the radio, timing or a real heap layout.

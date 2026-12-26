@@ -26,6 +26,7 @@ use zeroize::Zeroize;
 use crate::hex::hex_encode;
 use crate::nip44;
 use crate::nip46::{self, SignedEvent, UnsignedEvent};
+use crate::request_cost::{self, Cost};
 
 /// NIP-59 seal.
 pub const SEAL_KIND: u64 = 13;
@@ -334,11 +335,29 @@ pub fn gift_wrap(
     })
 }
 
+/// [`unwrap`] stopped because the heap could not hold the next step. Unlike
+/// its other errors this one says nothing about the wrap: it may fit later.
+pub const NO_ROOM: &str = "no memory to open it";
+
 /// A gift wrap opened by its recipient: who sealed it (the seal's signer,
 /// which the rumor's `pubkey` must match) and the rumor itself.
 pub struct Unwrapped {
     pub sender: [u8; 32],
     pub rumor: UnsignedEvent,
+}
+
+impl Unwrapped {
+    /// The rumor itself, for a caller that keeps it: a copy would hold every
+    /// tag twice.
+    pub fn into_rumor(mut self) -> UnsignedEvent {
+        UnsignedEvent {
+            pubkey: core::mem::take(&mut self.rumor.pubkey),
+            created_at: self.rumor.created_at,
+            kind: self.rumor.kind,
+            tags: core::mem::take(&mut self.rumor.tags),
+            content: core::mem::take(&mut self.rumor.content),
+        }
+    }
 }
 
 impl Drop for Unwrapped {
@@ -364,26 +383,50 @@ struct RumorIn {
 /// rumor whose `pubkey` is not the seal's signer (the NIP-59 forgery gate)
 /// or whose `id` is not its own canonical hash. The inverse of
 /// [`gift_wrap`]; both backends verify, so this is host-testable.
-pub fn unwrap(wrap: &SignedEvent, recipient_secret: &[u8; 32]) -> Result<Unwrapped, &'static str> {
+///
+/// `fits` is asked before each decrypt and each parse whether the heap can
+/// hold it now, and a no ends it with [`NO_ROOM`]. What each layer decrypts to
+/// is known only once it has been, so one answer at the start is not enough.
+pub fn unwrap(
+    wrap: &SignedEvent,
+    recipient_secret: &[u8; 32],
+    mut fits: impl FnMut(Cost) -> bool,
+) -> Result<Unwrapped, &'static str> {
+    let mut room = |cost: Option<Cost>| match cost {
+        Some(cost) if fits(cost) => Ok(()),
+        Some(_) => Err(NO_ROOM),
+        None => Err("nested deeper than any event"),
+    };
     if wrap.kind != GIFT_WRAP_KIND {
         return Err("not a gift wrap");
     }
     nip46::verify_signed_event(wrap)?;
     let eph_pk = pubkey_bytes(&wrap.pubkey)?;
+    room(Some(request_cost::decrypt_cost(wrap.content.len())))?;
     let mut wrap_conv = nip44::get_conversation_key(recipient_secret, &eph_pk)?;
     let seal_json = nip44::decrypt(&wrap_conv, &wrap.content);
     wrap_conv.zeroize();
-    let seal: SignedEvent =
-        serde_json::from_str(&seal_json?).map_err(|_| "seal is not an event")?;
+    let seal_json = seal_json?;
+    room(request_cost::event_cost(&seal_json))?;
+    let mut seal: SignedEvent =
+        serde_json::from_str(&seal_json).map_err(|_| "seal is not an event")?;
+    drop(seal_json);
     if seal.kind != SEAL_KIND {
         return Err("inner event is not a seal");
     }
     nip46::verify_signed_event(&seal)?;
     let sender = pubkey_bytes(&seal.pubkey)?;
+    // The verified seal has served its purpose but for its text.
+    seal.tags = Vec::new();
+    room(Some(request_cost::decrypt_cost(seal.content.len())))?;
     let mut seal_conv = nip44::get_conversation_key(recipient_secret, &sender)?;
-    let rumor_json = nip44::decrypt(&seal_conv, &seal.content);
+    let rumor_json = nip44::decrypt_owned(&seal_conv, core::mem::take(&mut seal.content));
     seal_conv.zeroize();
     let mut rumor_json = rumor_json?;
+    if let Err(e) = room(request_cost::event_cost(&rumor_json)) {
+        rumor_json.zeroize();
+        return Err(e);
+    }
     let parsed: Result<RumorIn, _> = serde_json::from_str(&rumor_json);
     rumor_json.zeroize();
     let mut parsed = parsed.map_err(|_| "rumor is not an event")?;
@@ -721,7 +764,7 @@ mod tests {
         )
         .unwrap();
 
-        let opened = unwrap(&wrap, &recipient_sk).unwrap();
+        let opened = unwrap(&wrap, &recipient_sk, |_| true).unwrap();
         assert_eq!(opened.sender, author_pk);
         assert_eq!(opened.rumor.kind, 2525);
         assert_eq!(opened.rumor.content, rumor.content);
@@ -729,15 +772,15 @@ mod tests {
         assert_eq!(opened.rumor.created_at, rumor.created_at);
 
         // Wrong recipient key: the wrap layer fails to authenticate.
-        assert!(unwrap(&wrap, &other_sk).is_err());
+        assert!(unwrap(&wrap, &other_sk, |_| true).is_err());
         // Wrong kind.
         let mut not_wrap = wrap.clone();
         not_wrap.kind = 4;
-        assert!(unwrap(&not_wrap, &recipient_sk).is_err());
+        assert!(unwrap(&not_wrap, &recipient_sk, |_| true).is_err());
         // Tampered ciphertext fails the wrap signature before any decrypt.
         let mut tampered = wrap.clone();
         tampered.content.push('A');
-        assert!(unwrap(&tampered, &recipient_sk).is_err());
+        assert!(unwrap(&tampered, &recipient_sk, |_| true).is_err());
 
         // A seal honestly signed by the author but carrying a rumor that
         // claims another pubkey: the rumor's pubkey is what a recipient would
@@ -787,6 +830,6 @@ mod tests {
             content: wrap_unsigned.content,
             sig: hex_encode(&k256_sign(&eph_sk, &wrap_id).unwrap()),
         };
-        assert_eq!(unwrap(&wrap, &recipient_sk).err(), Some("rumor author is not the seal signer"));
+        assert_eq!(unwrap(&wrap, &recipient_sk, |_| true).err(), Some("rumor author is not the seal signer"));
     }
 }

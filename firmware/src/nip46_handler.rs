@@ -705,7 +705,7 @@ fn build_sign_reply(
 }
 
 /// The transports' own wording for a reply the heap cannot send.
-const REPLY_TOO_LARGE: &str = "response too large for this signer's memory; the request was not completed";
+pub(crate) const REPLY_TOO_LARGE: &str = "response too large for this signer's memory; the request was not completed";
 
 /// Whether the heap can hold a reply of `len` bytes. The transports check
 /// that a finished reply can be sent; this is for the ones whose building is
@@ -718,6 +718,14 @@ fn reply_fits(len: usize) -> bool {
 fn reply_too_large(request_id: &str) -> String {
     log::warn!("reply for {request_id} too large for free heap; returning an error instead");
     build_error_json(request_id, -4, REPLY_TOO_LARGE)
+}
+
+/// Whether the heap can hold an encrypt or decrypt of this payload. Asked
+/// where the work is done, because an approval can come long after the request
+/// was admitted.
+fn crypto_fits(request: &nip46::Nip46Request, payload: &str) -> bool {
+    request_cost::crypto_cost(&request.method, payload.len())
+        .is_none_or(|cost| crate::relay::heap_now().fits(cost))
 }
 
 /// The reply to an encrypt or decrypt, whose size follows its payload's.
@@ -838,6 +846,16 @@ pub(crate) fn derive_identity(
 // Public entry point
 // ---------------------------------------------------------------------------
 
+/// Whether a plaintext request may be parsed: its byte ceiling, then the heap.
+pub(crate) fn admit(json: &str) -> Result<(), request_cost::Refusal> {
+    let budget = nip46::request_ceiling(
+        json,
+        crate::board::MAX_SIGN_BYTES,
+        crate::board::MAX_SIGN_BYTES_OBJECT,
+    ) + heartwood_common::types::SIGN_RESPONSE_OVERHEAD;
+    request_cost::admit_request(json, budget, crate::relay::heap_now())
+}
+
 /// Dispatch a NIP-46 request frame.
 ///
 /// Returns a JSON response string for all methods. The caller is responsible
@@ -875,16 +893,8 @@ pub fn handle_request(
             -3,
         );
     };
-    let budget = nip46::request_ceiling(
-        json,
-        crate::board::MAX_SIGN_BYTES,
-        crate::board::MAX_SIGN_BYTES_OBJECT,
-    ) + heartwood_common::types::SIGN_RESPONSE_OVERHEAD;
-    if let Err(refusal) = request_cost::admit_request(json, budget, crate::relay::heap_now()) {
-        log::warn!(
-            "NIP-46 request of {} bytes refused ({refusal:?}; byte budget {budget})",
-            json.len()
-        );
+    if let Err(refusal) = admit(json) {
+        log::warn!("NIP-46 request of {} bytes refused ({refusal:?})", json.len());
         return request_cost::refusal_response(json, refusal)
             .unwrap_or_else(|| build_error_json("unknown", -3, refusal.message()));
     }
@@ -3329,6 +3339,9 @@ fn handle_nip44_encrypt(
             Ok(p) => p,
             Err(e) => return build_error_json(&request.id, -3, e),
         };
+    if !crypto_fits(request, plaintext) {
+        return reply_too_large(&request.id);
+    }
 
     let mut signing_secret =
         match resolve_signing_secret(master_secret, master_mode, request.heartwood.as_ref()) {
@@ -3383,6 +3396,9 @@ fn handle_nip44_decrypt(
             Ok(p) => p,
             Err(e) => return build_error_json(&request.id, -3, e),
         };
+    if !crypto_fits(request, ciphertext_b64) {
+        return reply_too_large(&request.id);
+    }
 
     let mut signing_secret =
         match resolve_signing_secret(master_secret, master_mode, request.heartwood.as_ref()) {
@@ -3434,6 +3450,9 @@ fn handle_nip04_encrypt(
             Ok(p) => p,
             Err(e) => return build_error_json(&request.id, -3, e),
         };
+    if !crypto_fits(request, plaintext) {
+        return reply_too_large(&request.id);
+    }
 
     let mut signing_secret =
         match resolve_signing_secret(master_secret, master_mode, request.heartwood.as_ref()) {
@@ -3488,6 +3507,9 @@ fn handle_nip04_decrypt(
             Ok(p) => p,
             Err(e) => return build_error_json(&request.id, -3, e),
         };
+    if !crypto_fits(request, ciphertext) {
+        return reply_too_large(&request.id);
+    }
 
     let mut signing_secret =
         match resolve_signing_secret(master_secret, master_mode, request.heartwood.as_ref()) {

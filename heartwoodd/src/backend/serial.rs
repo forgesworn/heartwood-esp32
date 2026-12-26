@@ -156,6 +156,18 @@ impl SerialBackend {
         self.take_list(&resp.payload)
     }
 
+    /// The keys read after a restore. If they could not be, the relay loop reads
+    /// them once the signer answers (`refresh_signing_pubkeys`).
+    fn take_restored_keys(&self, read: Result<Vec<[u8; 32]>, BackendError>) {
+        match read {
+            Ok(keys) => *self.listed.lock().unwrap_or_else(|p| p.into_inner()) = keys,
+            Err(e) => {
+                self.keys_may_have_changed.store(true, Ordering::Relaxed);
+                log::warn!("identity list not read after the restore: {e}. It will be read again");
+            }
+        }
+    }
+
     /// The rows of an identity list, noting its keys and whether they are locked.
     fn take_list(&self, payload: &[u8]) -> Result<Vec<Value>, BackendError> {
         let json: Value = serde_json::from_slice(payload)
@@ -1123,12 +1135,8 @@ impl SigningBackend for SerialBackend {
         // so a failure is logged, never answered as one.
         let known = self.listed.lock().unwrap_or_else(|p| p.into_inner()).clone();
         if super::backup_stream::reread_identities(payload, board, &result, &known) {
-            match super::backup_stream::signing_pubkeys(&mut exchange) {
-                Ok(keys) => {
-                    *self.listed.lock().unwrap_or_else(|p| p.into_inner()) = keys;
-                }
-                Err(e) => log::warn!("identity list not re-read after the restore: {e}; restart heartwoodd to serve new personas"),
-            }
+            let keys = super::backup_stream::signing_pubkeys(&mut exchange);
+            self.take_restored_keys(keys);
         }
         let outcome = result?;
         Ok(super::BackupImportReport { personas_left_out: outcome.personas_left_out })

@@ -355,6 +355,22 @@ mod tests {
     }
 
     #[test]
+    fn keys_that_could_not_be_read_after_a_restore_are_read_again() {
+        let signer = Signer::plug_in(Board::open());
+        let backend = bridge(&signer);
+        let both = backend.signing_pubkeys();
+        assert_eq!(both.len(), 2, "an identity and its persona");
+        // As if a restore had just added the persona.
+        backend.listed.lock().unwrap().truncate(1);
+        backend.refresh_signing_pubkeys();
+        assert_eq!(backend.signing_pubkeys().len(), 1);
+
+        backend.take_restored_keys(Err(BackendError::Internal("ESP32 sent NACK".into())));
+        backend.refresh_signing_pubkeys();
+        assert_eq!(backend.signing_pubkeys(), both);
+    }
+
+    #[test]
     fn late_answers_do_not_pass_for_those_to_later_requests() {
         // Firmware that refuses FIRMWARE_INFO: one more answer to be mistaken for another.
         let signer = Signer::plug_in(Board { info: None, ..Board::open() });

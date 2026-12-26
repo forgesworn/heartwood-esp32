@@ -415,7 +415,24 @@ Secrets are read from the environment, not argv, so they stay out of
 | `HEARTWOOD_BUNKER_SECRET` | `--bunker-secret` | Relay-layer transport key (nsec or hex). Required in Hard mode; Soft mode generates an ephemeral one if omitted. It holds no signing authority. |
 | `HEARTWOOD_BRIDGE_SECRET` | `--bridge-secret` | 64-hex session secret that must match the device's stored bridge secret |
 | `HEARTWOOD_API_TOKEN` | `--api-token` | Bearer token for `/api/*`. If unset, one is generated into `<data-dir>/api-token` (mode 0600) |
-| `HEARTWOOD_PIN` | `--pin` | Boot PIN (4-8 digits), sent before session auth, only if the device has one |
+| `HEARTWOOD_PIN` | `--pin` | Boot PIN (4-8 digits), sent at start-up to a signer that says it is locked. See below |
+
+**The boot PIN.** The signer erases itself on the fifth wrong PIN, and it counts
+them through restarts. So `heartwoodd` notes each try in `<data-dir>/pin-refused`
+before it sends the PIN. It does not send a PIN that was refused again: it logs
+why, and runs on with the signer locked. A PIN that gets no answer goes out at
+most twice.
+
+- To correct a wrong PIN, change `HEARTWOOD_PIN` and restart. If you changed the
+  signer's PIN to match instead, delete `pin-refused` first.
+- `heartwoodd` must be able to write to `--data-dir`, or it does not send the PIN
+  at all. The folder must also outlast a restart. In a container, that means a
+  volume: without the note, every start can use another try.
+- Before replacing a `heartwoodd` that did not keep this note, check that
+  `HEARTWOOD_PIN` is the signer's PIN today, or leave it out. The new one starts
+  with no note, so it sends the PIN once.
+
+The note does not contain the PIN.
 
 Other flags and their defaults: `--mode auto|hard|soft` (`auto` probes the
 serial port and falls back to Soft mode), `--port /dev/ttyACM0`, `--baud 115200`,

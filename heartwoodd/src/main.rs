@@ -19,6 +19,7 @@
 mod api;
 mod backup;
 mod backend;
+mod pin;
 mod relay;
 mod serial;
 mod vault;
@@ -29,7 +30,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use nostr_sdk::prelude::*;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use heartwood_common::frame;
 use heartwood_common::hex::hex_encode;
@@ -119,8 +120,9 @@ struct Cli {
     #[arg(long, env = "HEARTWOOD_BRIDGE_SECRET", hide_env_values = true)]
     bridge_secret: Option<String>,
 
-    /// Boot PIN (4-8 ASCII digits). Sent as a PIN_UNLOCK frame before SESSION_AUTH.
-    /// Omit if the device has no PIN set or is already unlocked.
+    /// Boot PIN (4-8 ASCII digits). Sent at start-up, and only to a signer that
+    /// says it is locked. The fifth wrong PIN erases the signer, so one that it
+    /// refuses is noted in <data-dir>/pin-refused and not sent again.
     /// Prefer the HEARTWOOD_PIN env var over passing on the command line:
     /// anything in --flags is visible in /proc/<pid>/cmdline to every local user.
     #[arg(long, env = "HEARTWOOD_PIN", hide_env_values = true)]
@@ -213,64 +215,9 @@ fn drain_serial(port: &mut RawSerial) {
     }
 }
 
-/// Send a PIN_UNLOCK (0x26) frame and wait for ACK (0x06) or NACK (0x15).
-///
-/// The PIN is sent as raw ASCII bytes (e.g. "1234" -> [0x31, 0x32, 0x33, 0x34]).
-/// On NACK the daemon exits immediately -- retrying risks wiping the device
-/// after 5 failures.
-fn unlock_pin(port: &mut RawSerial, pin: &str) -> Result<(), String> {
-    let frame_bytes = frame::build_frame(FRAME_TYPE_PIN_UNLOCK, pin.as_bytes())
-        .map_err(|e| format!("frame build failed: {:?}", e))?;
-
-    port.write_frame_paced(&frame_bytes)
-        .map_err(|e| format!("serial write failed: {e}"))?;
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        if std::time::Instant::now() > deadline {
-            return Err("timeout waiting for PIN unlock response".into());
-        }
-        let mut byte = [0u8; 1];
-        match port.read(&mut byte) {
-            Ok(1) => {
-                if byte[0] != 0x48 { continue; }
-                match port.read(&mut byte) {
-                    Ok(1) if byte[0] == 0x57 => {}
-                    _ => continue,
-                }
-                let mut header = [0u8; 3];
-                read_exact_deadline(port, &mut header, deadline)?;
-                let resp_type = header[0];
-                let length = u16::from_be_bytes([header[1], header[2]]) as usize;
-                let mut body = vec![0u8; length + 4];
-                read_exact_deadline(port, &mut body, deadline)?;
-                let mut buf = Vec::with_capacity(5 + length + 4);
-                buf.extend_from_slice(&MAGIC_BYTES);
-                buf.push(resp_type);
-                buf.extend_from_slice(&header[1..3]);
-                buf.extend_from_slice(&body);
-                if let Ok(f) = frame::parse_frame(&buf) {
-                    if f.frame_type == FRAME_TYPE_ACK {
-                        log::info!("PIN unlock accepted");
-                        return Ok(());
-                    } else if f.frame_type == FRAME_TYPE_NACK {
-                        // A guess the board could not count is refused untried
-                        // and costs no attempt; say so rather than "wrong PIN".
-                        if f.payload.starts_with(b"storage_full") {
-                            return Err(format!(
-                                "PIN not tried: {}",
-                                String::from_utf8_lossy(&f.payload)
-                            ));
-                        }
-                        return Err("PIN unlock rejected (NACK) -- wrong PIN".into());
-                    }
-                }
-            }
-            Ok(_) => {}
-            Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
-            Err(e) => return Err(format!("serial read error: {e}")),
-        }
-    }
+/// The boot PIN, if one is set. A blank one counts as none.
+fn boot_pin(cli: &mut Cli) -> Option<Zeroizing<String>> {
+    cli.pin.take().map(Zeroizing::new).filter(|pin| !pin.trim().is_empty())
 }
 
 /// Authenticate the bridge session with the ESP32.
@@ -390,27 +337,8 @@ fn send_frame_wait_ack(
 /// PIN unlock (if given) and bridge session auth, sends VAULT_SET, and
 /// reports the device reply. The key and PIN are zeroized after use.
 fn run_vault_oneshot(cli: &mut Cli, vault_key_path: &std::path::Path) -> i32 {
-    let mut port = match RawSerial::open(&cli.port, cli.baud) {
-        Ok(p) => p,
-        Err(e) => {
-            log::error!("Failed to open serial port {}: {e}", cli.port);
-            return 1;
-        }
-    };
-
-    drain_serial(&mut port);
-
-    // PIN unlock must happen before any other frame exchange.
-    if let Some(mut pin) = cli.pin.take() {
-        let result = unlock_pin(&mut port, &pin);
-        pin.zeroize();
-        if let Err(e) = result {
-            log::error!("PIN unlock failed: {e}");
-            return 1;
-        }
-    }
-
-    // VAULT_SET requires an authenticated bridge session on the device.
+    // VAULT_SET requires an authenticated bridge session on the device. Checked
+    // first, so that a PIN is never sent for an operation that cannot follow.
     let Some(hex_str) = &cli.bridge_secret else {
         log::error!(
             "--bridge-secret (or HEARTWOOD_BRIDGE_SECRET) is required for vault operations"
@@ -424,6 +352,37 @@ fn run_vault_oneshot(cli: &mut Cli, vault_key_path: &std::path::Path) -> i32 {
             return 1;
         }
     };
+
+    let mut port = match RawSerial::open(&cli.port, cli.baud) {
+        Ok(p) => p,
+        Err(e) => {
+            log::error!("Failed to open serial port {}: {e}", cli.port);
+            return 1;
+        }
+    };
+
+    drain_serial(&mut port);
+
+    if let Some(pin) = boot_pin(cli) {
+        // The daemon keeps its record under the bunker secret, so use that if this
+        // run was given it.
+        let bunker = cli.bunker_secret.as_deref().and_then(|s| Keys::parse(s).ok());
+        let mut secrets: Vec<[u8; 32]> = bunker.iter().map(|k| k.secret_key().to_secret_bytes()).collect();
+        secrets.push(secret);
+        let data_dir = std::path::Path::new(&cli.data_dir);
+        match pin::unlock(&mut port, pin.trim(), &secrets, data_dir, &pin::Waits::default()) {
+            Ok(pin::Lock::Open) => {}
+            Ok(pin::Lock::Locked(why)) => {
+                log::error!("{why}");
+                return 1;
+            }
+            Err(e) => {
+                log::error!("PIN unlock failed: {e}");
+                return 1;
+            }
+        }
+    }
+
     if let Err(e) = authenticate_bridge(&mut port, &secret) {
         log::error!("Session authentication failed: {e}");
         return 1;
@@ -718,21 +677,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Drain stale bytes left by a previous session.
             drain_serial(&mut port);
 
-            // PIN unlock must happen before any other frame exchange.
-            if let Some(mut pin) = cli.pin.take() {
-                let result = unlock_pin(&mut port, &pin);
-                pin.zeroize();
-                if let Err(e) = result {
-                    panic!("PIN unlock failed: {e}");
-                }
-            }
-
-            // Bridge session authentication (device-decrypts mode).
             let bridge_secret: Option<[u8; 32]> = match &cli.bridge_secret {
                 Some(hex_str) => Some(decode_hex_32(hex_str).expect("invalid --bridge-secret")),
                 None => None,
             };
 
+            // The boot PIN. A signer that stays locked does not stop the daemon: a
+            // vault key may open it below, or the operator can.
+            if let Some(pin) = boot_pin(&mut cli) {
+                let mut secrets = vec![bunker_keys.secret_key().to_secret_bytes()];
+                secrets.extend(bridge_secret);
+                let data_dir = std::path::Path::new(&cli.data_dir);
+                match pin::unlock(&mut port, pin.trim(), &secrets, data_dir, &pin::Waits::default()) {
+                    Ok(pin::Lock::Open) => {}
+                    Ok(pin::Lock::Locked(why)) => log::error!("{why}"),
+                    Err(e) => panic!("PIN unlock failed: {e}"),
+                }
+            }
+
+            // Bridge session authentication (device-decrypts mode).
             if let Some(ref secret) = bridge_secret {
                 if let Err(e) = authenticate_bridge(&mut port, secret) {
                     panic!("Session authentication failed: {e}");

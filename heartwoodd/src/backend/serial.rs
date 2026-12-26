@@ -11,6 +11,8 @@
 // main.rs / api.rs. That duplication is temporary and will be resolved when
 // those files are refactored (Tasks 7-9) to go through this backend.
 
+mod reconnect;
+
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -23,7 +25,9 @@ use heartwood_common::frame;
 use heartwood_common::types::*;
 
 use crate::serial::RawSerial;
-use super::{BackendError, SigningBackend, Tier};
+use super::{BackendError, SignerInfo, SigningBackend, Tier};
+
+pub use reconnect::Access;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -60,7 +64,22 @@ fn key_refresh_due(may_have_changed: bool, last: Option<Instant>, now: Instant) 
 pub struct SerialBackend {
     serial: Arc<Mutex<RawSerial>>,
     log_tx: broadcast::Sender<String>,
+    /// No request may be sent until the signer is back in step (`reconnect`).
     session_lost: AtomicBool,
+    /// How to get it back. `None` without a bridge secret.
+    access: Option<Access>,
+    progress: Mutex<reconnect::Progress>,
+    /// It was lost because the signer restarts for what it was asked to do.
+    restarting: AtomicBool,
+    /// The signer on the cable refuses the bridge secret.
+    refused: AtomicBool,
+    /// The signer may have dropped the bridge session, though its answers are
+    /// still in step.
+    in_doubt: AtomicBool,
+    /// Whether an identity was locked at the last read of the list.
+    locked: AtomicBool,
+    /// Which board it is, once it has said.
+    signer: Mutex<Option<SignerInfo>>,
     /// Every key PROVISION_LIST named at its last read (`list_masters`,
     /// which startup, the identity routes, `create_master` and the import
     /// route call, or the read after a restore): a restore whose personas
@@ -77,25 +96,37 @@ pub struct SerialBackend {
 
 impl SerialBackend {
     /// Construct a new SerialBackend.
-    pub fn new(serial: Arc<Mutex<RawSerial>>, log_tx: broadcast::Sender<String>) -> Self {
+    pub fn new(
+        serial: Arc<Mutex<RawSerial>>,
+        log_tx: broadcast::Sender<String>,
+        access: Option<Access>,
+    ) -> Self {
         Self {
             serial,
             log_tx,
             session_lost: AtomicBool::new(false),
+            access,
+            progress: Mutex::new(reconnect::Progress::new()),
+            restarting: AtomicBool::new(false),
+            refused: AtomicBool::new(false),
+            in_doubt: AtomicBool::new(false),
+            locked: AtomicBool::new(false),
+            signer: Mutex::new(None),
             listed: Mutex::new(Vec::new()),
             keys_may_have_changed: AtomicBool::new(false),
             last_key_refresh: Mutex::new(None),
         }
     }
 
-    /// Access the underlying serial mutex (needed by the log poller task).
-    pub fn serial(&self) -> &Arc<Mutex<RawSerial>> {
-        &self.serial
-    }
-
     /// Access the log broadcast sender.
     pub fn log_tx(&self) -> &broadcast::Sender<String> {
         &self.log_tx
+    }
+
+    /// Ask the signer which board it is, and for its identities.
+    pub fn identify(&self) -> Result<Vec<Value>, BackendError> {
+        let mut port = self.acquire()?;
+        self.meet(&mut port)
     }
 
     // -- Private helpers -----------------------------------------------------
@@ -115,15 +146,68 @@ impl SerialBackend {
             timeout_secs,
         )?;
 
-        let json: Value = serde_json::from_slice(&resp.payload)
+        self.take_list(&resp.payload)
+    }
+
+    /// The rows of an identity list, noting its keys and whether they are locked.
+    fn take_list(&self, payload: &[u8]) -> Result<Vec<Value>, BackendError> {
+        let json: Value = serde_json::from_slice(payload)
             .map_err(|e| BackendError::Internal(format!("JSON parse failed: {e:?}")))?;
-        match json {
-            Value::Array(arr) => {
-                *self.listed.lock().unwrap_or_else(|p| p.into_inner()) =
-                    super::backup_stream::listed_keys(&arr);
-                Ok(arr)
+        let Value::Array(arr) = json else {
+            return Err(BackendError::Internal("provision list was not a JSON array".into()));
+        };
+        *self.listed.lock().unwrap_or_else(|p| p.into_inner()) =
+            super::backup_stream::listed_keys(&arr);
+        let locked = arr.iter().any(|r| r.get("locked").and_then(Value::as_bool) == Some(true));
+        if self.locked.swap(locked, Ordering::AcqRel) && !locked {
+            // The firmware starts a new session when it unlocks.
+            self.in_doubt.store(true, Ordering::Release);
+        }
+        Ok(arr)
+    }
+
+    /// Ask which board this is, and for its identities. Firmware that does not know
+    /// the first question refuses it with a bare NACK, which would pass for the
+    /// answer to a later request. Asked together, the list is the last to come,
+    /// unless an earlier one is still due. Only a bridge session, just opened, rules
+    /// that out, so without one the first question is left out.
+    fn meet(&self, port: &mut RawSerial) -> Result<Vec<Value>, BackendError> {
+        if self.access.is_some() {
+            self.send(port, FRAME_TYPE_FIRMWARE_INFO, &[])?;
+        }
+        self.send(port, FRAME_TYPE_PROVISION_LIST, &[])?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut signer = None;
+        loop {
+            let resp = self.receive(
+                port,
+                &[FRAME_TYPE_FIRMWARE_INFO_RESPONSE, FRAME_TYPE_NACK, FRAME_TYPE_PROVISION_LIST_RESPONSE],
+                deadline,
+            )?;
+            match resp.frame_type {
+                FRAME_TYPE_FIRMWARE_INFO_RESPONSE => {
+                    signer = serde_json::from_slice::<SignerInfo>(&resp.payload).ok();
+                }
+                FRAME_TYPE_PROVISION_LIST_RESPONSE => {
+                    if let Some(s) = &signer {
+                        log::info!("The signer is a {} on firmware {}", s.board, s.version);
+                    }
+                    *self.signer.lock().unwrap_or_else(|p| p.into_inner()) = signer;
+                    return self.take_list(&resp.payload);
+                }
+                _ => {}
             }
-            _ => Err(BackendError::Internal("provision list was not a JSON array".into())),
+        }
+    }
+
+    /// Why a request is turned away while the session is lost.
+    fn lost(&self) -> BackendError {
+        if self.access.is_none() {
+            BackendError::DeviceSessionLost
+        } else if self.refused.load(Ordering::Acquire) {
+            BackendError::DeviceRefusesBridge
+        } else {
+            BackendError::DeviceReconnecting
         }
     }
 
@@ -132,7 +216,7 @@ impl SerialBackend {
     /// cannot be obtained after all retries.
     fn acquire(&self) -> Result<MutexGuard<'_, RawSerial>, BackendError> {
         if self.session_lost.load(Ordering::Acquire) {
-            return Err(BackendError::DeviceSessionLost);
+            return Err(self.lost());
         }
         for _ in 0..LOCK_RETRIES {
             if let Ok(guard) = self.serial.try_lock() {
@@ -141,7 +225,7 @@ impl SerialBackend {
                 // later request can write to the ambiguous stream.
                 if self.session_lost.load(Ordering::Acquire) {
                     drop(guard);
-                    return Err(BackendError::DeviceSessionLost);
+                    return Err(self.lost());
                 }
                 return Ok(guard);
             }
@@ -154,12 +238,12 @@ impl SerialBackend {
     /// housekeeping so normal NIP-46 requests never contend with refreshes.
     fn try_acquire_once(&self) -> Result<MutexGuard<'_, RawSerial>, BackendError> {
         if self.session_lost.load(Ordering::Acquire) {
-            return Err(BackendError::DeviceSessionLost);
+            return Err(self.lost());
         }
         let guard = self.serial.try_lock().map_err(|_| BackendError::DeviceBusy)?;
         if self.session_lost.load(Ordering::Acquire) {
             drop(guard);
-            return Err(BackendError::DeviceSessionLost);
+            return Err(self.lost());
         }
         Ok(guard)
     }
@@ -168,14 +252,48 @@ impl SerialBackend {
     /// later because Heartwood frames carry no request ID and many management
     /// operations share ACK/NACK response types. The request that discovered
     /// the timeout reports DeviceTimeout; every later request fails before it
-    /// writes until heartwoodd is restarted and opens a fresh serial session.
+    /// writes until the signer is back in step (`reconnect`).
     fn poison_on_timeout(&self) -> BackendError {
-        if !self.session_lost.swap(true, Ordering::AcqRel) {
-            log::error!(
-                "Serial response timed out; disabling the ambiguous session until heartwoodd restarts"
-            );
-        }
+        self.lose_session("The signer did not answer in time");
         BackendError::DeviceTimeout
+    }
+
+    /// The port failed under a request, and has to be opened again.
+    fn port_failed(&self, what: String) -> BackendError {
+        self.lose_session(&what);
+        BackendError::Internal(what)
+    }
+
+    fn lose_session(&self, why: &str) {
+        if self.session_lost.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if self.access.is_some() {
+            log::error!("{why}. Requests are refused until it is back");
+        } else {
+            log::error!("{why}. Without HEARTWOOD_BRIDGE_SECRET, heartwoodd must be restarted to reconnect");
+        }
+    }
+
+    /// The signer has done what it was asked to, and restarts for it. Call this
+    /// with the port held, so that nothing is sent to it first.
+    fn expect_restart(&self) {
+        if self.access.is_some() {
+            log::info!("The signer is restarting");
+            self.restarting.store(true, Ordering::Release);
+            self.session_lost.store(true, Ordering::Release);
+        }
+    }
+
+    fn send(&self, port: &mut RawSerial, frame_type: u8, payload: &[u8]) -> Result<(), BackendError> {
+        let frame_bytes = frame::build_frame(frame_type, payload)
+            .map_err(|e| BackendError::Internal(format!("frame build failed: {e:?}")))?;
+        self.write(port, &frame_bytes)
+    }
+
+    fn write(&self, port: &mut RawSerial, frame_bytes: &[u8]) -> Result<(), BackendError> {
+        port.write_frame_paced(frame_bytes)
+            .map_err(|e| self.port_failed(format!("serial write failed: {e}")))
     }
 
     /// Send a frame and wait for a response whose type is one of `expected_types`.
@@ -194,11 +312,17 @@ impl SerialBackend {
         expected_types: &[u8],
         timeout_secs: u64,
     ) -> Result<frame::Frame, BackendError> {
-        port.write_frame_paced(frame_bytes)
-            .map_err(|e| BackendError::Internal(format!("serial write failed: {e}")))?;
+        self.write(port, frame_bytes)?;
+        self.receive(port, expected_types, Instant::now() + Duration::from_secs(timeout_secs))
+    }
 
-        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-
+    /// The reading half of `send_and_receive`.
+    fn receive(
+        &self,
+        port: &mut RawSerial,
+        expected_types: &[u8],
+        deadline: Instant,
+    ) -> Result<frame::Frame, BackendError> {
         loop {
             if Instant::now() > deadline {
                 return Err(self.poison_on_timeout());
@@ -214,14 +338,14 @@ impl SerialBackend {
                     }
                     // Got magic -- read header (type + length_u16_be).
                     let mut header = [0u8; 3];
-                    self.read_exact_deadline(&mut port.file, &mut header, deadline)?;
+                    self.read_exact_deadline(port, &mut header, deadline)?;
                     let resp_type = header[0];
                     let length = u16::from_be_bytes([header[1], header[2]]) as usize;
                     if length > MAX_PAYLOAD_SIZE {
                         continue;
                     }
                     let mut body = vec![0u8; length + 4]; // payload + CRC32
-                    self.read_exact_deadline(&mut port.file, &mut body, deadline)?;
+                    self.read_exact_deadline(port, &mut body, deadline)?;
 
                     // Reassemble into a complete frame buffer for parse_frame.
                     let mut buf = Vec::with_capacity(5 + length + 4);
@@ -232,6 +356,11 @@ impl SerialBackend {
 
                     match frame::parse_frame(&buf) {
                         Ok(f) => {
+                            if f.frame_type == FRAME_TYPE_NACK
+                                && f.payload == heartwood_common::backup::BACKUP_NACK_AUTH
+                            {
+                                self.in_doubt.store(true, Ordering::Release);
+                            }
                             if expected_types.contains(&f.frame_type) {
                                 return Ok(f);
                             }
@@ -243,19 +372,18 @@ impl SerialBackend {
                         Err(_) => continue,
                     }
                 }
+                Ok(_) if port.is_gone() => return Err(self.port_failed("serial read error: the port has gone".into())),
                 Ok(_) => {}
                 Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
-                Err(e) => {
-                    return Err(BackendError::Internal(format!("serial read error: {e}")));
-                }
+                Err(e) => return Err(self.port_failed(format!("serial read error: {e}"))),
             }
         }
     }
 
-    /// Read exactly `buf.len()` bytes from `file`, respecting `deadline`.
+    /// Read exactly `buf.len()` bytes from `port`, respecting `deadline`.
     fn read_exact_deadline(
         &self,
-        file: &mut std::fs::File,
+        port: &mut RawSerial,
         buf: &mut [u8],
         deadline: Instant,
     ) -> Result<(), BackendError> {
@@ -264,13 +392,12 @@ impl SerialBackend {
             if Instant::now() > deadline {
                 return Err(self.poison_on_timeout());
             }
-            match file.read(&mut buf[pos..]) {
+            match port.read(&mut buf[pos..]) {
                 Ok(n) if n > 0 => pos += n,
+                Ok(_) if port.is_gone() => return Err(self.port_failed("serial read failed: the port has gone".into())),
                 Ok(_) => {}
                 Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
-                Err(e) => {
-                    return Err(BackendError::Internal(format!("serial read failed: {e}")));
-                }
+                Err(e) => return Err(self.port_failed(format!("serial read failed: {e}"))),
             }
         }
         Ok(())
@@ -341,11 +468,11 @@ impl SerialBackend {
                     flush_log_line(&mut log_line_buf);
 
                     let mut header = [0u8; 3];
-                    self.read_exact_deadline(&mut port.file, &mut header, deadline)?;
+                    self.read_exact_deadline(port, &mut header, deadline)?;
                     let resp_type = header[0];
                     let length = u16::from_be_bytes([header[1], header[2]]) as usize;
                     let mut body = vec![0u8; length + 4];
-                    self.read_exact_deadline(&mut port.file, &mut body, deadline)?;
+                    self.read_exact_deadline(port, &mut body, deadline)?;
 
                     let mut buf = Vec::with_capacity(5 + length + 4);
                     buf.extend_from_slice(&MAGIC_BYTES);
@@ -381,6 +508,9 @@ impl SerialBackend {
                                 FRAME_TYPE_NACK => {
                                     let reason = String::from_utf8_lossy(&f.payload).trim().to_string();
                                     return if reason.is_empty() {
+                                        // Also what a signer says that has dropped
+                                        // the bridge session.
+                                        self.in_doubt.store(true, Ordering::Release);
                                         Err(BackendError::Denied)
                                     } else {
                                         Err(BackendError::Internal(format!(
@@ -396,11 +526,10 @@ impl SerialBackend {
                         Err(_) => continue,
                     }
                 }
+                Ok(_) if port.is_gone() => return Err(self.port_failed("serial read error: the port has gone".into())),
                 Ok(_) => {}
                 Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
-                Err(e) => {
-                    return Err(BackendError::Internal(format!("serial read error: {e}")));
-                }
+                Err(e) => return Err(self.port_failed(format!("serial read error: {e}"))),
             }
         }
     }
@@ -519,7 +648,7 @@ mod timeout_tests {
         let file = std::fs::File::open("/dev/null").expect("open test file");
         let serial = Arc::new(Mutex::new(RawSerial { file }));
         let (log_tx, _) = broadcast::channel(1);
-        let backend = SerialBackend::new(serial, log_tx);
+        let backend = SerialBackend::new(serial, log_tx, None);
         assert!(backend.signing_pubkeys().is_empty());
         *backend.listed.lock().unwrap() = vec![[1u8; 32], [2u8; 32]];
         assert_eq!(backend.signing_pubkeys(), vec![[1u8; 32], [2u8; 32]]);
@@ -533,7 +662,7 @@ mod timeout_tests {
         let file = std::fs::File::open("/dev/null").expect("open test file");
         let serial = Arc::new(Mutex::new(RawSerial { file }));
         let (log_tx, _) = broadcast::channel(1);
-        let backend = SerialBackend::new(Arc::clone(&serial), log_tx);
+        let backend = SerialBackend::new(Arc::clone(&serial), log_tx, None);
         backend.keys_may_have_changed.store(true, Ordering::Relaxed);
 
         let _held = serial.lock().unwrap();
@@ -549,7 +678,7 @@ mod timeout_tests {
         let file = std::fs::File::open("/dev/null").expect("open test file");
         let serial = Arc::new(Mutex::new(RawSerial { file }));
         let (log_tx, _) = broadcast::channel(1);
-        let backend = SerialBackend::new(serial, log_tx);
+        let backend = SerialBackend::new(serial, log_tx, None);
 
         assert!(backend.acquire().is_ok());
         assert!(matches!(backend.poison_on_timeout(), BackendError::DeviceTimeout));
@@ -652,6 +781,10 @@ impl SigningBackend for SerialBackend {
         Tier::Hard
     }
 
+    fn signer_info(&self) -> Option<SignerInfo> {
+        self.signer.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
     fn is_locked(&self) -> bool {
         // The ESP32 manages its own lock state (button-required). The Pi-side
         // concept of "locked" does not apply in Hard mode.
@@ -704,8 +837,7 @@ impl SigningBackend for SerialBackend {
             .map_err(|e| BackendError::Internal(format!("frame build failed: {e:?}")))?;
 
         let mut port = self.acquire()?;
-        port.write_frame_paced(&frame_bytes)
-            .map_err(|e| BackendError::Internal(format!("serial write failed: {e}")))?;
+        self.write(&mut port, &frame_bytes)?;
 
         // The firmware signs the envelope inline and returns
         // SIGN_ENVELOPE_RESPONSE with the signed event JSON.
@@ -778,6 +910,7 @@ impl SigningBackend for SerialBackend {
 
         let mut port = self.acquire()?;
         self.send_and_receive(&mut port, &frame_bytes, &[FRAME_TYPE_ACK], 120)?;
+        self.expect_restart();
         Ok(())
     }
 
@@ -931,6 +1064,7 @@ impl SigningBackend for SerialBackend {
         if resp.frame_type == FRAME_TYPE_NACK {
             return Err(BackendError::Denied);
         }
+        self.expect_restart();
         Ok(())
     }
 
@@ -1091,6 +1225,7 @@ impl SigningBackend for SerialBackend {
             ));
         }
 
+        self.expect_restart();
         Ok(())
     }
 }

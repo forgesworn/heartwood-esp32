@@ -85,7 +85,7 @@ pub fn unlock(
     let withheld =
         |why: String| Ok(Lock::Locked(format!("HEARTWOOD_PIN was not sent: {why} The signer stays locked.")));
 
-    let mut link = Link { port, seen: Vec::new(), waits };
+    let mut link = Link::new(port, waits);
     let identities = match link.ask()? {
         Some(Signer::Locked { identities }) => identities,
         Some(Signer::Open) => {
@@ -196,15 +196,19 @@ enum Signer {
     Locked { identities: u32 },
 }
 
-/// The port before it is shared, with whatever has been read and not yet used.
-struct Link<'a> {
+/// The port while nothing else uses it, with whatever has been read and not yet used.
+pub(crate) struct Link<'a> {
     port: &'a mut RawSerial,
     seen: Vec<u8>,
     waits: &'a Waits,
 }
 
-impl Link<'_> {
-    fn send(&mut self, frame_type: u8, payload: &[u8]) -> Result<(), String> {
+impl<'a> Link<'a> {
+    pub(crate) fn new(port: &'a mut RawSerial, waits: &'a Waits) -> Self {
+        Self { port, seen: Vec::new(), waits }
+    }
+
+    pub(crate) fn send(&mut self, frame_type: u8, payload: &[u8]) -> Result<(), String> {
         let bytes = frame::build_frame(frame_type, payload).map_err(|e| format!("frame build failed: {e:?}"))?;
         self.port.write_frame_paced(&bytes).map_err(|e| format!("serial write failed: {e}"))
     }
@@ -280,7 +284,7 @@ impl Link<'_> {
     }
 
     /// The next whole frame, or `None` at `until`.
-    fn next_frame(&mut self, until: Instant) -> Result<Option<Frame>, String> {
+    pub(crate) fn next_frame(&mut self, until: Instant) -> Result<Option<Frame>, String> {
         let mut heard = Instant::now();
         loop {
             if let Some(f) = self.take_frame(heard.elapsed() < self.waits.quiet) {
@@ -291,8 +295,8 @@ impl Link<'_> {
             }
             let mut buf = [0u8; 512];
             match self.port.read(&mut buf) {
-                // A port that has gone away answers at once: do not spin on it.
-                Ok(0) => std::thread::sleep(Duration::from_millis(5)),
+                Ok(0) if self.port.is_gone() => return Err("serial read error: the port has gone".into()),
+                Ok(0) => {}
                 Ok(n) => {
                     self.seen.extend_from_slice(&buf[..n]);
                     heard = Instant::now();
@@ -574,7 +578,7 @@ mod tests {
     #[test]
     fn a_signer_opened_by_something_else_did_not_refuse_the_pin() {
         let dir = tempfile::tempdir().unwrap();
-        let signer = Signer::plug_in(Board { opened_first: true, ..Board::locked_with(RIGHT) });
+        let signer = Signer::plug_in(Board { opens_on: Some(FRAME_TYPE_PIN_UNLOCK), ..Board::locked_with(RIGHT) });
         assert_eq!(send(&signer, RIGHT, &[BUNKER], dir.path()), Ok(Lock::Open));
         assert!(!dir.path().join(RECORD_FILENAME).exists());
     }

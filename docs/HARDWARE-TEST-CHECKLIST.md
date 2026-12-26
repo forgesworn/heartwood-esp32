@@ -4946,3 +4946,39 @@ from the board's log (`attempt n/5`).
 
 6. **Old firmware.** If a board with v0.8 to v0.14 is to hand, repeat items 1 to
    3 without a bridge secret.
+
+## 56. The bridge finds its signer again (added 2026-12-26, NOT YET BENCH-RUN)
+
+`heartwoodd` used to need a restart whenever the signer stopped answering,
+restarted or was replugged. It now turns requests away until the signer is back,
+then opens the port and the bridge session again. The tests in
+`heartwoodd/tests/reconnect.rs` use a simulated signer on a pseudo-terminal, which
+says nothing about how a real port goes away, what name it comes back with, or
+whether opening it restarts a board. Do not restart `heartwoodd` in any item.
+Repeat items 1 to 3 on a board with its own USB (V4 or C6, with `--port` under
+`/dev/serial/by-id/`) and on one behind a USB serial chip (V3 or T-Display).
+
+1. **The cable.** Pull it, wait ten seconds, put it back. `/api/status` answers 503
+   with `reconnecting`, then 200 again, and an app can sign.
+
+2. **A restart.** Press the board's reset button. The same, though the first
+   request on a V3 or T-Display may be refused.
+
+3. **One restart only.** After item 1 the board's `last_reset` and uptime show
+   that being opened again did not restart it. If it did, the log must not show
+   it going round and round.
+
+4. **A battery.** On a board with one, pull the cable while a card waits for the
+   button, put it back, then press. The next change made through the API gets its
+   own answer.
+
+5. **A long silence.** On a signer that uses WiFi as well, leave a card on the
+   screen until the request over the cable times out, then answer it. The bridge
+   carries on, and the late answer is not taken for another request's.
+
+6. **Another signer.** Plug a board with another bridge secret into the same port.
+   Every request answers 503 saying that it refuses the secret. Put the first one
+   back and it works.
+
+7. **Changes that restart it.** Remove an identity and update the firmware through
+   the API. Both report success, and `/api/status` shows the new firmware version.

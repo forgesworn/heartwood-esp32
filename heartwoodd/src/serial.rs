@@ -77,6 +77,17 @@ impl RawSerial {
         Ok(Self { file })
     }
 
+    /// What stands in for a port that has gone: it reads as empty.
+    pub fn closed() -> std::io::Result<Self> {
+        Ok(Self { file: File::open("/dev/null")? })
+    }
+
+    /// Whether the port has gone: the cable was pulled, or a board with its own USB
+    /// restarted. Reading one gives nothing, as a quiet signer does.
+    pub fn is_gone(&self) -> bool {
+        termios::tcgetattr(&self.file).is_err()
+    }
+
     /// Write one complete Heartwood frame using the measured cadence shared
     /// with Sapwood and sign-test. Native USB and UART-backed boards can lose
     /// bytes when a frame larger than the firmware's receive ring is burst in

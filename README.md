@@ -434,6 +434,22 @@ most twice.
 
 The note does not contain the PIN.
 
+**When the signer goes away.** If the signer stops answering, restarts, or has its
+cable pulled, `heartwoodd` turns requests away until it is back, then carries on
+by itself. A request that was cut short is not sent again, since the signer may
+have acted on it. This needs `HEARTWOOD_BRIDGE_SECRET`. Without it, `heartwoodd`
+has to be restarted.
+
+- A board with its own USB, such as the Heltec V4 or a C6, can come back as
+  another port, `/dev/ttyACM1` say. Give `--port` the board's path under
+  `/dev/serial/by-id/`, which stays the same.
+- A signer that comes back locked stays locked until a phone unlocks it or
+  `heartwoodd` restarts.
+- Whatever answers on that port is sent the bridge secret, as it is when
+  `heartwoodd` starts. Keep the cable where only you can reach it.
+- `heartwoodd` serves whichever identities the signer comes back with, but writes
+  `bunker-uri.txt` only when it starts. Restart it after adding or removing one.
+
 Other flags and their defaults: `--mode auto|hard|soft` (`auto` probes the
 serial port and falls back to Soft mode), `--port /dev/ttyACM0`, `--baud 115200`,
 `--data-dir /var/lib/heartwood`, `--relays wss://relay.damus.io,wss://nos.lol`,
@@ -442,13 +458,14 @@ serial port and falls back to Soft mode), `--port /dev/ttyACM0`, `--baud 115200`
 (off), and the one-shot `--vault-enable` / `--vault-disable`. The API is plain
 HTTP, so keep it on loopback and reach it through an SSH tunnel or a TLS proxy.
 
-Management API on `:3100` (bearer token required except where noted):
+Management API on `:3100` (bearer token required except where noted). While
+`heartwoodd` is getting the signer back, it answers 503 with `"reconnecting": true`:
 
 | Route | Purpose |
 |-------|---------|
 | `GET /api/info` | Tier, locked state, relays, uptime (no token) |
 | `GET /api/logs` | WebSocket log stream; token as `?token=` |
-| `GET /api/status` | Masters and daemon summary |
+| `GET /api/status` | Masters, daemon summary, and in Hard mode the signer's board and firmware (`{"signer": {"board", "version"}}`, if it says) |
 | `POST /api/masters`, `DELETE /api/masters/{slot}` | Add or remove a master |
 | `GET`/`POST /api/slots/{master}` | List or create connection slots (`{"label": ...}`) |
 | `PUT`/`DELETE /api/slots/{master}/{index}` | Update (label, policy, and in Hard mode `bound_identity`: the persona's 64-hex pubkey) or revoke a slot |

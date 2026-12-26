@@ -14,8 +14,14 @@
 // lost session stays lost until heartwoodd restarts.
 //
 // The request that was cut short is never sent again. It may have been done.
+//
+// A signer sealed with a PIN or a vault key comes back locked, and is given them
+// again as it is at start-up. The fifth wrong PIN erases it, so `pin::unlock` keeps
+// a record: a PIN that was refused is never sent again, and one that got no answer
+// goes out twice at most, however often the signer comes back.
 
 use std::io::Read;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -24,8 +30,9 @@ use zeroize::Zeroizing;
 use heartwood_common::types::*;
 
 use super::SerialBackend;
-use crate::pin::{Link, Waits};
+use crate::pin::{self, Link, Lock, Waits};
 use crate::serial::RawSerial;
+use crate::vault;
 
 /// For a SESSION_ACK, before asking again. A busy signer keeps every question, in
 /// a buffer of 4 KB.
@@ -49,11 +56,37 @@ const OPEN: u8 = 0x00;
 /// SESSION_ACK: the signer has no secret to compare with, as after a factory reset.
 const NO_SECRET: u8 = 0x02;
 
-/// Where the signer is, and the secret it shares with this bridge.
+/// Where the signer is, the secret it shares with this bridge, and what the bridge
+/// has to unlock it with.
 pub struct Access {
     pub path: String,
     pub baud: u32,
     pub secret: Zeroizing<[u8; 32]>,
+    pub pin: Option<Zeroizing<String>>,
+    /// For the record of PINs sent, as `pin::unlock` wants them.
+    pub secrets: Zeroizing<Vec<[u8; 32]>>,
+    /// Where that record is kept.
+    pub data_dir: PathBuf,
+    /// The vault key, if this file exists.
+    pub vault_key: PathBuf,
+}
+
+impl Access {
+    fn can_unlock(&self) -> bool {
+        self.pin.is_some() || self.vault_key.exists()
+    }
+
+    /// Try the PIN, then the vault key, over an open session. Whether either opened
+    /// it, or `Err` if the signer stopped answering.
+    fn unlock(&self, port: &mut RawSerial) -> Result<bool, String> {
+        if let Some(pin) = &self.pin {
+            match pin::unlock(port, pin, &self.secrets, &self.data_dir, &Waits::default())? {
+                Lock::Open => return Ok(true),
+                Lock::Locked(why) => log::error!("{why}"),
+            }
+        }
+        Ok(vault::unlock(port, &self.vault_key))
+    }
 }
 
 /// How far `tend` has got.
@@ -72,16 +105,28 @@ pub(super) struct Progress {
     look_again: Duration,
     /// When a session in doubt was last checked.
     checked: Option<Instant>,
+    /// Neither the PIN nor the vault key opened it, since it was lost or its port
+    /// was opened.
+    tried: bool,
 }
 
 impl Progress {
     pub(super) fn new() -> Self {
         let now = Instant::now();
-        Self { needed: 0, unanswered: 0, ask_at: now, open_at: now, look_again: LOOK_AGAIN, checked: None }
+        Self {
+            needed: 0,
+            unanswered: 0,
+            ask_at: now,
+            open_at: now,
+            look_again: LOOK_AGAIN,
+            checked: None,
+            tried: false,
+        }
     }
 
     /// The port opened. A board that goes away each time gets longer and longer.
     fn opened(&mut self, now: Instant) {
+        self.tried = false;
         self.open_at = now + self.look_again;
         self.look_again = (self.look_again * 2).min(LOOK_AGAIN_MAX);
         self.ask_at = now;
@@ -103,6 +148,8 @@ impl SerialBackend {
             let mut progress = self.progress.lock().unwrap_or_else(|p| p.into_inner());
             if port.is_gone() {
                 self.lose_session("The signer's port has gone");
+            } else if self.locked_again.swap(false, Ordering::AcqRel) && access.can_unlock() {
+                self.lose_session("The signer has restarted, and is locked");
             }
             if self.session_lost.load(Ordering::Acquire) {
                 if let Err(why) = self.recover(&mut port, access, &mut progress) {
@@ -180,6 +227,13 @@ impl SerialBackend {
         // Before the list, which may raise it again.
         self.in_doubt.store(false, Ordering::Release);
         self.meet(port).map_err(|e| e.to_string())?;
+        if status == OPEN && self.locked.load(Ordering::Acquire) && !p.tried && access.can_unlock() {
+            // If neither opens it, it can still be managed as it is.
+            p.tried = !access.unlock(port)?;
+            return Err("it has been given the PIN or the vault key, which may have ended the session".into());
+        }
+        p.tried = false;
+        self.locked_again.store(false, Ordering::Release);
         // The list came after every SESSION_ACK there was.
         (p.needed, p.unanswered) = (0, 0);
         if status == NO_SECRET {
@@ -210,6 +264,11 @@ impl SerialBackend {
                 p.answered();
                 if status == OPEN {
                     log::debug!("Bridge session checked");
+                    if access.can_unlock() {
+                        // A signer that has restarted refuses requests for being
+                        // locked too, and may be so unnoticed.
+                        self.list_masters_on_port(port, 10).map_err(|e| e.to_string())?;
+                    }
                 } else {
                     log::warn!("The signer did not open the bridge session again (status 0x{status:02x})");
                 }
@@ -240,6 +299,7 @@ mod signer;
 /// `tests/reconnect.rs`.
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::sync::{Arc, Mutex};
 
     use tokio::sync::broadcast;
@@ -248,10 +308,25 @@ mod tests {
     use super::*;
     use crate::backend::{BackendError, SigningBackend};
 
+    const RIGHT: &str = "4719";
+    const WRONG: &str = "1111";
+
     fn bridge(signer: &Signer) -> SerialBackend {
+        bridge_with(signer, None, &signer.path.with_file_name("no such folder"))
+    }
+
+    fn bridge_with(signer: &Signer, pin: Option<&str>, data_dir: &Path) -> SerialBackend {
         let path = signer.path.to_str().unwrap().to_string();
         let port = RawSerial::open(&path, 115_200).unwrap();
-        let access = Access { path, baud: 115_200, secret: Zeroizing::new(SECRET) };
+        let access = Access {
+            path,
+            baud: 115_200,
+            secret: Zeroizing::new(SECRET),
+            pin: pin.map(|p| Zeroizing::new(p.to_string())),
+            secrets: Zeroizing::new(vec![[7; 32]]),
+            data_dir: data_dir.into(),
+            vault_key: data_dir.join(vault::VAULT_KEY_FILENAME),
+        };
         let backend = SerialBackend::new(Arc::new(Mutex::new(port)), broadcast::channel(16).0, Some(access));
         // As at start-up, where the session is opened first.
         backend.in_doubt.store(true, Ordering::Release);
@@ -429,6 +504,134 @@ mod tests {
         );
         // The relays are asked for whatever this names, every five seconds.
         assert_eq!(backend.signing_pubkeys().len(), 2);
+    }
+
+    /// A signer that start-up has unlocked, and that locks when it restarts.
+    fn unlocked_with(pin: &'static str) -> Board {
+        Board { locked: false, ..Board::locked_with(pin) }
+    }
+
+    fn comes_back(backend: &SerialBackend, signer: &mut Signer) {
+        signer.unplug();
+        signer.plug_back();
+        backend.tend();
+        tend_until(backend, "the signer to be back", || !lost(backend));
+    }
+
+    #[test]
+    fn a_signer_that_comes_back_locked_is_unlocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut signer = Signer::plug_in(unlocked_with(RIGHT));
+        let backend = bridge_with(&signer, Some(RIGHT), dir.path());
+        for times in 1..=6 {
+            comes_back(&backend, &mut signer);
+            assert_eq!(signer.board().pins, vec![RIGHT; times]);
+            assert_eq!(sign(&backend, "again").unwrap(), "again");
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "nothing is held against a right PIN");
+    }
+
+    #[test]
+    fn one_that_restarts_as_soon_as_it_is_unlocked_is_unlocked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut signer = Signer::plug_in(unlocked_with(RIGHT));
+        let backend = bridge_with(&signer, Some(RIGHT), dir.path());
+        signer.unplug();
+        signer.plug_back();
+        for times in 1..=6 {
+            tend_until(&backend, "it to be unlocked", || !signer.board().locked);
+            assert!(lost(&backend));
+            assert_eq!(signer.board().pins, vec![RIGHT; times]);
+            signer.power_cut();
+        }
+        tend_until(&backend, "the signer to be back", || !lost(&backend));
+        assert_eq!(sign(&backend, "again").unwrap(), "again");
+    }
+
+    #[test]
+    fn a_wrong_pin_goes_out_once_whatever_else_unlocks_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut signer = Signer::plug_in(unlocked_with(RIGHT));
+        let backend = bridge_with(&signer, Some(WRONG), dir.path());
+        for restart in 0..8 {
+            if restart % 2 == 0 {
+                comes_back(&backend, &mut signer);
+            } else {
+                // Behind a port that stays up. Sapwood asks for the list.
+                signer.power_cut();
+                backend.list_masters().unwrap();
+                backend.tend();
+                tend_until(&backend, "the signer to be back", || !lost(&backend));
+            }
+            // Still locked, and not kept from being managed.
+            assert!(signer.board().locked);
+            assert_eq!(backend.list_masters().unwrap()[0]["locked"], true);
+            // A phone unlocks it, which may or may not clear the count.
+            {
+                let mut board = signer.board();
+                (board.locked, board.session) = (false, false);
+            }
+            backend.list_masters().unwrap();
+        }
+        let board = signer.board();
+        assert_eq!((&board.pins[..], board.count, board.erased), (&[WRONG.to_string()][..], 1, false));
+    }
+
+    #[test]
+    fn a_vault_key_opens_it_too_even_with_an_old_pin_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join(vault::VAULT_KEY_FILENAME);
+        std::fs::write(&key, "5a".repeat(32)).unwrap();
+        let mut signer = Signer::plug_in(Board { pin: None, vault: Some([0x5a; 32]), ..unlocked_with("") });
+        let backend = bridge_with(&signer, Some(WRONG), dir.path());
+        for _ in 0..6 {
+            comes_back(&backend, &mut signer);
+            assert_eq!(sign(&backend, "again").unwrap(), "again");
+        }
+        assert_eq!(signer.board().pins, [WRONG]);
+
+        // Another key is refused once each time, and costs nothing.
+        std::fs::write(&key, "77".repeat(32)).unwrap();
+        for times in 1..=3 {
+            signer.board().read.clear();
+            comes_back(&backend, &mut signer);
+            assert_eq!(signer.board().was_sent(FRAME_TYPE_VAULT_UNLOCK), 1, "round {times}");
+            assert_eq!(backend.list_masters().unwrap()[0]["locked"], true);
+        }
+        assert_eq!(signer.board().pins, [WRONG]);
+    }
+
+    #[test]
+    fn one_that_restarts_unnoticed_is_unlocked_once_it_refuses_a_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let signer = Signer::plug_in(unlocked_with(RIGHT));
+        let backend = bridge_with(&signer, Some(RIGHT), dir.path());
+        signer.power_cut();
+        assert!(matches!(sign(&backend, "refused"), Err(BackendError::Denied)));
+        tend_until(&backend, "it to be unlocked", || !signer.board().locked && !lost(&backend));
+        assert_eq!(sign(&backend, "again").unwrap(), "again");
+        assert_eq!(signer.board().pins, [RIGHT]);
+    }
+
+    #[test]
+    fn only_the_signer_it_is_paired_with_is_sent_the_pin_or_the_vault_key() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(vault::VAULT_KEY_FILENAME), "5a".repeat(32)).unwrap();
+        for (secret, asked) in [
+            (Some([1; 32]), &[FRAME_TYPE_SESSION_AUTH][..]),
+            (None, &[FRAME_TYPE_SESSION_AUTH, FRAME_TYPE_FIRMWARE_INFO, FRAME_TYPE_PROVISION_LIST][..]),
+        ] {
+            let mut signer = Signer::plug_in(unlocked_with(RIGHT));
+            let backend = bridge_with(&signer, Some(RIGHT), dir.path());
+            signer.unplug();
+            signer.board().secret = secret;
+            signer.board().read.clear();
+            signer.plug_back();
+            for _ in 0..20 {
+                backend.tend();
+            }
+            assert_eq!(signer.board().read, asked, "{secret:?}");
+        }
     }
 
     #[test]

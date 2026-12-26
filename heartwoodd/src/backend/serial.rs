@@ -78,6 +78,9 @@ pub struct SerialBackend {
     in_doubt: AtomicBool,
     /// Whether an identity was locked at the last read of the list.
     locked: AtomicBool,
+    /// It has locked since, which it does only by restarting, and nothing has been
+    /// done about it yet.
+    locked_again: AtomicBool,
     /// Which board it is, once it has said.
     signer: Mutex<Option<SignerInfo>>,
     /// Every key PROVISION_LIST named at its last read (`list_masters`,
@@ -111,6 +114,7 @@ impl SerialBackend {
             refused: AtomicBool::new(false),
             in_doubt: AtomicBool::new(false),
             locked: AtomicBool::new(false),
+            locked_again: AtomicBool::new(false),
             signer: Mutex::new(None),
             listed: Mutex::new(Vec::new()),
             keys_may_have_changed: AtomicBool::new(false),
@@ -123,10 +127,13 @@ impl SerialBackend {
         &self.log_tx
     }
 
-    /// Ask the signer which board it is, and for its identities.
+    /// Ask the signer which board it is, and for its identities. For start-up,
+    /// where everything there is to unlock it with has just been tried.
     pub fn identify(&self) -> Result<Vec<Value>, BackendError> {
         let mut port = self.acquire()?;
-        self.meet(&mut port)
+        let masters = self.meet(&mut port)?;
+        self.locked_again.store(false, Ordering::Release);
+        Ok(masters)
     }
 
     // -- Private helpers -----------------------------------------------------
@@ -158,10 +165,15 @@ impl SerialBackend {
         };
         *self.listed.lock().unwrap_or_else(|p| p.into_inner()) =
             super::backup_stream::listed_keys(&arr);
-        let locked = arr.iter().any(|r| r.get("locked").and_then(Value::as_bool) == Some(true));
-        if self.locked.swap(locked, Ordering::AcqRel) && !locked {
+        // The same rows as `pin::unlock` goes by.
+        let locked = arr
+            .iter()
+            .any(|r| !crate::is_persona_row(r) && r.get("locked").and_then(Value::as_bool) == Some(true));
+        match (self.locked.swap(locked, Ordering::AcqRel), locked) {
             // The firmware starts a new session when it unlocks.
-            self.in_doubt.store(true, Ordering::Release);
+            (true, false) => self.in_doubt.store(true, Ordering::Release),
+            (false, true) => self.locked_again.store(true, Ordering::Release),
+            _ => {}
         }
         Ok(arr)
     }
@@ -189,10 +201,12 @@ impl SerialBackend {
                     signer = serde_json::from_slice::<SignerInfo>(&resp.payload).ok();
                 }
                 FRAME_TYPE_PROVISION_LIST_RESPONSE => {
-                    if let Some(s) = &signer {
+                    let mut known = self.signer.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(s) = signer.as_ref().filter(|s| known.as_ref() != Some(*s)) {
                         log::info!("The signer is a {} on firmware {}", s.board, s.version);
                     }
-                    *self.signer.lock().unwrap_or_else(|p| p.into_inner()) = signer;
+                    *known = signer;
+                    drop(known);
                     return self.take_list(&resp.payload);
                 }
                 _ => {}

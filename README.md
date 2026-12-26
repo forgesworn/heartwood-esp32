@@ -415,16 +415,17 @@ Secrets are read from the environment, not argv, so they stay out of
 | `HEARTWOOD_BUNKER_SECRET` | `--bunker-secret` | Relay-layer transport key (nsec or hex). Required in Hard mode; Soft mode generates an ephemeral one if omitted. It holds no signing authority. |
 | `HEARTWOOD_BRIDGE_SECRET` | `--bridge-secret` | 64-hex session secret that must match the device's stored bridge secret |
 | `HEARTWOOD_API_TOKEN` | `--api-token` | Bearer token for `/api/*`. If unset, one is generated into `<data-dir>/api-token` (mode 0600) |
-| `HEARTWOOD_PIN` | `--pin` | Boot PIN (4-8 digits), sent at start-up to a signer that says it is locked. See below |
+| `HEARTWOOD_PIN` | `--pin` | Boot PIN (4-8 digits), sent to a signer that says it is locked. See below |
 
 **The boot PIN.** The signer erases itself on the fifth wrong PIN, and it counts
 them through restarts. So `heartwoodd` notes each try in `<data-dir>/pin-refused`
-before it sends the PIN. It does not send a PIN that was refused again: it logs
-why, and runs on with the signer locked. A PIN that gets no answer goes out at
-most twice.
+before it sends the PIN. A PIN that was refused, or that got no answer twice, is
+not sent again: `heartwoodd` logs why, and runs on with the signer locked.
+Unlocking the signer with a phone does not change that, because the signer keeps
+its count when you do.
 
-- To correct a wrong PIN, change `HEARTWOOD_PIN` and restart. If you changed the
-  signer's PIN to match instead, delete `pin-refused` first.
+- To correct a wrong PIN, change `HEARTWOOD_PIN` and restart. If the PIN was right
+  all along, or you changed the signer's PIN to match, delete `pin-refused` first.
 - `heartwoodd` must be able to write to `--data-dir`, or it does not send the PIN
   at all. The folder must also outlast a restart. In a container, that means a
   volume: without the note, every start can use another try.
@@ -443,10 +444,12 @@ has to be restarted.
 - A board with its own USB, such as the Heltec V4 or a C6, can come back as
   another port, `/dev/ttyACM1` say. Give `--port` the board's path under
   `/dev/serial/by-id/`, which stays the same.
-- A signer that comes back locked stays locked until a phone unlocks it or
-  `heartwoodd` restarts.
-- Whatever answers on that port is sent the bridge secret, as it is when
-  `heartwoodd` starts. Keep the cable where only you can reach it.
+- A signer that comes back locked is given `HEARTWOOD_PIN`, then the vault key, as
+  when `heartwoodd` starts. The rules above hold: a PIN that was refused is not
+  sent again. This needs firmware 0.15 or later.
+- Whatever answers on that port is sent the bridge secret, and if it takes that
+  and says that it is locked, the PIN and the vault key. Keep the cable where only
+  you can reach it.
 - `heartwoodd` serves whichever identities the signer comes back with, but writes
   `bunker-uri.txt` only when it starts. Restart it after adding or removing one.
 

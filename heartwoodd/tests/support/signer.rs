@@ -313,6 +313,7 @@ fn answer(board: &Mutex<Board>, frame: &Frame) -> Option<(u8, Vec<u8>)> {
             ack
         }
         FRAME_TYPE_VAULT_UNLOCK if !b.locked => nack("already unlocked"),
+        FRAME_TYPE_VAULT_UNLOCK if !b.session => nack("bridge auth required"),
         FRAME_TYPE_VAULT_UNLOCK if b.vault.is_some_and(|key| key[..] == frame.payload[..]) => {
             (b.locked, b.count, b.session) = (false, 0, false);
             ack

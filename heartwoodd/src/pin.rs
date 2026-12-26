@@ -1,6 +1,7 @@
 // heartwoodd/src/pin.rs
 //
-// The boot PIN, sent at start-up when HEARTWOOD_PIN is set.
+// The boot PIN, sent when HEARTWOOD_PIN is set: at start-up, and when the signer
+// comes back locked.
 //
 // The signer counts a PIN before it checks it, keeps the count through a
 // restart, and erases itself on the fifth wrong one. heartwoodd runs under a
@@ -11,7 +12,9 @@
 //     one answers PIN_UNLOCK with the same bare NACK as a wrong PIN.
 //   * Remember. The try is written to <data-dir>/pin-refused before the PIN is
 //     sent, so being killed halfway still counts. A refused PIN is not sent
-//     again, and one that got no answer goes out at most twice.
+//     again, and one that got no answer goes out at most twice. Only the signer
+//     accepting this PIN clears that. Finding it open does not: a phone can
+//     unlock it, and it keeps its count when one does.
 //
 // Neither makes a wrong PIN free. The signer does not say how many tries are
 // left, so one send can still be the fifth.
@@ -88,10 +91,7 @@ pub fn unlock(
     let mut link = Link::new(port, waits);
     let identities = match link.ask()? {
         Some(Signer::Locked { identities }) => identities,
-        Some(Signer::Open) => {
-            file.settle();
-            return Ok(Lock::Open);
-        }
+        Some(Signer::Open) => return Ok(Lock::Open),
         None => {
             return Err(format!(
                 "the signer did not say within {} s whether it is locked, so HEARTWOOD_PIN was not sent",
@@ -164,13 +164,10 @@ pub fn unlock(
         )));
     }
 
-    // A bare NACK is a wrong PIN, unless a phone or the operator got there first.
+    // A bare NACK is a wrong PIN, unless a phone or the operator got there first. If
+    // it is open now, that may also have happened since, so this try still counts.
     match link.ask()? {
-        Some(Signer::Open) => {
-            file.put_back(before.as_ref());
-            file.settle();
-            Ok(Lock::Open)
-        }
+        Some(Signer::Open) => Ok(Lock::Open),
         Some(Signer::Locked { .. }) => {
             if let Err(e) = file.write(&Record { outcome: Outcome::Refused, ..sent }) {
                 log::error!("{e}");
@@ -274,7 +271,7 @@ impl<'a> Link<'a> {
     }
 
     /// The next ACK or NACK, or `None` at `until`.
-    fn reply(&mut self, until: Instant) -> Result<Option<Frame>, String> {
+    pub(crate) fn reply(&mut self, until: Instant) -> Result<Option<Frame>, String> {
         while let Some(f) = self.next_frame(until)? {
             if matches!(f.frame_type, FRAME_TYPE_ACK | FRAME_TYPE_NACK) {
                 return Ok(Some(f));
@@ -450,14 +447,6 @@ impl RecordFile {
             log::error!("{e}");
         }
     }
-
-    /// The signer is open, so it no longer matters that a PIN went unanswered. A
-    /// refused one is still wrong.
-    fn settle(&self) {
-        if matches!(self.read(), Ok(Some(Record { outcome: Outcome::Sent(_), .. }))) {
-            self.put_back(None);
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -546,17 +535,27 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_that_was_missed_is_not_held_against_a_right_pin() {
-        // Every run gives up just before the signer finishes, and finds it open the
-        // next time.
+    fn a_missed_answer_counts_until_the_signer_accepts_the_pin() {
         let dir = tempfile::tempdir().unwrap();
-        let signer = Signer::plug_in(Board { check: Duration::from_millis(800), ..Board::locked_with(RIGHT) });
-        for round in 1..=4 {
+        let signer = Signer::plug_in(Board::locked_with(RIGHT));
+        let missed = || {
+            // It gives up just before the signer finishes, and finds it open the next
+            // time. That could as well have been a phone.
+            signer.board().check = Duration::from_millis(800);
             send(&signer, RIGHT, &[BUNKER], dir.path()).unwrap_err();
-            assert_eq!(send(&signer, RIGHT, &[BUNKER], dir.path()), Ok(Lock::Open), "round {round}");
-            assert_eq!(sent(&signer), round);
+            assert_eq!(send(&signer, RIGHT, &[BUNKER], dir.path()), Ok(Lock::Open));
+            signer.power_cut();
+            signer.board().check = Duration::ZERO;
+        };
+        for _ in 0..3 {
+            missed();
+            assert_eq!(send(&signer, RIGHT, &[BUNKER], dir.path()), Ok(Lock::Open));
             signer.power_cut();
         }
+        missed();
+        missed();
+        assert!(stays_locked(send(&signer, RIGHT, &[BUNKER], dir.path())).contains("gone out twice"));
+        assert_eq!(sent(&signer), 8);
     }
 
     #[test]
@@ -580,6 +579,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let signer = Signer::plug_in(Board { opens_on: Some(FRAME_TYPE_PIN_UNLOCK), ..Board::locked_with(RIGHT) });
         assert_eq!(send(&signer, RIGHT, &[BUNKER], dir.path()), Ok(Lock::Open));
+        signer.board().opens_on = None;
+        signer.power_cut();
+        assert_eq!(send(&signer, RIGHT, &[BUNKER], dir.path()), Ok(Lock::Open));
         assert!(!dir.path().join(RECORD_FILENAME).exists());
     }
 
@@ -593,6 +595,25 @@ mod tests {
         signer.power_cut();
         assert!(stays_locked(send(&signer, WRONG, &[BUNKER], dir.path())).contains("refused before"));
         assert_eq!(sent(&signer), 1);
+    }
+
+    #[test]
+    fn unlocking_it_another_way_does_not_forgive_an_unanswered_pin() {
+        // Each check is cut short, a phone unlocks the signer, and heartwoodd starts
+        // again. The signer keeps its count throughout.
+        for pin in [WRONG, RIGHT] {
+            let dir = tempfile::tempdir().unwrap();
+            let signer = Signer::plug_in(Board { check: Duration::from_secs(60), ..Board::locked_with(RIGHT) });
+            for _ in 0..6 {
+                let _ = send(&signer, pin, &[BUNKER], dir.path());
+                signer.power_cut();
+                signer.board().locked = false;
+                assert_eq!(send(&signer, pin, &[BUNKER], dir.path()), Ok(Lock::Open));
+                signer.power_cut();
+            }
+            let board = signer.board();
+            assert_eq!((board.pins.len(), board.count, board.erased), (2, 2, false));
+        }
     }
 
     #[test]

@@ -16,8 +16,17 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use heartwood_common::hex::{hex_decode, hex_encode};
+use heartwood_common::types::*;
+use zeroize::Zeroize;
+
+use crate::pin::{Link, Waits};
+use crate::serial::RawSerial;
+
+/// For the signer to answer a vault key.
+const ANSWER: Duration = Duration::from_secs(60);
 
 /// Filename of the vault key inside the data dir.
 pub const VAULT_KEY_FILENAME: &str = "vault.key";
@@ -87,6 +96,40 @@ pub fn load_or_generate_vault_key(path: &Path) -> Result<[u8; 32], String> {
         .map_err(|e| format!("write {}: {e}", path.display()))?;
 
     Ok(key)
+}
+
+/// Give the signer the key at `path`, if there is one, over an open bridge session.
+/// `true` means that it unlocked with it, which ends that session. A wrong key
+/// costs nothing: only a PIN counts towards erasing the signer.
+pub fn unlock(port: &mut RawSerial, path: &Path) -> bool {
+    let mut key = match load_vault_key(path) {
+        Ok(Some(key)) => key,
+        Ok(None) => return false,
+        Err(e) => {
+            log::error!("Could not load vault key: {e} -- device stays locked; check vault.key");
+            return false;
+        }
+    };
+    let waits = Waits::default();
+    let mut link = Link::new(port, &waits);
+    let reply = link.send(FRAME_TYPE_VAULT_UNLOCK, &key).and_then(|()| link.reply(Instant::now() + ANSWER));
+    key.zeroize();
+    let why = match reply {
+        Ok(Some(f)) if f.frame_type == FRAME_TYPE_ACK => {
+            log::info!("Vault unlock accepted -- device seeds decrypted");
+            return true;
+        }
+        Ok(Some(f)) if f.payload.trim_ascii() == b"already unlocked" => {
+            log::debug!("Vault unlock skipped -- device already unlocked");
+            return false;
+        }
+        Ok(Some(f)) if f.payload.is_empty() => "VAULT KEY REJECTED".into(),
+        Ok(Some(f)) => format!("VAULT KEY REJECTED ({})", String::from_utf8_lossy(&f.payload).trim()),
+        Ok(None) => format!("Vault unlock failed: no answer within {} s", ANSWER.as_secs()),
+        Err(e) => format!("Vault unlock failed: {e}"),
+    };
+    log::error!("{why} -- device stays locked; check vault.key");
+    false
 }
 
 // ---------------------------------------------------------------------------

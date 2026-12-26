@@ -15,8 +15,12 @@ use serde_json::{json, Value};
 use signer::{Board, Signer};
 
 fn start(signer: &Signer) -> (Bridge, tempfile::TempDir) {
+    start_with(signer, "")
+}
+
+fn start_with(signer: &Signer, pin: &str) -> (Bridge, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let mut bridge = Bridge::start(signer, dir.path(), "", &[]);
+    let mut bridge = Bridge::start(signer, dir.path(), pin, &[]);
     assert_eq!(bridge.outcome(), Ok(()), "{}", bridge.log());
     wait_for(&bridge, "its API", |b| b.log().contains("listening on http://"));
     (bridge, dir)
@@ -57,12 +61,48 @@ fn a_signer_can_be_unplugged_and_put_back() {
 }
 
 #[test]
+fn a_locked_signer_is_unlocked_when_it_comes_back() {
+    let mut signer = Signer::plug_in(Board::locked_with("4719"));
+    let (bridge, _dir) = start_with(&signer, "4719");
+    signer.unplug();
+    wait_for(&bridge, "the signer to be missed", |b| status(b).0 == 503);
+    signer.plug_back();
+    wait_for(&bridge, "the signer to be back", |b| status(b).0 == 200);
+    assert_eq!(status(&bridge).1["masters"][0]["locked"], false);
+    assert_eq!(bridge.api("DELETE", "/api/slots/0/1"), (200, json!({"ok": true})));
+    assert_eq!(signer.board().pins, ["4719", "4719"]);
+}
+
+#[test]
+fn a_pin_that_gets_no_answer_goes_out_twice_however_often_the_power_goes() {
+    let mut signer = Signer::plug_in(Board { locked: false, ..Board::locked_with("4719") });
+    let (bridge, _dir) = start_with(&signer, "4719");
+    // Never done checking it before the next power cut.
+    signer.board().check = Duration::from_secs(600);
+    for sent in [1, 2] {
+        signer.unplug();
+        signer.plug_back();
+        wait_for(&bridge, "the PIN to go out", |_| signer.board().pins.len() == sent);
+    }
+    for _ in 0..3 {
+        signer.unplug();
+        wait_for(&bridge, "the signer to be missed", |b| status(b).0 == 503);
+        signer.plug_back();
+        // Locked, and not kept from being managed.
+        wait_for(&bridge, "the signer to be back", |b| status(b).0 == 200);
+        assert_eq!(status(&bridge).1["masters"][0]["locked"], true);
+    }
+    let board = signer.board();
+    assert_eq!((board.pins.len(), board.count, board.erased), (2, 2, false), "{}", bridge.log());
+}
+
+#[test]
 fn the_api_does_not_wait_for_a_signer_that_does_not_answer() {
     let signer = Signer::plug_in(Board::open());
     let (bridge, _dir) = start(&signer);
     signer.board().busy_until = Some(Instant::now() + Duration::from_secs(18));
-    // This one waits for its answer, and finds out.
-    assert_eq!(status(&bridge).0, 504);
+    // Whoever asks first waits for its answer, and finds out.
+    wait_for(&bridge, "the signer to be missed", |b| status(b).0 == 503);
     // heartwoodd now has a question out for five seconds at a time.
     for _ in 0..30 {
         let asked = Instant::now();

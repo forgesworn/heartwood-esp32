@@ -274,7 +274,7 @@ impl<'a> Link<'a> {
     }
 
     /// The next ACK or NACK, or `None` at `until`.
-    fn reply(&mut self, until: Instant) -> Result<Option<Frame>, String> {
+    pub(crate) fn reply(&mut self, until: Instant) -> Result<Option<Frame>, String> {
         while let Some(f) = self.next_frame(until)? {
             if matches!(f.frame_type, FRAME_TYPE_ACK | FRAME_TYPE_NACK) {
                 return Ok(Some(f));

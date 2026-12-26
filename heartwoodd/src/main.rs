@@ -217,7 +217,8 @@ fn drain_serial(port: &mut RawSerial) {
 
 /// The boot PIN, if one is set. A blank one counts as none.
 fn boot_pin(cli: &mut Cli) -> Option<Zeroizing<String>> {
-    cli.pin.take().map(Zeroizing::new).filter(|pin| !pin.trim().is_empty())
+    let given = Zeroizing::new(cli.pin.take()?);
+    Some(Zeroizing::new(given.trim().to_string())).filter(|pin| !pin.is_empty())
 }
 
 /// Authenticate the bridge session with the ESP32.
@@ -370,7 +371,7 @@ fn run_vault_oneshot(cli: &mut Cli, vault_key_path: &std::path::Path) -> i32 {
         let mut secrets: Vec<[u8; 32]> = bunker.iter().map(|k| k.secret_key().to_secret_bytes()).collect();
         secrets.push(secret);
         let data_dir = std::path::Path::new(&cli.data_dir);
-        match pin::unlock(&mut port, pin.trim(), &secrets, data_dir, &pin::Waits::default()) {
+        match pin::unlock(&mut port, &pin, &secrets, data_dir, &pin::Waits::default()) {
             Ok(pin::Lock::Open) => {}
             Ok(pin::Lock::Locked(why)) => {
                 log::error!("{why}");
@@ -684,11 +685,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // The boot PIN. A signer that stays locked does not stop the daemon: a
             // vault key may open it below, or the operator can.
-            if let Some(pin) = boot_pin(&mut cli) {
-                let mut secrets = vec![bunker_keys.secret_key().to_secret_bytes()];
-                secrets.extend(bridge_secret);
-                let data_dir = std::path::Path::new(&cli.data_dir);
-                match pin::unlock(&mut port, pin.trim(), &secrets, data_dir, &pin::Waits::default()) {
+            let pin = boot_pin(&mut cli);
+            let mut secrets = Zeroizing::new(vec![bunker_keys.secret_key().to_secret_bytes()]);
+            secrets.extend(bridge_secret);
+            let data_dir = std::path::PathBuf::from(&cli.data_dir);
+            if let Some(pin) = &pin {
+                match pin::unlock(&mut port, pin, &secrets, &data_dir, &pin::Waits::default()) {
                     Ok(pin::Lock::Open) => {}
                     Ok(pin::Lock::Locked(why)) => log::error!("{why}"),
                     Err(e) => panic!("PIN unlock failed: {e}"),
@@ -706,50 +708,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // now so the device decrypts its seeds at boot without waiting for
             // a Sapwood/PIN unlock. Failures never stop the daemon -- the
             // device can be unlocked later via Sapwood or PIN.
-            let mut vault_unlocked_at_startup = false;
-            match vault::load_vault_key(&vault_key_path) {
-                Ok(Some(mut key)) => {
-                    match send_frame_wait_ack(
-                        &mut port,
-                        FRAME_TYPE_VAULT_UNLOCK,
-                        &key,
-                        VAULT_OPERATION_TIMEOUT_SECS,
-                    ) {
-                        Ok(resp) if resp.frame_type == FRAME_TYPE_ACK => {
-                            log::info!("Vault unlock accepted -- device seeds decrypted");
-                            vault_unlocked_at_startup = true;
-                        }
-                        Ok(resp) => {
-                            let reason = String::from_utf8_lossy(&resp.payload);
-                            let reason = reason.trim();
-                            if reason == "already unlocked" {
-                                log::debug!("Vault unlock skipped -- device already unlocked");
-                            } else {
-                                log::error!(
-                                    "VAULT KEY REJECTED{} -- device stays locked; check vault.key",
-                                    if reason.is_empty() {
-                                        String::new()
-                                    } else {
-                                        format!(" ({reason})")
-                                    }
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            log::error!(
-                                "Vault unlock failed: {e} -- device stays locked; check vault.key"
-                            );
-                        }
-                    }
-                    key.zeroize();
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    log::error!(
-                        "Could not load vault key: {e} -- device stays locked; check vault.key"
-                    );
-                }
-            }
+            let vault_unlocked_at_startup = vault::unlock(&mut port, &vault_key_path);
 
             // The locked boot loop authenticates only the temporary vault
             // delivery session. After a successful unlock, firmware builds a
@@ -764,11 +723,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            // The secret is also what gets a lost signer back (`reconnect`).
+            // The same again for a signer that goes away and comes back (`reconnect`).
             let access = bridge_secret.map(|secret| backend::serial::Access {
                 path: cli.port.clone(),
                 baud: cli.baud,
                 secret: Zeroizing::new(secret),
+                pin,
+                secrets,
+                data_dir: data_dir.clone(),
+                vault_key: vault_key_path.clone(),
             });
             let serial_backend = Arc::new(backend::serial::SerialBackend::new(
                 Arc::new(Mutex::new(port)), log_tx.clone(), access
@@ -834,7 +797,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Write bunker-uri.txt for the --slot master so the Sapwood web UI
             // and existing tooling can serve it for pairing.
-            let data_dir = std::path::PathBuf::from(&cli.data_dir);
             std::fs::create_dir_all(&data_dir).ok();
             let uri_path = data_dir.join("bunker-uri.txt");
             match &default_bunker_uri {

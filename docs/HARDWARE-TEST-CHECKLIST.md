@@ -4982,3 +4982,11 @@ Repeat items 1 to 3 on a board with its own USB (V4 or C6, with `--port` under
 
 7. **Changes that restart it.** Remove an identity and update the firmware through
    the API. Both report success, and `/api/status` shows the new firmware version.
+
+8. **A signer that locks.** Set a boot PIN, start `heartwoodd` with it, and do items
+   1 and 2 again. The signer comes back unlocked each time, an app can sign, and
+   `pin-refused` is not left in the data folder. Then the same with a vault key.
+
+9. **A wrong PIN.** Only on a signer that holds nothing you need, because the fifth
+   wrong PIN erases it. Start `heartwoodd` with a wrong PIN, then pull the cable six
+   times. The signer counts one wrong PIN, and never a second.

@@ -764,16 +764,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            // Wrap in Arc<Mutex> and construct SerialBackend.
-            let port = Arc::new(Mutex::new(port));
-            let serial_backend = backend::serial::SerialBackend::new(
-                Arc::clone(&port), log_tx.clone()
-            );
-            let serial_arc = serial_backend.serial().clone();
-            let backend_arc: Arc<dyn backend::SigningBackend> = Arc::new(serial_backend);
+            // The secret is also what gets a lost signer back (`reconnect`).
+            let access = bridge_secret.map(|secret| backend::serial::Access {
+                path: cli.port.clone(),
+                baud: cli.baud,
+                secret: Zeroizing::new(secret),
+            });
+            let serial_backend = Arc::new(backend::serial::SerialBackend::new(
+                Arc::new(Mutex::new(port)), log_tx.clone(), access
+            ));
+            let backend_arc: Arc<dyn backend::SigningBackend> = serial_backend.clone();
 
-            // Query master list to find the signing identity.
-            let masters = backend_arc.list_masters()
+            // Ask which board it is, and for its identities, to find the signing one.
+            let masters = serial_backend.identify()
                 .expect("failed to query master list from ESP32 -- is the device provisioned?");
             if masters.is_empty() {
                 panic!("ESP32 has no masters provisioned -- run setup-hsm.py first");
@@ -856,8 +859,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            // Spawn background log poller (Hard mode only -- reads serial when idle).
-            tokio::spawn(api::log_poller(serial_arc, log_tx.clone()));
+            // Spawn background log poller (Hard mode only -- reads serial when idle,
+            // and gets the signer back when it goes away).
+            tokio::spawn(api::log_poller(serial_backend, log_tx.clone()));
 
             (backend_arc, bunker_keys, signing_master_pubkeys)
         }
@@ -945,6 +949,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     log::warn!("Prefer an SSH tunnel or a TLS reverse proxy instead.");
                     log::warn!("============================================================");
                 }
+                let addr = listener.local_addr().unwrap_or(addr);
                 log::info!("Management API listening on http://{addr}");
                 if let Err(e) = axum::serve(listener, api_router).await {
                     log::error!("API server error: {e}");

@@ -13,6 +13,8 @@ pub mod soft;
 pub mod soft_store;
 
 use std::fmt;
+
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 // ---------------------------------------------------------------------------
@@ -37,6 +39,14 @@ impl fmt::Display for Tier {
     }
 }
 
+/// Which board a Hard-mode signer is, and the firmware it runs, from its
+/// FIRMWARE_INFO report.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SignerInfo {
+    pub board: String,
+    pub version: String,
+}
+
 // ---------------------------------------------------------------------------
 // BackendError
 // ---------------------------------------------------------------------------
@@ -53,8 +63,14 @@ pub enum BackendError {
     /// A serial/USB timeout occurred waiting for the device.
     DeviceTimeout,
     /// A previous timeout made the no-request-ID serial stream ambiguous.
-    /// Hard mode must not issue another request until the daemon reconnects.
+    /// Hard mode must not issue another request until heartwoodd restarts: there
+    /// is no bridge secret to reconnect with.
     DeviceSessionLost,
+    /// The same, or its port went away, and heartwoodd is getting it back. This
+    /// request was not sent.
+    DeviceReconnecting,
+    /// What came back on the cable refuses the bridge secret.
+    DeviceRefusesBridge,
     /// The physical button was not pressed; the request was denied.
     Denied,
     /// The user did not confirm the operation (button not pressed or timed out).
@@ -92,6 +108,14 @@ impl fmt::Display for BackendError {
                 f,
                 "device serial session is out of sync; restart heartwoodd to reconnect"
             ),
+            BackendError::DeviceReconnecting => write!(
+                f,
+                "the signer stopped answering; heartwoodd is reconnecting to it"
+            ),
+            BackendError::DeviceRefusesBridge => write!(
+                f,
+                "the signer on the cable refuses this bridge's secret"
+            ),
             BackendError::Denied          => write!(f, "request denied"),
             BackendError::UserCancelled   => write!(f, "user did not confirm"),
             BackendError::PendingApproval(id) => write!(f, "pending approval: {id}"),
@@ -118,6 +142,11 @@ pub trait SigningBackend: Send + Sync {
 
     /// Returns the tier this backend operates in.
     fn tier(&self) -> Tier;
+
+    /// Which board does the signing. `None` in Soft mode, and until it has said.
+    fn signer_info(&self) -> Option<SignerInfo> {
+        None
+    }
 
     // -- Lock / unlock ------------------------------------------------------
 

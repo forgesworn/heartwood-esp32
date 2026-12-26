@@ -4,8 +4,7 @@
 // All signing operations are delegated to the SigningBackend abstraction,
 // which handles both Hard (ESP32 serial) and Soft (local keyfile) modes.
 
-use std::io::Read;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use axum::extract::{Path, Query, State};
@@ -19,8 +18,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use zeroize::Zeroize;
 
-use crate::backend::{BackendError, SigningBackend, Tier};
-use crate::serial::RawSerial;
+use crate::backend::serial::SerialBackend;
+use crate::backend::{BackendError, SignerInfo, SigningBackend, Tier};
 
 // ---------------------------------------------------------------------------
 // Shared state
@@ -56,6 +55,8 @@ pub struct DaemonInfo {
 struct StatusResponse {
     masters: serde_json::Value,
     daemon: DaemonInfoResponse,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signer: Option<SignerInfo>,
 }
 
 #[derive(Serialize)]
@@ -227,6 +228,15 @@ fn backend_to_http(err: BackendError) -> Response {
                 "device serial session is out of sync after a timeout; restart heartwoodd to reconnect",
             )
         }
+        // `reconnecting` tells a manager that waiting is enough.
+        BackendError::DeviceReconnecting => {
+            let error = err.to_string();
+            (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error": error, "reconnecting": true})))
+                .into_response()
+        }
+        BackendError::DeviceRefusesBridge => {
+            api_err(StatusCode::SERVICE_UNAVAILABLE, err.to_string())
+        }
         BackendError::Denied => {
             api_err(StatusCode::FORBIDDEN, "request denied")
         }
@@ -288,6 +298,7 @@ async fn get_status(State(state): State<AppState>) -> Response {
                     relays: info.relays.clone(),
                     uptime_secs: info.start_time.elapsed().as_secs(),
                 },
+                signer: state.backend.signer_info(),
             }).into_response()
         })
     })).await;
@@ -960,27 +971,18 @@ async fn handle_ws_logs(mut socket: WebSocket, mut rx: broadcast::Receiver<Strin
 }
 
 /// Background task: poll the serial port for log output when the mutex is free.
-/// Reads non-frame bytes (ESP-IDF log lines) and broadcasts them.
+/// Looks after the signer's session between requests, and broadcasts the
+/// non-frame bytes (ESP-IDF log lines) it reads (`SerialBackend::tend`).
 ///
 /// Uses spawn_blocking for the serial read to avoid blocking tokio workers.
 /// With VMIN=0/VTIME=1, each read returns within 100ms even if no data arrives.
 /// Only spawned in Hard mode; Soft mode has no serial port to poll.
-pub async fn log_poller(serial: Arc<Mutex<RawSerial>>, tx: broadcast::Sender<String>) {
+pub async fn log_poller(backend: Arc<SerialBackend>, tx: broadcast::Sender<String>) {
     let mut line_buf = String::new();
 
     loop {
-        let serial = Arc::clone(&serial);
-        let read_result = tokio::task::spawn_blocking(move || {
-            let mut port = match serial.try_lock() {
-                Ok(p) => p,
-                Err(_) => return None,
-            };
-            let mut buf = [0u8; 256];
-            match port.file.read(&mut buf) {
-                Ok(n) if n > 0 => Some(buf[..n].to_vec()),
-                _ => None,
-            }
-        }).await.unwrap_or(None);
+        let backend = Arc::clone(&backend);
+        let read_result = tokio::task::spawn_blocking(move || backend.tend()).await.unwrap_or(None);
 
         if let Some(bytes) = read_result {
             let text = String::from_utf8_lossy(&bytes);
@@ -1177,5 +1179,22 @@ mod refusal_tests {
         assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
         let internal = backend_to_http(BackendError::Internal("ESP32 sent NACK".into()));
         assert_eq!(internal.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn only_a_signer_on_its_way_back_is_worth_waiting_for() {
+        for (err, reconnecting) in [
+            (BackendError::DeviceReconnecting, Some(true)),
+            (BackendError::DeviceRefusesBridge, None),
+            (BackendError::DeviceSessionLost, None),
+        ] {
+            let reply = backend_to_http(err);
+            assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = axum::body::to_bytes(reply.into_body(), 1024).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json.get("reconnecting").and_then(|v| v.as_bool()), reconnecting, "{json}");
+            // Sapwood takes any 503 with this word in it for a locked keystore.
+            assert!(!json["error"].as_str().unwrap().contains("locked"), "{json}");
+        }
     }
 }

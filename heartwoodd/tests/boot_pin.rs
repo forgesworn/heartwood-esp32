@@ -4,97 +4,19 @@
 // signer that erases itself on the fifth wrong PIN. `--mode hard` throughout: in
 // auto, a signer that is silent for 3 s sends the daemon to Soft mode.
 
+#[path = "support/bridge.rs"]
+mod bridge;
 #[path = "support/signer.rs"]
 mod signer;
 
-use std::io::{BufRead, BufReader};
-use std::path::Path;
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use signer::{Board, Release, Signer, EVERY_RELEASE};
+use bridge::Bridge;
+use signer::{Board, Signer, EVERY_RELEASE};
 
 const RIGHT: &str = "4719";
 const WRONG: &str = "1111";
 const VAULT: [u8; 32] = [0x5a; 32];
-
-struct Bridge {
-    child: Child,
-    log: Arc<Mutex<String>>,
-}
-
-impl Bridge {
-    fn start(signer: &Signer, data_dir: &Path, pin: &str, more: &[&str]) -> Self {
-        Self::start_with(signer, data_dir, pin, more, true)
-    }
-
-    fn start_with(signer: &Signer, data_dir: &Path, pin: &str, more: &[&str], bunker: bool) -> Self {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_heartwoodd"));
-        command
-            .args(["--mode", "hard", "--relays", "ws://127.0.0.1:9", "--api-port", "0"])
-            .arg("--port")
-            .arg(&signer.path)
-            .arg("--data-dir")
-            .arg(data_dir)
-            .args(more)
-            .env("RUST_LOG", "heartwoodd=info")
-            .env("HEARTWOOD_BRIDGE_SECRET", "ef".repeat(32))
-            .env("HEARTWOOD_PIN", pin)
-            .env_remove("HEARTWOOD_BUNKER_SECRET")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        if bunker {
-            command.env("HEARTWOOD_BUNKER_SECRET", "07".repeat(32));
-        }
-        // An old signer refuses a session while it is locked, and the daemon exits
-        // over that. It can also run without one, which is what is wanted here.
-        if signer.board().release != Release::Today {
-            command.env_remove("HEARTWOOD_BRIDGE_SECRET");
-        }
-        let mut child = command.spawn().expect("start heartwoodd");
-        let log = Arc::new(Mutex::new(String::new()));
-        let (lines, kept) = (BufReader::new(child.stderr.take().unwrap()).lines(), Arc::clone(&log));
-        std::thread::spawn(move || {
-            for line in lines.map_while(Result::ok) {
-                kept.lock().unwrap().push_str(&(line + "\n"));
-            }
-        });
-        Self { child, log }
-    }
-
-    fn log(&self) -> String {
-        self.log.lock().unwrap().clone()
-    }
-
-    /// Whether it got as far as serving its API, or its exit code if it gave up.
-    fn outcome(&mut self) -> Result<(), i32> {
-        let give_up = Instant::now() + Duration::from_secs(45);
-        loop {
-            if self.log().contains("Spawning management API") {
-                return Ok(());
-            }
-            if let Some(status) = self.child.try_wait().unwrap() {
-                return Err(status.code().unwrap_or(-1));
-            }
-            assert!(Instant::now() < give_up, "neither serving nor finished:\n{}", self.log());
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    fn serves(mut self) {
-        let outcome = self.outcome();
-        assert_eq!(outcome, Ok(()), "it gave up:\n{}", self.log());
-    }
-}
-
-impl Drop for Bridge {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 
 #[test]
 fn restarting_only_the_bridge_does_not_lock_a_right_pin_out() {

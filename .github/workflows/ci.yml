@@ -1,6 +1,6 @@
 name: CI
 
-# Gate every PR (and main) on: the banned-identity rule, the host-testable
+# Gate every PR (and main) on: the identity guard, the host-testable
 # `common` logic, and a real firmware build that must still fit the 2 MB
 # ota_0 slot. The firmware previously had NO automated safety net — a compile
 # break or a size overflow was only ever caught by building locally.
@@ -18,37 +18,55 @@ permissions:
   contents: read
 
 jobs:
-  # Server-side enforcement of the check-in identity rule (the local pre-commit
-  # hook can be bypassed with --no-verify; this gate cannot). The banned string
-  # is assembled at runtime so this file stays clean and never trips its own check.
+  # Fails if a tracked file, or who authored or committed anything in range,
+  # carries the word in the IDENTITY_GUARD_WORD secret. Local hooks can be skipped
+  # with --no-verify; this cannot. The log says where, never what.
+  # GitHub withholds secrets from Dependabot and fork pull requests, so those are
+  # checked when the merge reaches main. Anywhere else a missing secret is a failure.
   identity-guard:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: Forbid the banned commit identity
+      - name: Look for the guard word in files and commits
         env:
+          GUARD_WORD: ${{ secrets.IDENTITY_GUARD_WORD }}
+          WITHHELD: ${{ github.actor == 'dependabot[bot]' || github.event.pull_request.head.repo.fork == true }}
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          set -eu
-          banned="$(printf 'd%s' 'bowles')"
-          fail=0
-          if git grep -nIi "$banned" -- . ':(exclude).githooks/'; then
-            echo "::error::tracked content contains the banned identity"
-            fail=1
+          set -euo pipefail
+          word="$(printf '%s' "$GUARD_WORD")" # drops a trailing newline, which would match every line
+          if [ -z "$word" ]; then
+            if [ "$WITHHELD" = true ]; then
+              echo "::notice::Not checked: GitHub withholds secrets from this run. The push to main checks it."
+              exit 0
+            fi
+            echo "::error::The IDENTITY_GUARD_WORD secret is not set, so nothing can be checked."
+            exit 1
           fi
           if [ -n "${BASE:-}" ] && [ -n "${HEAD:-}" ]; then
             range="$BASE..$HEAD"
           else
             range="HEAD~1..HEAD"
           fi
-          if git log --format='%an <%ae>%n%cn <%ce>' "$range" | grep -i "$banned"; then
-            echo "::error::a commit in $range is authored/committed by the banned identity"
+          fail=0
+          # grep and git grep answer 1 for "no match"; anything higher is a failed check.
+          files="$(git grep -nIiF -e "$word" -- . | cut -d: -f1,2 || [ "$?" = 1 ])"
+          if [ -n "$files" ]; then
+            echo "::error::Tracked files contain the guard word:"
+            echo "$files"
             fail=1
           fi
-          [ "$fail" -eq 0 ] && echo "OK: banned identity absent ($range)"
+          people="$(git log --format='%h %an <%ae> %cn <%ce>' "$range")"
+          commits="$(printf '%s\n' "$people" | grep -iF -e "$word" | cut -d' ' -f1 || [ "$?" = 1 ])"
+          if [ -n "$commits" ]; then
+            echo "::error::Commits in $range were authored or committed under the guard word:"
+            echo "$commits"
+            fail=1
+          fi
+          [ "$fail" -eq 0 ] && echo "OK: no tracked file, and nobody behind $range, carries the guard word"
           exit "$fail"
 
   # Server-side twin of scripts/git-hooks/pre-commit's secret scan: the local

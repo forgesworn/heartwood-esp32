@@ -4913,3 +4913,36 @@ Emulator record, 2026-12-26: the T-Display build under QEMU, with the heap a
 relay session leaves, did not restart on any of these where the previous
 release did, and every genuine unlock worked at the first attempt. That says
 nothing about the radio, timing or a real heap layout.
+
+## 55. The bridge and a wrong boot PIN (added 2026-12-26, NOT YET BENCH-RUN)
+
+`heartwoodd` used to send `HEARTWOOD_PIN` at every start, so under a supervisor
+a wrong one could erase the signer in five restarts. It now asks first whether
+the signer is locked, and notes each try in `<data-dir>/pin-refused`. The tests
+in `heartwoodd/tests/boot_pin.rs` run the real daemon against a simulated signer,
+not a board. Use a test identity and a board with a PIN set, never one with real
+keys. Run `heartwoodd` under a unit with `Restart=always`, and read the count
+from the board's log (`attempt n/5`).
+
+1. **A wrong PIN goes out once.** Set a wrong `HEARTWOOD_PIN`, restart the unit
+   ten times and power the board off and on twice. The count reaches 1 and stays
+   there, the board keeps its identities, and the daemon's log says why the PIN
+   was not sent.
+
+2. **Correcting it is enough.** Set the right PIN and restart: the board unlocks,
+   `pin-refused` is gone, and the bridge signs an event.
+
+3. **An open board is not sent it.** Restart the unit with the board unlocked: the
+   daemon's log does not say that the signer accepted the boot PIN. Repeat after
+   unlocking it from a phone.
+
+4. **The slowest check.** On a T-Display or C6 with the most identities it holds,
+   the right PIN unlocks it at the first attempt, with no restart of the daemon
+   while the board is still working.
+
+5. **A cable pulled during the check.** Pull it while the PIN is being checked,
+   twice. The PIN goes out at most twice in all, then the log says to delete
+   `pin-refused`.
+
+6. **Old firmware.** If a board with v0.8 to v0.14 is to hand, repeat items 1 to
+   3 without a bridge secret.

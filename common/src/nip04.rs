@@ -104,7 +104,9 @@ pub fn get_shared_secret(
 fn pkcs7_pad(data: &[u8]) -> Vec<u8> {
     let block_size = 16usize;
     let pad_len = block_size - (data.len() % block_size);
-    let mut padded = data.to_vec();
+    // One exact buffer: the ciphertext is made in it.
+    let mut padded = Vec::with_capacity(data.len() + pad_len);
+    padded.extend_from_slice(data);
     padded.extend(core::iter::repeat(pad_len as u8).take(pad_len));
     padded
 }
@@ -144,16 +146,25 @@ pub fn encrypt(
     plaintext: &str,
     iv: &[u8; 16],
 ) -> Result<String, &'static str> {
-    let padded = pkcs7_pad(plaintext.as_bytes());
+    let mut buf = pkcs7_pad(plaintext.as_bytes());
 
-    // Encrypt with AES-256-CBC.
-    let encryptor =
-        Encryptor::<Aes256>::new(shared_secret.into(), iv.into());
-    let ciphertext = encryptor.encrypt_padded_vec_mut::<NoPadding>(&padded);
+    // Encrypt with AES-256-CBC, in place.
+    let len = buf.len();
+    Encryptor::<Aes256>::new(shared_secret.into(), iv.into())
+        .encrypt_padded_mut::<NoPadding>(&mut buf, len)
+        .map_err(|_| "AES-CBC encryption failed")?;
 
-    let ct_b64 = BASE64.encode(&ciphertext);
-    let iv_b64 = BASE64.encode(iv);
-    Ok(format!("{ct_b64}?iv={iv_b64}"))
+    let mut out = String::with_capacity(encoded_len(plaintext.len()));
+    BASE64.encode_string(&buf, &mut out);
+    out.push_str("?iv=");
+    BASE64.encode_string(iv, &mut out);
+    Ok(out)
+}
+
+/// Length of what [`encrypt`] makes of `len` bytes of plaintext.
+pub fn encoded_len(len: usize) -> usize {
+    let padded = (len / 16).saturating_add(1).saturating_mul(16);
+    padded.div_ceil(3).saturating_mul(4).saturating_add("?iv=".len() + 24)
 }
 
 // ---------------------------------------------------------------------------
@@ -179,14 +190,14 @@ pub fn decrypt(
         .split_once("?iv=")
         .ok_or("invalid NIP-04 format: missing '?iv=' separator")?;
 
-    let ct_bytes = BASE64
+    let mut bytes = BASE64
         .decode(ct_b64.trim())
         .map_err(|_| "invalid base64 in ciphertext")?;
     let iv_bytes = BASE64
         .decode(iv_b64.trim())
         .map_err(|_| "invalid base64 in IV")?;
 
-    if ct_bytes.is_empty() {
+    if bytes.is_empty() {
         return Err("ciphertext is empty");
     }
     if iv_bytes.len() != 16 {
@@ -199,15 +210,14 @@ pub fn decrypt(
         .map_err(|_| "IV length mismatch")?;
 
     // Decrypt with AES-256-CBC (NoPadding — we handle PKCS7 ourselves).
-    let decryptor = Decryptor::<Aes256>::new(shared_secret.into(), iv.into());
-    let decrypted = decryptor
-        .decrypt_padded_vec_mut::<NoPadding>(&ct_bytes)
+    // The decoded buffer becomes the plaintext.
+    Decryptor::<Aes256>::new(shared_secret.into(), iv.into())
+        .decrypt_padded_mut::<NoPadding>(&mut bytes)
         .map_err(|_| "AES-CBC decryption failed")?;
 
-    let unpadded = pkcs7_unpad(&decrypted)?;
-    core::str::from_utf8(unpadded)
-        .map(|s| s.to_string())
-        .map_err(|_| "decrypted plaintext is not valid UTF-8")
+    let len = pkcs7_unpad(&bytes)?.len();
+    bytes.truncate(len);
+    String::from_utf8(bytes).map_err(|_| "decrypted plaintext is not valid UTF-8")
 }
 
 // ---------------------------------------------------------------------------
@@ -248,6 +258,18 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
+
+    #[test]
+    fn a_message_is_written_into_one_exact_buffer() {
+        for len in [0, 1, 15, 16, 17, 31, 32, 8_193] {
+            let sealed = encrypt(&[7; 32], &"a".repeat(len), &[9; 16]).unwrap();
+            assert_eq!(sealed.len(), encoded_len(len), "{len}");
+            assert_eq!(sealed.capacity(), sealed.len(), "{len}");
+            assert_eq!(decrypt(&[7; 32], &sealed).unwrap(), "a".repeat(len));
+        }
+        // Not a whole number of blocks.
+        assert_eq!(decrypt(&[7; 32], "AAAA?iv=CQkJCQkJCQkJCQkJCQkJCQ=="), Err("AES-CBC decryption failed"));
+    }
 
     #[test]
     fn test_nip04_encrypt_decrypt_roundtrip() {

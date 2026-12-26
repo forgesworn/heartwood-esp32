@@ -62,6 +62,7 @@ use heartwood_common::home_relay::{HomeAction, HomeReturn, HomeState};
 use heartwood_common::relay_auth::{self, RelayAuth};
 use heartwood_common::relay_cooldown::{self, RelayCooldowns};
 use heartwood_common::relay_pins;
+use heartwood_common::request_cost::{self, Cost, Heap};
 use heartwood_common::net_config::{
     apply_remote_net_config_patch, network_activation_source_allowed,
     network_commit_source_allowed, NetConfig, NetworkConfigTransactionParams, NetworkRuntimeError,
@@ -135,7 +136,7 @@ const SEEN_MAX: usize = 64;
 /// Rotation is persisted before dispatch, so an old captured ciphertext can
 /// never become current again after request-id eviction or reboot.
 /// Initial capacity of the inbound byte-accumulation buffer.
-const READ_BUF: usize = 8192;
+const READ_BUF: usize = heartwood_common::ws_inbound::IDLE_CAPACITY;
 /// Largest single inbound WS frame we'll accept; bigger ⇒ drop + reconnect.
 /// Sized for the biggest legitimate message: a `set_identity_meta` mgmt event
 /// carrying a 64x64 Rgb565 avatar (8KB raw → ~11KB base64 inside the NIP-44
@@ -270,30 +271,42 @@ const RELAY_HEALTH_MIN_BLOCK: usize = 16_384;
 const RELAY_HEAP_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// Whether the free heap can safely transport a response of `len` bytes.
 ///
-/// Owned encryption pads and encrypts the plaintext in its own allocation and
-/// base64-encodes it into one output-sized allocation beside it; the
+/// Owned encryption grows the plaintext's own allocation to pad and encrypt it
+/// in, and base64-encodes it into one output-sized allocation beside it; the
 /// WebSocket writer then streams the event through a 512-byte buffer
 /// (`ws_send_framed`) rather than copying it into a whole frame. Require
 /// one contiguous block large enough for the exact NIP-44 output plus envelope
-/// overhead, and enough total free heap for that allocation plus runtime
-/// working room. A genuinely starved or fragmented heap still degrades to a
+/// overhead, and enough total free heap for both (`request_cost::seal_cost`)
+/// plus runtime working room. A genuinely starved or fragmented heap still degrades to a
 /// clean error instead of aborting the allocator.
 pub(crate) fn response_transportable(len: usize) -> bool {
     const ENVELOPE_OVERHEAD: usize = 1_024;
     const WORKING_MARGIN: usize = 16_384;
 
-    let Some(encoded_len) = nip44::encoded_len(len) else {
+    let Some(seal) = request_cost::seal_cost(len) else {
         return false;
     };
-    let largest_need = encoded_len
+    let largest_need = seal.largest
         .saturating_add(ENVELOPE_OVERHEAD)
         .max(16_384);
-    let total_need = encoded_len.saturating_add(WORKING_MARGIN);
-    let free = unsafe { esp_idf_svc::sys::esp_get_free_heap_size() } as usize;
-    let largest = unsafe {
-        esp_idf_svc::sys::heap_caps_get_largest_free_block(esp_idf_svc::sys::MALLOC_CAP_8BIT)
-    };
-    free >= total_need && largest >= largest_need
+    let total_need = seal.peak.saturating_add(WORKING_MARGIN);
+    let heap = heap_now();
+    heap.free >= total_need && heap.largest >= largest_need
+}
+
+/// The heap as it is now, for the checks in `common::request_cost`.
+pub(crate) fn heap_now() -> Heap {
+    Heap {
+        free: unsafe { esp_idf_svc::sys::esp_get_free_heap_size() } as usize,
+        largest: unsafe {
+            esp_idf_svc::sys::heap_caps_get_largest_free_block(esp_idf_svc::sys::MALLOC_CAP_8BIT)
+        },
+    }
+}
+
+/// Whether the read buffer may grow to `bytes`.
+fn frame_fits(bytes: usize) -> bool {
+    heap_now().fits(Cost::block(bytes))
 }
 
 /// NVS key the pinned-relay list is persisted under (JSON array).
@@ -389,6 +402,9 @@ struct SignCtx<'a, 'd, 'b> {
     /// from `wrap_seen` after [`LAPSED_WRAP_RETRY`] so the catch-up can
     /// offer it again.
     wrap_lapsed: Vec<(String, Instant)>,
+    /// Wraps there was no memory to open. Never `wrap_retry_when_room`: that
+    /// asks again at once, and one that cannot fit would come straight back.
+    wrap_no_memory: heartwood_common::wrap_ledger::RetryOnce,
     /// The button was down when the card on screen resolved: the rest of
     /// that hold, and its release, belong to the card and must not page the
     /// idle carousel. Cleared the first time the button is seen up.
@@ -1544,6 +1560,7 @@ pub fn run_wifi_standalone<'d, 'b>(
             .and_then(|blob| heartwood_common::wrap_ledger::WrapLedger::decode(&blob))
             .unwrap_or_default(),
         wrap_retry_when_room: false,
+        wrap_no_memory: Default::default(),
         wrap_lapsed: Vec::new(),
         button_settle: false,
         catch_up: None,
@@ -2380,6 +2397,9 @@ pub fn run_wifi_standalone<'d, 'b>(
             ctx.wrap_retry_when_room = false;
             ctx.resubscribe_needed = true;
         }
+        if ctx.wrap_no_memory.due(crate::uptime_s()) {
+            ctx.resubscribe_needed = true;
+        }
         if ctx
             .wrap_lapsed
             .first()
@@ -2828,18 +2848,22 @@ fn session_step(
     // Process at most ONE buffered frame per step, so the outer loop serves
     // USB between frames — same cadence the single-session loop kept (a burst
     // of frames must never starve the cable).
-    if let Some(msg) = try_parse(&mut s.rx, &mut s.skip)? {
+    if let Some(msg) = try_parse(&mut s.rx, &mut s.skip, &mut frame_fits)? {
         match msg {
-            WsMsg::Text(p) => handle_relay_msg(s, &p, ctx, pool)?,
+            WsMsg::Text(p) => handle_relay_msg(s, p, ctx, pool)?,
             WsMsg::Ping(p) => ws_send(&mut s.tls, OP_PONG, &p)?,
             WsMsg::Close => return Err("relay sent close".into()),
             WsMsg::Pong | WsMsg::Other => {}
         }
-        // A large frame (avatar event ~17KB) grows rx and Vec never gives
+        // A skipped or half-read large frame grows rx and Vec never gives
         // capacity back on its own — reclaim it so one big message doesn't
-        // permanently shrink the heap for the rest of the session.
+        // permanently shrink the heap for the rest of the session. A large
+        // frame that was handled left with the buffer instead: put the idle
+        // one back, or do without it until the heap recovers.
         if s.rx.capacity() > READ_BUF * 2 {
             s.rx.shrink_to(READ_BUF);
+        } else if s.rx.capacity() < READ_BUF {
+            let _ = s.rx.try_reserve_exact(READ_BUF - s.rx.len());
         }
         // Handling a frame can block (a card on the button); credit the
         // silence deadline so it doesn't trip right after. last_rx is left at
@@ -3081,6 +3105,14 @@ fn poll_usb_frame(
                 crate::protocol::write_frame(usb, FRAME_TYPE_NACK, b"approval on screen");
             } else if ctx.policy_engine.bridge_authenticated || ctx.masters.is_empty() {
                 crate::protocol::write_frame(usb, FRAME_TYPE_NACK, &[]);
+            } else if let Some(refusal) = core::str::from_utf8(&frame.payload)
+                .ok()
+                .and_then(|json| crate::nip46_handler::admit(json).err())
+                .filter(|refusal| refusal.cable_nacks(true))
+            {
+                // Not answered: see `Refusal::cable_nacks`.
+                log::warn!("NIP-46 request of {} bytes over the cable: {refusal:?}; NACK", frame.payload.len());
+                crate::protocol::write_frame(usb, FRAME_TYPE_NACK, refusal.message().as_bytes());
             } else {
                 let master_secret = ctx.masters[0].secret;
                 let master_label = ctx.masters[0].label.clone();
@@ -3636,9 +3668,11 @@ fn poll_usb_frame(
 }
 
 /// Parse one inbound relay message (`["EVENT",sub,ev]` / `EOSE` / `OK` / …).
+/// Takes the message whole, so an event's raw bytes are released as soon as
+/// it is parsed rather than held until it has been answered.
 fn handle_relay_msg(
     s: &mut RelaySession,
-    raw: &[u8],
+    raw: Vec<u8>,
     ctx: &mut SignCtx,
     pool: &mut RelayPool,
 ) -> Result<(), String> {
@@ -3657,13 +3691,19 @@ fn handle_relay_msg(
     // "relay inbound event". The size guard in nip46_handler cannot help — it
     // runs after decryption, long past this point. Deserialising the event
     // directly removes one full copy and the tree.
-    let tag = match heartwood_common::nip46::relay_message_tag(raw) {
+    let tag = match heartwood_common::nip46::relay_message_tag(&raw) {
         Some(t) => t,
         None => {
             log::warn!("[relay] non-JSON or untagged frame ({} bytes)", raw.len());
             return Ok(());
         }
     };
+    // The other messages are a relay's own, and are short: one that would not
+    // fit is not worth a restart. An event is weighed on its own terms below.
+    if tag != "EVENT" && !request_cost::relay_message_cost(&raw).is_some_and(|cost| heap_now().fits(cost)) {
+        log::warn!("[relay] no memory to read a {} B {}; dropped", raw.len(), snippet(tag.as_bytes(), 12));
+        return Ok(());
+    }
     match tag {
         "EVENT" => {
             set_network_runtime(
@@ -3679,7 +3719,17 @@ fn handle_relay_msg(
             // previously left nothing. Handlers refine this with specifics.
             let free = unsafe { esp_idf_svc::sys::esp_get_free_heap_size() };
             crate::crash_crumb::set(&format!("relay inbound event (heap {}k)", free / 1024));
-            match serde_json::from_slice::<heartwood_common::nip46::RelayEventMessage>(raw) {
+            // No id to answer on yet, and no proof of who sent it: an event
+            // the heap cannot hold is dropped, and the board stays up. One
+            // nested deeper than any event is junk.
+            let cost = request_cost::relay_event_cost(&raw);
+            if !cost.is_some_and(|cost| heap_now().fits(cost)) {
+                log::warn!("[relay] no memory to read a {} B EVENT; dropped", raw.len());
+                return Ok(());
+            }
+            let parsed = serde_json::from_slice::<heartwood_common::nip46::RelayEventMessage>(&raw);
+            drop(raw);
+            match parsed {
                 // No clear here: the breadcrumb is a rolling "last activity"
                 // marker. The pump's next read overwrites it with "relay
                 // reading" once the loop goes idle, so a stale request is
@@ -3708,11 +3758,11 @@ fn handle_relay_msg(
                 true,
                 NetworkRuntimeError::None,
             );
-            log::info!("[relay] OK: {}", snippet(raw, 120));
+            log::info!("[relay] OK: {}", snippet(&raw, 120));
             // A publish refused because the relay is limiting us is not the
             // probe's allowlist case (`probe_ok` makes the self-check inert
             // for that): leave the relay alone for a while instead.
-            let refusal = serde_json::from_slice::<serde_json::Value>(raw).ok().and_then(|v| {
+            let refusal = serde_json::from_slice::<serde_json::Value>(&raw).ok().and_then(|v| {
                 (v.get(2).and_then(|b| b.as_bool()) == Some(false))
                     .then(|| v.get(3).and_then(|m| m.as_str()).and_then(relay_cooldown::classify))
                     .flatten()
@@ -3721,16 +3771,16 @@ fn handle_relay_msg(
                 return Err(refused(relay_host(&s.url), refusal, ctx));
             }
             // The OK for one of this connection's sign-in events.
-            if let Some((id, accepted)) = relay_auth::parse_ok(raw) {
+            if let Some((id, accepted)) = relay_auth::parse_ok(&raw) {
                 if let Some(step) = s.auth.ok(&id, accepted) {
                     return apply_auth_step(s, step, ctx);
                 }
             }
-            probe_ok(s, raw);
+            probe_ok(s, &raw);
         }
         "NOTICE" => {
-            log::warn!("[relay] NOTICE: {}", snippet(raw, 160));
-            if let Some(refusal) = relay_cooldown::classify(&relay_message_text(raw)) {
+            log::warn!("[relay] NOTICE: {}", snippet(&raw, 160));
+            if let Some(refusal) = relay_cooldown::classify(&relay_message_text(&raw)) {
                 return Err(refused(relay_host(&s.url), refusal, ctx));
             }
         }
@@ -3745,11 +3795,11 @@ fn handle_relay_msg(
         // backed off. A `restricted:` from a relay that never asked for a
         // sign-in, and every other closure, reconnects as it always did.
         "CLOSED" => {
-            log::warn!("[relay] CLOSED: {}", snippet(raw, 160));
-            if let Some(refusal) = relay_cooldown::classify(&relay_message_text(raw)) {
+            log::warn!("[relay] CLOSED: {}", snippet(&raw, 160));
+            if let Some(refusal) = relay_cooldown::classify(&relay_message_text(&raw)) {
                 return Err(refused(relay_host(&s.url), refusal, ctx));
             }
-            if let Some((sub, message)) = relay_auth::parse_closed(raw) {
+            if let Some((sub, message)) = relay_auth::parse_closed(&raw) {
                 let reason = relay_auth::closed_reason(&message);
                 if let Some(step) = s.auth.closed(&sub, reason, uptime_ms()) {
                     return apply_auth_step(s, step, ctx);
@@ -3758,7 +3808,7 @@ fn handle_relay_msg(
             return Err("relay closed our subscription".into());
         }
         // NIP-42: the relay wants this connection to sign in.
-        "AUTH" => answer_auth(s, raw, ctx)?,
+        "AUTH" => answer_auth(s, &raw, ctx)?,
         _ => {}
     }
     Ok(())
@@ -3929,6 +3979,13 @@ fn process_event(
             );
             return Ok(());
         }
+        // Checked before the event counts as seen, so one dropped here can
+        // still be served from its copy on the other relay. The request's id
+        // is inside the ciphertext, so there is nothing to answer on.
+        if !heap_now().fits(request_cost::decrypt_cost(ev.content.len())) {
+            log::warn!("[relay] no memory to decrypt a {} B request; dropped", ev.content.len());
+            return Ok(());
+        }
         if ctx.nip46_seen.len() >= SEEN_MAX {
             ctx.nip46_seen.remove(0);
         }
@@ -4008,6 +4065,9 @@ struct ParkedRequest {
     /// such a request is not parked at all unless its preview can be built
     /// and sent, so the guardian never approves a note movement blind (#160).
     card: Option<(String, String)>,
+    /// What carrying it out takes, above the parsed request held here. The
+    /// heap it was admitted on is long gone by the verdict.
+    completion: Cost,
     parked_at: Instant,
 }
 
@@ -4048,15 +4108,15 @@ fn audit_rail_draft(req: &nip46::Nip46Request) -> Option<RailDraft> {
     match req.method.as_str() {
         "sign_event" | "sign_event_compact" => {
             let kind = nip46::unsigned_event_kind(&req.params)?;
-            let encoded_bytes = req
-                .params
-                .first()
-                .and_then(|value| value.as_str())
-                .map(str::len)
-                .unwrap_or(0);
-            // Mirror sign_audit_draft's bound: never re-parse a large event
-            // just for a metadata tag.
-            let counterparty = if encoded_bytes <= 2_048 {
+            let encoded_bytes = nip46::unsigned_event_text_len(&req.params);
+            // An object's tags are read where they are. A string is parsed
+            // for them only under sign_audit_draft's bound: never re-parse a
+            // large event just for a metadata tag.
+            let counterparty = if req.params.first().is_some_and(|event| event.is_object()) {
+                nip46::object_event_tags(&req.params)
+                    .find(|(name, value)| *name == "p" && is_hex64(value))
+                    .map(|(_, value)| value.to_ascii_lowercase())
+            } else if encoded_bytes <= 2_048 {
                 nip46::parse_unsigned_event(&req.params).ok().and_then(|event| {
                     event
                         .tags
@@ -4108,15 +4168,6 @@ fn audit_rail_draft_from_event(event: &UnsignedEvent) -> RailDraft {
         method_tag: None,
         counterparty,
     }
-}
-
-/// The NIP-46 error string of a response, if it carried one.
-fn response_error_of(response_json: &str) -> Option<String> {
-    serde_json::from_str::<serde_json::Value>(response_json)
-        .ok()?
-        .get("error")?
-        .as_str()
-        .map(str::to_string)
 }
 
 /// Derive the guardian NP identity (secret + x-only pubkey) of the owning
@@ -4508,7 +4559,10 @@ fn service_parks(ctx: &mut SignCtx) {
 /// what makes both this dispatch and the child's own retry silent), re-derive
 /// the signing identity, dispatch through the normal handler, publish the
 /// response with the original request's timestamp, and emit the C5 `approved`
-/// record. Returns true when the response was published.
+/// record. Returns true when the request's own response was published, and
+/// false when there was no memory for it: its client gets an error instead,
+/// the activity log says so, and the guardian is told what does stand (the
+/// window, or the remembered policy).
 ///
 /// The dispatch is `VerdictApproved`, never `Interactive` (#160). The verdict
 /// is an approval of this one request: the guardian answered the notice for
@@ -4574,9 +4628,15 @@ fn complete_parked(
         return false;
     };
 
+    // Parsing the event and building the reply come now, up to a whole park
+    // after the request was admitted. One that no longer fits is refused on
+    // its id; the window above lets the client's next try through.
+    let fits = heap_now().fits(park.completion);
+    let method = park.method.clone();
+    let event_kind = park.event_kind;
     let rail = persona_purpose
         .as_deref()
-        .filter(|purpose| heartwood_common::escalate::is_dependant_purpose(purpose))
+        .filter(|purpose| fits && heartwood_common::escalate::is_dependant_purpose(purpose))
         .and_then(|_| audit_rail_draft(&park.request));
     let request_id = park.request.id.clone();
     let target_hex = hex_encode(&park.target_pk);
@@ -4594,7 +4654,10 @@ fn complete_parked(
         shown: heartwood_common::policy::ShownCard { card: None, identity: park.identity },
     };
 
-    let mut response_json = match crate::nip46_handler::dispatch(
+    let mut response_json = if !fits {
+        log::warn!("[relay] no memory to complete parked {request_id}; refusing");
+        nip46::build_error_response(&request_id, -3, request_cost::LOW_MEMORY_ERROR).unwrap_or_default()
+    } else { match crate::nip46_handler::dispatch(
         park.request,
         None,
         Some(resume),
@@ -4620,7 +4683,7 @@ fn complete_parked(
             nip46::build_error_response(&pending.request.id, -4, "internal approval error")
                 .unwrap_or_default()
         }
-    };
+    } };
     // Same rule as a card's (#137): claim what the dispatch earned next to
     // the dispatch, arm it only if the reply goes out.
     let mut earned = earned_for(crate::notes::take_earned_grant(), &client_pubkey);
@@ -4630,7 +4693,7 @@ fn complete_parked(
     crate::transport::persist_fresh_identities(ctx.nvs, ctx.identity_caches, ctx.personas, slot);
 
     if let Some(draft) = rail {
-        let error = response_error_of(&response_json);
+        let error = nip46::response_error(&response_json);
         if let Some(outcome) = heartwood_common::escalate::audit_outcome(
             heartwood_common::policy::ApprovalTier::AutoApprove,
             error.as_deref(),
@@ -4644,7 +4707,8 @@ fn complete_parked(
         }
     }
 
-    if !response_transportable(response_json.len()) {
+    let transportable = response_transportable(response_json.len());
+    if !transportable {
         response_json = nip46::build_error_response(
             &request_id,
             -4,
@@ -4652,6 +4716,18 @@ fn complete_parked(
         )
         .unwrap_or_default();
         earned = None;
+    }
+    let carried_out = fits && transportable;
+    if !carried_out {
+        let draft = SignAuditDraft {
+            method,
+            label: client_label(ctx, slot, &client_hex),
+            client: client_hex.clone(),
+            kind: event_kind,
+            preview: "approved by the guardian, not carried out".to_string(),
+            success_outcome: String::new(),
+        };
+        push_sign_audit(ctx, draft, &response_json);
     }
     let sealed = seal_reply(
         ctx.secp,
@@ -4674,7 +4750,7 @@ fn complete_parked(
             if let Some(earned) = earned {
                 crate::notes::arm_earned_grant(earned);
             }
-            true
+            carried_out
         }
         Err(e) => {
             log::warn!("[relay] park completion publish: {e}");
@@ -5923,7 +5999,7 @@ fn resolve_button_card(
         }
 
         if let Some(draft) = rail {
-            let error = response_error_of(&response_json);
+            let error = nip46::response_error(&response_json);
             if let Some(rail_outcome) = heartwood_common::escalate::audit_outcome(
                 heartwood_common::policy::ApprovalTier::ButtonRequired,
                 error.as_deref(),
@@ -5964,7 +6040,7 @@ fn resolve_button_card(
         }
         if index == 0 && matches!(outcome, CardTick::Approved) && not_done.is_none() {
             not_done = heartwood_common::approval_queue::approved_but_not_done(
-                response_error_of(&response_json).as_deref(),
+                nip46::response_error(&response_json).as_deref(),
             );
         }
 
@@ -6039,8 +6115,15 @@ fn handle_note_wrap(ev: SignedEvent, ctx: &mut SignCtx) {
     };
     let slot = ctx.masters[midx].slot;
     let secret = zeroize::Zeroizing::new(ctx.masters[midx].secret);
-    let opened = match heartwood_common::nip59::unwrap(&ev, &secret) {
+    let opened = match heartwood_common::nip59::unwrap(&ev, &secret, |cost| heap_now().fits(cost)) {
         Ok(o) => o,
+        // Not remembered: a note that did not fit in a busy moment comes back
+        // with the next catch-up, and one is asked for in a while.
+        Err(heartwood_common::nip59::NO_ROOM) => {
+            log::warn!("[relay] no memory to open a {} B gift wrap; dropped", ev.content.len());
+            ctx.wrap_no_memory.did_not_fit(&ev.id, crate::uptime_s());
+            return;
+        }
         Err(e) => {
             log::info!("[relay] gift wrap {} not for us: {e}", &ev.id[..8.min(ev.id.len())]);
             remember_wrap(ctx, &ev.id);
@@ -6134,16 +6217,17 @@ fn handle_note_wrap(ev: SignedEvent, ctx: &mut SignCtx) {
     } else {
         format!("{host}\n{amount} from {}", &sender_hex[..8])
     };
+    let sender = opened.sender;
     queue_receive_card(
         ctx,
         slot,
         &target_pk,
-        &opened.sender,
+        &sender,
         &ev.id,
         title,
         // The rumor rides the ask the way a sign_event's event does: the
         // secret is re-read from it at resolution and zeroised there.
-        opened.rumor.clone(),
+        opened.into_rumor(),
         ev.created_at,
     );
 }
@@ -6183,7 +6267,8 @@ fn queue_receive_card(
         hex_encode(target_pk),
         format!("receive:{}", &wrap_id[..16.min(wrap_id.len())]),
     );
-    let weight = rumor.content.len() + 256;
+    // Its tags as well as its text: whoever sent it chose both.
+    let weight = request_cost::held_by_event(&rumor) + 256;
     let held_bytes: usize = ctx
         .button_cards
         .iter()
@@ -6986,18 +7071,11 @@ fn sign_audit_draft(
     match method.as_str() {
         "sign_event" => {
             let kind = nip46::unsigned_event_kind(&req.params)?;
-            let encoded_bytes = req
-                .params
-                .first()
-                .and_then(|value| value.as_str())
-                .map(str::len)
-                .unwrap_or(0);
+            let encoded_bytes = nip46::unsigned_event_text_len(&req.params);
             // Preserve descriptive previews for normal notes, but never parse
             // and allocate a second copy of a large document just for audit UI.
             let preview = if encoded_bytes <= 2_048 {
-                nip46::parse_unsigned_event(&req.params)
-                    .ok()
-                    .map(|event| nip46::event_display_summary(&event, 80).1)
+                nip46::unsigned_event_preview(&req.params, 80)
                     .unwrap_or_else(|| format!("event content ({encoded_bytes} bytes)"))
             } else {
                 format!("large event ({encoded_bytes} bytes)")
@@ -7033,13 +7111,8 @@ fn sign_audit_draft(
 }
 
 fn push_sign_audit(ctx: &mut SignCtx, draft: SignAuditDraft, response_json: &str) {
-    let outcome = serde_json::from_str::<serde_json::Value>(response_json)
-        .ok()
-        .and_then(|v| {
-            v.get("error")
-                .and_then(|e| e.as_str())
-                .map(|e| format!("error: {e}"))
-        })
+    let outcome = nip46::response_error(response_json)
+        .map(|e| format!("error: {e}"))
         .unwrap_or_else(|| draft.success_outcome.clone());
     ctx.sign_audit_seq = ctx.sign_audit_seq.wrapping_add(1);
     if ctx.sign_audit.len() >= SIGN_AUDIT_MAX {
@@ -7252,16 +7325,17 @@ fn handle_nip46_event(
         }
     };
 
-    let plaintext = match nip44::decrypt(&conversation_key, &ev.content) {
+    // The signature is verified, so nothing needs the base64 again: decryption
+    // releases it as soon as it is decoded, and turns the decoded payload into
+    // the plaintext in place.
+    crate::crash_crumb::set(&format!("relay decrypt {}B (heap {}k)", ev.content.len(), heap_now().free / 1024));
+    let plaintext = match nip44::decrypt_owned(&conversation_key, std::mem::take(&mut ev.content)) {
         Ok(pt) => pt,
         Err(e) => {
             log::warn!("[relay] NIP-44 decrypt failed: {e}");
             return Ok(());
         }
     };
-    // Signature verification and decryption are complete; release the large
-    // base64 request envelope before parsing the inner request or signing it.
-    drop(std::mem::take(&mut ev.content));
     log::info!(
         "[relay] decrypted request ({} bytes) from {}… for {}{}",
         plaintext.len(),
@@ -7308,23 +7382,26 @@ fn handle_nip46_event(
         crate::board::MAX_SIGN_BYTES,
         crate::board::MAX_SIGN_BYTES_OBJECT,
     );
+    // The ceiling counts bytes, and bytes are not what a request costs: 240
+    // short tags need almost three times the memory of one text the same
+    // length, in a thousand small blocks. So the heap is asked as well, for
+    // what this request would really take (`common::request_cost`).
     let request_budget = ceiling + heartwood_common::types::SIGN_RESPONSE_OVERHEAD;
-    if plaintext.len() > request_budget {
+    let heap = heap_now();
+    if let Err(refusal) = request_cost::admit_request(&plaintext, request_budget, heap) {
         log::warn!(
-            "[relay] request of {} bytes exceeds the {} byte {} parse budget; refusing",
+            "[relay] refusing a {} byte request ({refusal:?}): budget {request_budget} ({}), needs {:?}, {heap:?}",
             plaintext.len(),
-            request_budget,
-            if ceiling > crate::board::MAX_SIGN_BYTES { "object+compact" } else { "standard" }
+            if ceiling > crate::board::MAX_SIGN_BYTES { "object+compact" } else { "standard" },
+            request_cost::request_cost(&plaintext),
         );
-        // Scan the id out rather than parsing for it: parsing is the thing that
-        // aborts. Without it the refusal reaches the client as silence, and an
-        // app shows a timeout instead of "too large".
-        let response = nip46::build_error_response(
-            nip46::scan_rpc_id(&plaintext).unwrap_or("unknown"),
-            -3,
-            "request is too large for this signer",
-        )
-        .unwrap_or_default();
+        // The id is scanned out rather than parsed for: parsing is the thing
+        // that aborts. Without one the client could not match the reply, and
+        // an app shows a timeout.
+        let Some(response) = request_cost::refusal_response(&plaintext, refusal) else {
+            log::warn!("[relay] refused request has no readable id; no reply possible");
+            return Ok(());
+        };
         drop(plaintext);
         return sign_and_publish(
             tls,
@@ -7338,6 +7415,7 @@ fn handle_nip46_event(
             response,
         );
     }
+    crate::crash_crumb::set(&format!("relay parse {}B (heap {}k)", plaintext.len(), heap_now().free / 1024));
     let request = match nip46::parse_request(plaintext.as_bytes()) {
         Ok(request) => request,
         Err(e) => {
@@ -7362,6 +7440,8 @@ fn handle_nip46_event(
             );
         }
     };
+    // For a request that is parked: it is carried out at the verdict.
+    let completion = request_cost::completion_cost(&plaintext);
     drop(plaintext);
     if is_waiting_bundle_copy(&ctx.button_cards, &ev.pubkey, target_pk, &request) {
         log::info!(
@@ -7586,6 +7666,7 @@ fn handle_nip46_event(
             identity: request_identity,
             explicit_context,
             card: park_card,
+            completion,
             parked_at: Instant::now(),
             request,
         };
@@ -7753,7 +7834,7 @@ fn handle_nip46_event(
     // personas emit the gift-wrapped kind-31000 record the app's Activity
     // page already reads. Best effort — never fails the signing path.
     if let Some(draft) = rail_draft {
-        let error = response_error_of(&response_json);
+        let error = nip46::response_error(&response_json);
         if let Some(outcome) =
             heartwood_common::escalate::audit_outcome(tier, error.as_deref(), false)
         {

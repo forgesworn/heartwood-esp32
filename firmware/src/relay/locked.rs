@@ -384,10 +384,19 @@ pub(super) fn locked_relay_phase(
             }
 
             // Drain one buffered frame, else one read (recv-timeout paced).
-            match try_parse(&mut s.rx, &mut s.skip) {
+            match try_parse(&mut s.rx, &mut s.skip, &mut frame_fits) {
                 Ok(Some(WsMsg::Text(raw))) => {
                     s.last_rx = Instant::now();
-                    let tag = nip46::relay_message_tag(&raw);
+                    // An event is weighed on its own terms below. Dropped by falling
+                    // through: the cable is polled further down this loop.
+                    let tag = nip46::relay_message_tag(&raw).filter(|tag| {
+                        let fits = *tag == "EVENT"
+                            || request_cost::relay_message_cost(&raw).is_some_and(|cost| heap_now().fits(cost));
+                        if !fits {
+                            log::warn!("[relay] locked: no memory to read a {} B message; dropped", raw.len());
+                        }
+                        fits
+                    });
                     if let Some(tag @ ("AUTH" | "OK" | "CLOSED")) = tag {
                         let wall = clock.projected(crate::uptime_s());
                         match locked_relay_auth(s, tag, &raw, secp, &unlock_sk, &unlock_pk_hex, wall) {
@@ -405,11 +414,17 @@ pub(super) fn locked_relay_phase(
                                 continue;
                             }
                         }
-                    } else if tag == Some("EVENT") {
-                        if let Ok(msg) =
-                            serde_json::from_slice::<nip46::RelayEventMessage>(&raw)
+                    } else if tag == Some("EVENT")
+                        && request_cost::relay_event_cost(&raw).is_some_and(|cost| heap_now().fits(cost))
+                    {
+                        let parsed = serde_json::from_slice::<nip46::RelayEventMessage>(&raw);
+                        drop(raw);
+                        // Checked here for both kinds of delivery, before a
+                        // key is read or anything is decrypted: the relay is
+                        // not trusted to have checked who signed it.
+                        if let Some(ev) =
+                            parsed.as_ref().ok().map(|msg| &msg.2).filter(|ev| authentic_delivery(ev))
                         {
-                            let ev = &msg.2;
                             // Deliberately NOT fed to the clock. Events are
                             // stamped by whoever wrote them and can be in the
                             // future — measured 2026-09-07, one relay's newest
@@ -422,24 +437,23 @@ pub(super) fn locked_relay_phase(
                             let from_operator = op_mgmt.is_some_and(|op| {
                                 hex_decode(&ev.pubkey).ok().as_deref() == Some(op.as_slice())
                             });
-                            let unlocked = ev.kind == VAULT_DELIVERY_KIND
-                                && match op_mgmt {
-                                    Some(op) if from_operator => handle_vault_delivery(
-                                        ev, &unlock_sk, op, nvs, masters, display,
-                                    ),
-                                    _ => {
-                                        !phones.is_empty()
-                                            && handle_phone_delivery(
-                                                ev,
-                                                &unlock_sk,
-                                                &unlock_pk_hex,
-                                                phones,
-                                                nvs,
-                                                masters,
-                                                display,
-                                            )
-                                    }
-                                };
+                            let unlocked = match op_mgmt {
+                                Some(op) if from_operator => handle_vault_delivery(
+                                    ev, &unlock_sk, op, nvs, masters, display,
+                                ),
+                                _ => {
+                                    !phones.is_empty()
+                                        && handle_phone_delivery(
+                                            ev,
+                                            &unlock_sk,
+                                            &unlock_pk_hex,
+                                            phones,
+                                            nvs,
+                                            masters,
+                                            display,
+                                        )
+                                }
+                            };
                             if unlocked {
                                 unlock_sk.iter_mut().for_each(|b| *b = 0);
                                 crate::oled::show_error(display, "Unlocked!");
@@ -817,8 +831,12 @@ fn publish_once(
     crate::wdt::feed();
     let until = Instant::now() + PUBLISH_ONCE_ACK_WAIT;
     while !tally.done() && Instant::now() < until {
-        match try_parse(&mut s.rx, &mut s.skip) {
-            Ok(Some(WsMsg::Text(raw))) => tally.feed(&raw),
+        match try_parse(&mut s.rx, &mut s.skip, &mut frame_fits) {
+            Ok(Some(WsMsg::Text(raw))) => {
+                if request_cost::relay_message_cost(&raw).is_some_and(|cost| heap_now().fits(cost)) {
+                    tally.feed(&raw);
+                }
+            }
             Ok(Some(WsMsg::Ping(p))) => {
                 let _ = ws_send(&mut s.tls, OP_PONG, &p);
             }
@@ -1068,6 +1086,32 @@ pub(super) fn service_relay_update(
     }
 }
 
+/// A delivery whose author really signed it. This also settles that the author
+/// is 64 hex characters, which the callers decode.
+fn authentic_delivery(ev: &SignedEvent) -> bool {
+    if ev.kind != VAULT_DELIVERY_KIND || ev.pubkey.len() != 64 {
+        return false;
+    }
+    match nip46::verify_signed_event(ev) {
+        Ok(()) => true,
+        Err(e) => {
+            log::warn!("[relay] locked: delivery ignored: {e}");
+            false
+        }
+    }
+}
+
+/// Whether there is memory to decrypt a delivery. A genuine one is a few
+/// hundred characters, below `request_cost::ALWAYS_FITS`, so this never stands
+/// in the way of an unlock.
+fn delivery_fits(ev: &SignedEvent) -> bool {
+    let fits = heap_now().fits(request_cost::decrypt_cost(ev.content.len()));
+    if !fits {
+        log::warn!("[relay] locked: no memory to open a {} B delivery; dropped", ev.content.len());
+    }
+    fits
+}
+
 /// Handle a delivery that is not from the operator: a phone's `{v, id, s}`,
 /// NIP-44 from a throwaway key to our one-time key. S unwraps the data key
 /// from that phone's record, and the data key opens the seeds with no
@@ -1091,6 +1135,11 @@ fn handle_phone_delivery(
     let Some(author) = hex_decode(&ev.pubkey).ok().and_then(|v| <[u8; 32]>::try_from(v).ok()) else {
         return false;
     };
+    // `Delivery::parse` refuses anything longer than a delivery, so the decrypt
+    // is the only part whose size the sender chooses.
+    if !delivery_fits(ev) {
+        return false;
+    }
     let Ok(conversation_key) = nip44::get_conversation_key(unlock_sk, &author) else {
         log::warn!("[relay] phone delivery: bad author key");
         return false;
@@ -1170,6 +1219,9 @@ fn handle_vault_delivery(
         log::warn!("[relay] vault delivery from non-operator {}; ignoring", &ev.pubkey[..16.min(ev.pubkey.len())]);
         return false;
     }
+    if !delivery_fits(ev) {
+        return false;
+    }
     let conversation_key = match nip44::get_conversation_key(unlock_sk, op_mgmt) {
         Ok(ck) => ck,
         Err(e) => {
@@ -1184,7 +1236,8 @@ fn handle_vault_delivery(
             return false;
         }
     };
-    let mut vault_key: [u8; 32] = match hex_decode(&plaintext).ok().and_then(|v| v.try_into().ok()) {
+    let key = Some(plaintext.as_str()).filter(|text| text.len() == 64);
+    let mut vault_key: [u8; 32] = match key.and_then(|k| hex_decode(k).ok()).and_then(|v| v.try_into().ok()) {
         Some(k) => k,
         None => {
             log::warn!("[relay] vault delivery payload not 64-char hex");

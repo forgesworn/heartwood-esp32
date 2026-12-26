@@ -72,6 +72,75 @@ pub fn build_frame(frame_type: u8, payload: &[u8]) -> Result<Vec<u8>, FrameError
     Ok(frame)
 }
 
+/// Send a frame through `buf` a piece at a time, instead of building it whole
+/// beside whatever its payload is written from. The bytes are
+/// [`build_frame`]'s. Returns the payload's length.
+///
+/// `emit` runs twice, and must write the same bytes both times: the length
+/// goes out before the payload. An error after that leaves part of a frame on
+/// the wire, which the reader's checksum rejects.
+#[cfg(any(test, feature = "std"))]
+pub fn stream_frame(
+    frame_type: u8,
+    emit: impl Fn(&mut dyn std::io::Write) -> std::io::Result<()>,
+    buf: &mut [u8],
+    send: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> std::io::Result<usize> {
+    use std::io::{Error, ErrorKind, Write};
+
+    let len = crate::ws_frame::payload_len(&emit)?;
+    if len > MAX_PAYLOAD_SIZE || buf.is_empty() {
+        return Err(Error::new(ErrorKind::InvalidInput, format!("payload too large: {len} bytes")));
+    }
+    let mut out = Pieces { buf, filled: 0, taken: 0, crc: crate::crc32::Hasher::new(), send };
+    out.write_all(&MAGIC_BYTES)?;
+    // The checksum covers the type, the length and the payload.
+    out.crc = crate::crc32::Hasher::new();
+    out.write_all(&[frame_type])?;
+    out.write_all(&(len as u16).to_be_bytes())?;
+    out.taken = 0;
+    emit(&mut out)?;
+    if out.taken != len {
+        return Err(Error::new(ErrorKind::InvalidData, "payload is not the length counted"));
+    }
+    let crc = core::mem::replace(&mut out.crc, crate::crc32::Hasher::new()).finalize();
+    out.write_all(&crc.to_be_bytes())?;
+    out.flush()?;
+    Ok(len)
+}
+
+#[cfg(any(test, feature = "std"))]
+struct Pieces<'a, F> {
+    buf: &'a mut [u8],
+    filled: usize,
+    taken: usize,
+    crc: crate::crc32::Hasher,
+    send: F,
+}
+
+#[cfg(any(test, feature = "std"))]
+impl<F: FnMut(&[u8]) -> std::io::Result<()>> std::io::Write for Pieces<'_, F> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.filled == self.buf.len() {
+            self.flush()?;
+        }
+        let n = data.len().min(self.buf.len() - self.filled);
+        self.buf[self.filled..self.filled + n].copy_from_slice(&data[..n]);
+        self.crc.update(&data[..n]);
+        self.filled += n;
+        self.taken += n;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.filled > 0 {
+            (self.send)(&self.buf[..self.filled])?;
+            self.filled = 0;
+        }
+        Ok(())
+    }
+}
+
 /// Parse and validate a frame from raw bytes.
 ///
 /// Returns the decoded `Frame` on success, or a `FrameError` if the data is
@@ -130,6 +199,49 @@ mod tests {
         FRAME_TYPE_GET_NET_CONFIG, FRAME_TYPE_GET_NET_CONFIG_RESPONSE,
         FRAME_TYPE_PATCH_NET_CONFIG, FRAME_TYPE_SET_OPERATOR,
     };
+
+    #[test]
+    fn a_streamed_frame_is_the_built_one() {
+        for (len, room) in [(0, 512), (1, 1), (500, 512), (506, 512), (507, 512), (14_600, 512), (MAX_PAYLOAD_SIZE, 512)] {
+            let payload: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+            let (mut out, mut buf) = (Vec::new(), vec![0; room]);
+            let sent = stream_frame(
+                0x35,
+                |w| payload.chunks(97).try_for_each(|piece| w.write_all(piece)),
+                &mut buf,
+                |piece| {
+                    assert!(!piece.is_empty() && piece.len() <= room);
+                    out.extend_from_slice(piece);
+                    Ok(())
+                },
+            );
+            assert_eq!(sent.unwrap(), len);
+            assert_eq!(out, build_frame(0x35, &payload).unwrap(), "{len} B through {room}");
+        }
+    }
+
+    #[test]
+    fn a_frame_that_cannot_be_sent_whole_is_an_error() {
+        let mut sent = 0;
+        let mut stream = |len: usize, room: usize, accept: usize| {
+            sent = 0;
+            let result = stream_frame(1, |w| w.write_all(&vec![7; len]), &mut vec![0; room], |piece| {
+                sent += piece.len();
+                if sent > accept { Err(std::io::Error::other("stalled")) } else { Ok(()) }
+            });
+            (result.is_err(), sent)
+        };
+        assert_eq!(stream(MAX_PAYLOAD_SIZE + 1, 512, usize::MAX), (true, 0));
+        assert_eq!(stream(10, 0, usize::MAX), (true, 0));
+        assert_eq!(stream(5_000, 512, 600), (true, 1_024), "nothing after the refused piece");
+
+        let calls = core::cell::Cell::new(0);
+        let changing = |w: &mut dyn std::io::Write| {
+            calls.set(calls.get() + 1);
+            w.write_all(&vec![7; 10 * calls.get()])
+        };
+        assert!(stream_frame(1, changing, &mut [0; 64], |_| Ok(())).is_err());
+    }
 
     #[test]
     fn roundtrip_provision_frame() {

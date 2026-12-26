@@ -30,7 +30,7 @@ fn a_wrap_from_the_wallet_opens_on_the_device() {
         .unwrap()
         .try_into()
         .unwrap();
-    let opened = nip59::unwrap(&wrap, &recipient).expect("wallet wrap opens");
+    let opened = nip59::unwrap(&wrap, &recipient, |_| true).expect("wallet wrap opens");
     assert_eq!(hex_encode(&opened.sender), fixture["sender"].as_str().unwrap());
     let note = note_wrap::parse_note_rumor(&opened.rumor).expect("rumor is a note");
     assert_eq!(note.secret, [0xab; 32]);
@@ -79,6 +79,6 @@ fn a_wrap_from_the_device_is_written_for_the_wallet() {
     std::fs::write(path, serde_json::to_string(&out).unwrap()).unwrap();
     // And it opens here too.
     let (recipient_sk, _) = key(0x22);
-    let opened = nip59::unwrap(&wrap, &recipient_sk).unwrap();
+    let opened = nip59::unwrap(&wrap, &recipient_sk, |_| true).unwrap();
     assert_eq!(note_wrap::parse_note_rumor(&opened.rumor).unwrap().secret, secret);
 }

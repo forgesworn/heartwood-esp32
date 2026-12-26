@@ -191,7 +191,8 @@ fn pad_owned(plaintext: String) -> Result<Vec<u8>, &'static str> {
 
     let total_len = 2 + calc_padded_len(msg_len);
     let mut buf = plaintext.into_bytes();
-    buf.reserve(total_len.saturating_add(65).saturating_sub(msg_len));
+    // Exact: `reserve` would double a reply that is already large.
+    buf.reserve_exact(total_len.saturating_add(65).saturating_sub(msg_len));
     buf.resize(total_len, 0);
     buf.copy_within(0..msg_len, 2);
     buf[0] = ((msg_len >> 8) & 0xff) as u8;
@@ -391,17 +392,39 @@ pub fn decrypt(
     conversation_key: &[u8; 32],
     ciphertext_b64: &str,
 ) -> Result<String, &'static str> {
+    open_payload(conversation_key, decode_payload(ciphertext_b64)?)
+}
+
+/// [`decrypt`] for a ciphertext the caller is finished with: it is released
+/// as soon as it has been decoded, so a large request is never held as
+/// base64 beside its own plaintext.
+pub fn decrypt_owned(
+    conversation_key: &[u8; 32],
+    ciphertext_b64: String,
+) -> Result<String, &'static str> {
+    let payload = decode_payload(&ciphertext_b64)?;
+    drop(ciphertext_b64);
+    open_payload(conversation_key, payload)
+}
+
+fn decode_payload(ciphertext_b64: &str) -> Result<Vec<u8>, &'static str> {
     // Refuse over-length input before the decode allocates for it: anything
     // past the spec maximum can never be a valid payload, and both transports
     // already cap at 32 KB, so this is defence in depth.
     if ciphertext_b64.len() > MAX_CIPHERTEXT_B64_LEN {
         return Err("ciphertext too long");
     }
-
-    let mut payload = BASE64
+    BASE64
         .decode(ciphertext_b64.trim())
-        .map_err(|_| "invalid base64")?;
+        .map_err(|_| "invalid base64")
+}
 
+/// Verify and decrypt a decoded payload, whose allocation becomes the
+/// plaintext String.
+fn open_payload(
+    conversation_key: &[u8; 32],
+    mut payload: Vec<u8>,
+) -> Result<String, &'static str> {
     // Minimum: version(1) + nonce(32) + padded_content(32) + hmac(32) = 97.
     // The strict spec minimum is 99 (a 1-byte message pads to 34 content
     // bytes); accepting 97-98 is deliberate leniency towards authenticated
@@ -443,9 +466,13 @@ pub fn decrypt(
     );
     cipher.apply_keystream(plaintext_padded);
 
-    // Unpad and return.
-    let text = unpad(plaintext_padded)?;
-    Ok(text.to_string())
+    // Unpad, then move the text to the front of the same allocation rather
+    // than copying it out beside it.
+    let text_len = unpad(plaintext_padded)?.len();
+    let text_start = 33 + 2;
+    payload.copy_within(text_start..text_start + text_len, 0);
+    payload.truncate(text_len);
+    String::from_utf8(payload).map_err(|_| "invalid UTF-8 in plaintext")
 }
 
 // ---------------------------------------------------------------------------
@@ -492,6 +519,25 @@ pub fn synthetic_nonce(secret: &[u8; 32], peer_pk: &[u8; 32], plaintext: &str) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decrypt_owned_answers_exactly_as_decrypt_does() {
+        let key = [7u8; 32];
+        for text in ["a".to_string(), "雪\n".repeat(40), "x".repeat(17_731), "y".repeat(65_535)] {
+            let sealed = encrypt(&key, &text, &[9u8; 32]).unwrap();
+            assert_eq!(decrypt(&key, &sealed).unwrap(), text);
+            assert_eq!(decrypt_owned(&key, sealed.clone()).unwrap(), text);
+            let mut bent = sealed.into_bytes();
+            bent[60] = if bent[60] == b'A' { b'B' } else { b'A' };
+            let bent = String::from_utf8(bent).unwrap();
+            assert_eq!(decrypt(&key, &bent), Err("HMAC verification failed"));
+            assert_eq!(decrypt_owned(&key, bent), Err("HMAC verification failed"));
+        }
+        for bad in ["", "AAAA", "not base64!"] {
+            assert_eq!(decrypt_owned(&key, bad.to_string()), decrypt(&key, bad));
+            assert!(decrypt(&key, bad).is_err());
+        }
+    }
 
     // A pair of valid secp256k1 secrets and their corresponding pubkeys.
     // Generated via crate::derive::backend::pubkey_from_secret.

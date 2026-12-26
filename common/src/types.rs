@@ -278,6 +278,11 @@ pub const MAX_SIGN_CONTENT_RELAY: usize = 12288;
 /// is already 27396 B against the same cap.
 ///
 /// Measurements: docs/BENCH-2026-08-06-message-sizes.md
+///
+/// Bytes are only half the limit. An event of many short tags costs almost
+/// three times the memory of one text the same length, so a request inside
+/// either figure can still be refused for want of heap: see
+/// `common::request_cost`.
 pub const MAX_SIGN_CONTENT_RELAY_OBJECT: usize = 18432;
 
 /// Provisioning mode for a master secret.

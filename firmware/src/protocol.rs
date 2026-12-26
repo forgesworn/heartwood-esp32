@@ -269,37 +269,34 @@ pub fn write_frame(usb: &mut SerialPort<'_>, frame_type: u8, payload: &[u8]) {
     }
 }
 
-/// Serialise a JSON payload directly into its protocol frame allocation.
-/// Large signed envelopes otherwise exist as a JSON String and are then copied
-/// wholesale by `build_frame`, which is unnecessary pressure on the signer.
+/// Serialise a JSON payload straight onto the wire, a piece at a time
+/// (`frame::stream_frame`). A signed envelope is held while it is sent, and a
+/// whole frame beside it would be a second block of the same size, which
+/// `relay::response_transportable` does not ask for.
 pub fn write_json_frame<T: Serialize>(
     usb: &mut SerialPort<'_>,
     frame_type: u8,
     value: &T,
-    capacity_hint: usize,
 ) -> Result<usize, String> {
-    let mut bytes = Vec::with_capacity(
-        FRAME_OVERHEAD
-            .saturating_add(capacity_hint)
-            .min(FRAME_OVERHEAD + MAX_PAYLOAD_SIZE),
+    let mut piece = Vec::new();
+    piece.try_reserve_exact(MAX_WRITE_CHUNK).map_err(|_| "no memory for the frame buffer")?;
+    piece.resize(MAX_WRITE_CHUNK, 0);
+    let mut dropped = false;
+    let written = frame::stream_frame(
+        frame_type,
+        |w| serde_json::to_writer(w, value).map_err(std::io::Error::from),
+        &mut piece,
+        |bytes| {
+            // Already logged. Nothing more of this frame is worth sending.
+            dropped = !write_encoded(usb, bytes);
+            if dropped { Err(std::io::ErrorKind::TimedOut.into()) } else { Ok(()) }
+        },
     );
-    bytes.extend_from_slice(&MAGIC_BYTES);
-    bytes.push(frame_type);
-    bytes.extend_from_slice(&[0, 0]);
-    serde_json::to_writer(&mut bytes, value).map_err(|e| format!("serialise: {e}"))?;
-
-    let payload_len = bytes.len() - FRAME_HEADER_SIZE;
-    if payload_len > MAX_PAYLOAD_SIZE {
-        return Err(format!("payload too large: {payload_len} bytes"));
+    match written {
+        // The host is not reading, so a NACK after it would stall as well.
+        Err(_) if dropped => Ok(0),
+        written => written.map_err(|e| format!("serialise: {e}")),
     }
-    let length = (payload_len as u16).to_be_bytes();
-    bytes[3..5].copy_from_slice(&length);
-
-    let mut hasher = heartwood_common::crc32::Hasher::new();
-    hasher.update(&bytes[2..]);
-    bytes.extend_from_slice(&hasher.finalize().to_be_bytes());
-    write_encoded_frame(usb, &bytes);
-    Ok(payload_len)
 }
 
 /// Frame an owned text payload by reusing its allocation. This is primarily
@@ -323,7 +320,7 @@ pub fn write_owned_frame_bytes(usb: &mut SerialPort<'_>, frame_type: u8, mut byt
         return false;
     }
 
-    bytes.reserve(FRAME_OVERHEAD);
+    bytes.reserve_exact(FRAME_OVERHEAD);
     bytes.resize(payload_len + FRAME_OVERHEAD, 0);
     bytes.copy_within(0..payload_len, FRAME_HEADER_SIZE);
     bytes[..2].copy_from_slice(&MAGIC_BYTES);
@@ -379,6 +376,11 @@ pub fn write_nip46_response(usb: &mut SerialPort<'_>, frame_type: u8, response_j
 /// TX buffer only drains while a host reads, so bounded writes also prevent a
 /// suspended host from freezing the relay loop indefinitely.
 fn write_encoded_frame(usb: &mut SerialPort<'_>, bytes: &[u8]) {
+    write_encoded(usb, bytes);
+}
+
+/// [`write_encoded_frame`], or a piece of one: whether all of it went out.
+fn write_encoded(usb: &mut SerialPort<'_>, bytes: &[u8]) -> bool {
     let mut pos = 0;
     let mut stalled: u32 = 0;
     while pos < bytes.len() {
@@ -396,13 +398,14 @@ fn write_encoded_frame(usb: &mut SerialPort<'_>, bytes: &[u8]) {
                         pos,
                         bytes.len()
                     );
-                    return;
+                    return false;
                 }
             }
             Err(e) => {
                 log::warn!("Serial write error at byte {}/{}: {:?}", pos, bytes.len(), e);
-                return;
+                return false;
             }
         }
     }
+    true
 }

@@ -163,6 +163,42 @@ fn prefix_of(id_hex: &str) -> Option<[u8; ID_PREFIX_LEN]> {
     Some(p)
 }
 
+/// Wraps there was no memory to open, asked for once more after a while. The
+/// catch-up window can pass one by before the next connect.
+///
+/// Once for each wrap, one request for all that are waiting, and a fixed
+/// number of wraps a boot: one that never fits cannot keep the board asking.
+#[derive(Debug, Default)]
+pub struct RetryOnce {
+    tried: Vec<[u8; ID_PREFIX_LEN]>,
+    due_at: Option<u64>,
+}
+
+/// Wraps given a second try in one boot.
+pub const RETRY_MAX: usize = 32;
+/// Seconds before that try.
+pub const RETRY_AFTER_SECS: u64 = 10 * 60;
+
+impl RetryOnce {
+    /// This wrap did not fit at `now` (seconds since boot).
+    pub fn did_not_fit(&mut self, id_hex: &str, now: u64) {
+        let Some(id) = prefix_of(id_hex) else { return };
+        if self.tried.len() < RETRY_MAX && !self.tried.contains(&id) {
+            self.tried.push(id);
+            self.due_at.get_or_insert(now.saturating_add(RETRY_AFTER_SECS));
+        }
+    }
+
+    /// Whether to ask for stored wraps again now. True once for each wait.
+    pub fn due(&mut self, now: u64) -> bool {
+        let due = self.due_at.is_some_and(|at| now >= at);
+        if due {
+            self.due_at = None;
+        }
+        due
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,5 +308,34 @@ mod tests {
         assert!(!l.decided("not-hex"));
         assert!(!l.decide("abcd", 1), "too short");
         assert!(l.is_empty());
+    }
+
+    #[test]
+    fn a_wrap_that_did_not_fit_is_asked_for_once_more() {
+        let id = |n: u8| alloc::format!("{n:02x}").repeat(32);
+        let mut retry = RetryOnce::default();
+        assert!(!retry.due(u64::MAX), "nothing waiting");
+        retry.did_not_fit(&id(1), 100);
+        retry.did_not_fit(&id(2), 300);
+        assert!(!retry.due(100 + RETRY_AFTER_SECS - 1));
+        assert!(retry.due(100 + RETRY_AFTER_SECS), "one request for both");
+        assert!(!retry.due(u64::MAX), "and only one");
+        // Both come back and still do not fit.
+        retry.did_not_fit(&id(1), 800);
+        retry.did_not_fit(&id(2), 800);
+        retry.did_not_fit("not hex", 800);
+        assert!(!retry.due(u64::MAX));
+    }
+
+    #[test]
+    fn a_flood_that_does_not_fit_stops_being_asked_for() {
+        let mut retry = RetryOnce::default();
+        let (mut now, mut asked) = (0, 0);
+        for n in 0..1_000 {
+            retry.did_not_fit(&alloc::format!("{n:032x}{n:032x}"), now);
+            now += RETRY_AFTER_SECS;
+            asked += usize::from(retry.due(now));
+        }
+        assert_eq!(asked, RETRY_MAX);
     }
 }

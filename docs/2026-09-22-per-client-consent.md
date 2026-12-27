@@ -12,10 +12,12 @@ origin/package checks: Heartwood sees the intermediary's credential.
 ## Consent and limits
 
 Each pairing holds at most eight client credentials and sixteen explicit
-client/persona grants. Adding a ninth client fails without evicting an existing
-one. When explicit persona consent is full, the device offers an **ONCE AS**
-card; a **REMEMBER AS** card records consent only after persistence verifies.
-Method/kind ceilings and sensitive-operation confirmation remain separate gates.
+client/persona grants. A ninth client replaces the oldest that is not current,
+along with that one's consent, and only after a hold on the signer. (Until
+2026-10-09 it was refused.) When explicit persona consent is full, the device
+offers an **ONCE AS** card; a **REMEMBER AS** card records consent only after
+persistence verifies. Method/kind ceilings and sensitive-operation confirmation
+remain separate gates.
 
 Legacy migration snapshots the existing members and their previous identity
 scope. Inherited identity tags retain their historical eight-byte matching

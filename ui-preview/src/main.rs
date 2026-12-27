@@ -2340,6 +2340,22 @@ mod link_card_tests {
         }
     }
 
+    /// The ADD DEVICE card draws its line in the body font on the extension
+    /// card's rows (`oled::show_header_body_small`), which cut what does not
+    /// fit. The line is where the owner reads that the hold pushes a device
+    /// out, so it is drawn whole on every panel.
+    #[test]
+    fn the_add_device_line_is_whole_on_every_panel() {
+        use heartwood_common::policy::ConnectCard;
+        for (w, h) in PANELS {
+            let l = Layout::new(w as i32, h as i32);
+            let room = l.span_chars(None, l.font_body());
+            for card in [ConnectCard::AddDevice, ConnectCard::ReplaceOldest] {
+                assert!(card.line().len() <= room, "{w}x{h} has room for {room}: {:?}", card.line());
+            }
+        }
+    }
+
     /// What of the site-link glue genuinely cannot move into `common`
     /// (site links design 4.2 to 4.4); the decisions themselves are
     /// `common::site_link`'s, with their own tests. Every LINK card's close

@@ -34,6 +34,30 @@ updates:
     commit-message:
       prefix: chore
       include: scope
+    # Held back on purpose. `common` is also built into the signer's firmware, whose
+    # own lock file Dependabot has not updated so far, so these have to move there at
+    # the same time. cargo-deny still fails CI if one of them gets a vulnerability
+    # advisory. The template sync drops `ignore` rules: keep these when it runs.
+    ignore:
+      # Signs firmware releases in ota-sign and checks them on the signer, so both use
+      # the same version. Measure the firmware images before moving it.
+      - dependency-name: "ed25519-compact"
+        versions: ["> 2.3.1"]
+      # The next hash and cipher majors move together: issue #361.
+      - dependency-name: "sha2"
+        versions: [">= 0.11"]
+      - dependency-name: "hmac"
+        versions: [">= 0.13"]
+      - dependency-name: "hkdf"
+        versions: [">= 0.13"]
+      - dependency-name: "pbkdf2"
+        versions: [">= 0.13"]
+      - dependency-name: "chacha20"
+        versions: [">= 0.10"]
+      - dependency-name: "chacha20poly1305"
+        versions: [">= 0.11"]
+      - dependency-name: "bitcoin_hashes"
+        versions: [">= 0.15"]
     groups:
       # Listed first: a dependency joins the first group whose patterns match.
       # The RustCrypto crates share a `digest` version and CANNOT be bumped one

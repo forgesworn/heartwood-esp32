@@ -20,7 +20,7 @@ bech32 = { version = "0.11", default-features = false, features = ["alloc"] }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"], optional = true }
 serde_json = { version = "1", default-features = false, features = ["alloc"], optional = true }
 hkdf = { version = "0.12", default-features = false, optional = true }
-base64 = { version = "0.22", default-features = false, features = ["alloc"], optional = true }
+base64 = { version = "0.23", default-features = false, features = ["alloc"], optional = true }
 chacha20 = { version = "0.9", default-features = false, optional = true }
 aes = { version = "0.8", default-features = false, optional = true }
 cbc = { version = "0.1", default-features = false, features = ["alloc", "block-padding"], optional = true }

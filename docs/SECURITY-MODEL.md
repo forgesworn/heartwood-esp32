@@ -122,6 +122,15 @@ stored in every paired client app. Treat any copy as compromised together:
   only when the slot can sign. A stolen secret can still use up a non-signing
   slot's free places without a hold, and the next device the owner adds then
   replaces a real one. Revoke and recreate a slot whose secret has leaked.
+- **In Soft mode every new device after the first waits for the owner.**
+  `heartwoodd` without a board has no button, and once a pubkey is on a slot
+  nothing asks about that device again. So a pubkey that the slot does not know
+  waits in the approval queue (`/api/approvals`, which Sapwood shows), whatever
+  the slot may do. The entry says which slot, which pubkey, and whether
+  approving it pushes the oldest one out. A `heartwoodd` built before
+  2026-12-27 bound it at once: a stolen secret could read messages, and sign
+  where the slot may sign. **A pubkey that got in that way is still on the
+  slot**, so revoke and recreate any slot whose secret may have leaked.
 - **There is no rotation frame.** The leak response is revoke + recreate the
   slot (fresh secret) — either operator can do it remotely. A backup restore
   never re-imports signing: grants are stripped on import and each slot

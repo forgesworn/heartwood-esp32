@@ -475,7 +475,7 @@ Management API on `:3100` (bearer token required except where noted). While
 | `GET /api/slots/{master}/{index}/uri` | `{"bunker_uri": ...}` for that slot |
 | `GET /api/vault/status`, `POST /api/vault/enable`, `POST /api/vault/disable`, `GET /api/vault/export` | At-rest vault key |
 | `POST /api/unlock`, `POST /api/lock` | Soft mode keystore unlock and lock |
-| `GET /api/approvals`, `POST /api/approvals/{id}` | Soft mode approval queue (`{"action":"approve"\|"deny"}`) |
+| `GET /api/approvals`, `POST /api/approvals/{id}` | Soft mode approval queue: requests that a pairing does not allow, and a new device on a pairing already in use (`{"action":"approve"\|"deny"}`) |
 | `GET /api/backup`, `POST /api/backup/export`, `POST /api/backup/import`, `GET /api/backup/status`, `PUT /api/backup/passphrase` | Encrypted backup of slots and policies |
 | `POST /api/device/factory-reset`, `POST /api/device/ota` | Device operations |
 | `POST /api/daemon/restart` | Exit so the supervisor restarts the daemon |

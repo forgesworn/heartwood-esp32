@@ -1332,6 +1332,62 @@ pub fn classify_connect_pubkey(slot: &ConnectSlot, pubkey: &str) -> ConnectPubke
     }
 }
 
+/// The `ADD DEVICE` card a `connect` waits on before its key is bound
+/// ([`connect_card`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectCard {
+    /// The pairing can sign now, so the new device would gain its signing
+    /// (DS-H2).
+    AddDevice,
+    /// The pairing is full, so the new device pushes out the oldest one,
+    /// whether or not the pairing can sign (#228).
+    ReplaceOldest,
+}
+
+impl ConnectCard {
+    /// The line under `ADD DEVICE`, where the owner reads that a device goes.
+    /// It is cut where the panel ends: `ui-preview` checks it fits them all.
+    pub fn line(self) -> &'static str {
+        match self {
+            ConnectCard::AddDevice => "connect",
+            ConnectCard::ReplaceOldest => "replaces oldest",
+        }
+    }
+}
+
+/// Which card a `connect` that presented `slot`'s secret waits on, or `None`
+/// when its key may be bound at once.
+///
+/// A device the pairing remembers never waits, nor does the first device of a
+/// pairing that was never used. Any other key is a new holder of the slot
+/// secret, a bearer credential that may have been copied, so it waits for the
+/// owner when binding it would give it signing or push another device out.
+pub fn connect_card(slot: &ConnectSlot, pubkey: &str) -> Option<ConnectCard> {
+    if classify_connect_pubkey(slot, pubkey) != ConnectPubkeyClass::Unknown {
+        return None;
+    }
+    if pairing_is_full(slot) {
+        Some(ConnectCard::ReplaceOldest)
+    } else if slot.allowed_methods.iter().any(|m| m == "sign_event") {
+        Some(ConnectCard::AddDevice)
+    } else {
+        None
+    }
+}
+
+/// Whether [`authorize_pubkey_on_slot`] would forget a key to make room for
+/// one it does not hold.
+fn pairing_is_full(slot: &ConnectSlot) -> bool {
+    let held = match &slot.client_grants {
+        Some(grants) => grants.member_count(),
+        None => {
+            let apart = slot.current_pubkey.as_ref().is_some_and(|key| !slot.authorized_pubkeys.contains(key));
+            slot.authorized_pubkeys.len() + usize::from(apart)
+        }
+    };
+    held >= MAX_AUTHORIZED_PUBKEYS
+}
+
 /// Return current client keys explicitly opted in to receive a guardian's
 /// C4/C5 copy. A matching identity alone is not enough: the policy flag keeps
 /// child audit readers from becoming guardian-notice recipients by accident.
@@ -1397,8 +1453,9 @@ pub fn authorize_pubkey_on_slot(slot: &mut ConnectSlot, pubkey: &str) -> bool {
         // A full pairing forgets its oldest key, as `MAX_AUTHORIZED_PUBKEYS`
         // always promised, rather than refusing the newcomer. Never the
         // current key, and with it go only that key's own consent records,
-        // so a device that comes back later is new and asks again. A new key
-        // on a pairing that can sign gets here only after the owner's hold.
+        // so a device that comes back later is new and asks again. On the
+        // signer a new key gets here only after the owner's hold when the
+        // pairing is full or can sign (`connect_card`).
         let mut next = grants.clone();
         let mut evicted = None;
         match next.add_client(key) {
@@ -1850,19 +1907,22 @@ pub fn unsaved_key_removal(stored: &[ConnectSlot], ram: &[ConnectSlot], slot_ind
 mod tests {
     use super::*;
 
+    /// A source file of the repository, for the tests that read firmware glue.
+    fn src(path: &str) -> String {
+        std::fs::read_to_string(std::format!("{}/../{path}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
+    fn between<'a>(text: &'a str, from: &str, to: &str) -> &'a str {
+        let at = text.find(from).unwrap_or_else(|| panic!("{from}"));
+        let rest = &text[at..];
+        &rest[..rest.find(to).unwrap_or_else(|| panic!("{to} after {from}"))]
+    }
+
     #[test]
     fn every_path_that_names_a_pairing_applies_the_label_cap() {
         // Firmware glue, read from its source: where the owner or operator
         // types a label it is refused before anything is made or a card
         // goes up; where an app names itself it is cut.
-        fn src(path: &str) -> String {
-            std::fs::read_to_string(std::format!("{}/../{path}", env!("CARGO_MANIFEST_DIR"))).unwrap()
-        }
-        fn between<'a>(text: &'a str, from: &str, to: &str) -> &'a str {
-            let at = text.find(from).unwrap_or_else(|| panic!("{from}"));
-            let rest = &text[at..];
-            &rest[..rest.find(to).unwrap_or_else(|| panic!("{to} after {from}"))]
-        }
         let relay = src("firmware/src/relay/mgmt.rs");
         let create = between(&relay, "\"create_client\" | \"create_client_v2\" => {", "\"nostrconnect\" | \"nostrconnect_v2\" => {");
         let check = create.find("check_slot_label(&label)?").unwrap();
@@ -4106,6 +4166,95 @@ mod tests {
             classify_connect_pubkey(&slot, &retained),
             ConnectPubkeyClass::Known
         );
+    }
+
+    /// Pairings holding `devices` keys, the oldest first: with and without
+    /// per-client consent, each both able and unable to sign.
+    fn pairings_with(devices: usize) -> Vec<(ConnectSlot, bool)> {
+        let mut out = Vec::new();
+        for consent in [true, false] {
+            for signs in [true, false] {
+                let mut slot = sample_slot(0, "app");
+                slot.client_grants = consent.then(crate::client_grants::GrantSnapshot::empty);
+                slot.allowed_methods = if signs { TOFU_SAFE_METHODS } else { CONNECT_SAFE_METHODS }
+                    .iter()
+                    .map(|m| m.to_string())
+                    .collect();
+                for n in 0..devices {
+                    assert!(authorize_pubkey_on_slot(&mut slot, &device(n)));
+                }
+                out.push((slot, signs));
+            }
+        }
+        out
+    }
+
+    fn device(n: usize) -> String {
+        format!("{:064x}", 0x100 + n)
+    }
+
+    fn stranger(n: usize) -> String {
+        format!("{:064x}", 0x9000 + n)
+    }
+
+    #[test]
+    fn a_new_device_waits_for_a_card_that_says_what_it_costs() {
+        for devices in 1..=MAX_AUTHORIZED_PUBKEYS {
+            for (slot, signs) in pairings_with(devices) {
+                let mut after = slot.clone();
+                assert!(authorize_pubkey_on_slot(&mut after, &stranger(0)));
+                let pushed_out = (0..devices).filter(|n| !slot_authorizes(&after, &device(*n))).count();
+                assert_eq!(pushed_out, usize::from(devices == MAX_AUTHORIZED_PUBKEYS));
+                let expected = match (pushed_out > 0, signs) {
+                    (true, _) => Some(ConnectCard::ReplaceOldest),
+                    (false, true) => Some(ConnectCard::AddDevice),
+                    (false, false) => None,
+                };
+                assert_eq!(connect_card(&slot, &stranger(0)), expected, "{devices} devices, signs {signs}");
+                // A device it remembers comes back without one, full or not.
+                for n in 0..devices {
+                    assert_eq!(connect_card(&slot, &device(n)), None, "device {n} of {devices}");
+                }
+            }
+        }
+        // Nor does the first device of a pairing that was never used.
+        for (slot, _) in pairings_with(0) {
+            assert_eq!(connect_card(&slot, &device(0)), None);
+        }
+    }
+
+    #[test]
+    fn a_copied_pairing_secret_cannot_push_a_device_out_from_afar() {
+        // #228: with nobody at the board every card times out, and a key that
+        // needs one is not bound. Whoever holds the secret may use up the free
+        // places of a pairing that cannot sign, but every device stays.
+        for devices in 1..=MAX_AUTHORIZED_PUBKEYS {
+            for (mut slot, signs) in pairings_with(devices) {
+                for n in 0..3 * MAX_AUTHORIZED_PUBKEYS {
+                    if connect_card(&slot, &stranger(n)).is_none() {
+                        assert!(authorize_pubkey_on_slot(&mut slot, &stranger(n)));
+                    }
+                }
+                for n in 0..devices {
+                    assert!(slot_authorizes(&slot, &device(n)), "device {n} of {devices}, signs {signs}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_signer_asks_before_it_binds_a_new_device() {
+        // Firmware glue, read from its source: for a key the pairing does not
+        // hold, the card `connect_card` names goes up, now or in the relay's
+        // queue, before anything is bound.
+        let handler = src("firmware/src/nip46_handler.rs");
+        assert_eq!(handler.matches("let card = connect_card(slot, &client_hex);").count(), 1);
+        let arm = between(&handler, "ConnectPubkeyClass::Unknown => {", "pubkey swapped");
+        let at = |text: &str| arm.find(text).unwrap_or_else(|| panic!("{text}"));
+        let asks = at("if let Some(card) = card {");
+        let now = at("hold_for_card(approval, false, display, buttons, &heading, card.line(), ");
+        let queued = at("method: card.line().to_string(),");
+        assert!(asks < now && now < queued && queued < at(".assign_pubkey_to_slot("));
     }
 
     #[test]

@@ -4990,3 +4990,33 @@ Repeat items 1 to 3 on a board with its own USB (V4 or C6, with `--port` under
 9. **A wrong PIN.** Only on a signer that holds nothing you need, because the fifth
    wrong PIN erases it. Start `heartwoodd` with a wrong PIN, then pull the cable six
    times. The signer counts one wrong PIN, and never a second.
+
+## 57. A new device on a full pairing (added 2026-12-27, NOT YET BENCH-RUN)
+
+A pairing remembers eight devices, and a ninth pushes the oldest out. The signer
+used to ask for a hold first only on a pairing that can sign. It now asks on every
+full one (#228). Host tests cover the rule (`policy::connect_card`) and that the
+card's words fit every panel. That the card goes up, and that nothing is bound
+without the hold, is checked here. Use a pairing made for this, never one in use,
+and a NIP-46 client that takes a fresh key each time.
+
+1. **Room left.** Make a pairing that cannot sign and connect eight keys to it, one
+   after another. Each is answered at once with no card, and from the second on the
+   screen shows `reconnected`.
+
+2. **The ninth, refused.** Connect a ninth key. The card reads `ADD DEVICE`,
+   `replaces oldest`, the key's first eight characters and the pairing's name. Tap:
+   the client is refused. Connect it again and let the card run out: refused again.
+   `list_clients` still shows the same eight keys.
+
+3. **The ninth, held.** Connect it again and hold. The client is answered, and
+   `list_clients` shows the ninth key and no longer the first. The ninth key's first
+   `nip44_encrypt` still raises `ALLOW AS`.
+
+4. **A device it remembers.** Reconnect one of the eight. There is no card.
+
+5. **A pairing that can sign.** With room, the card's second line is still `connect`.
+   Full, it is `replaces oldest`, and after the hold the new key signs without
+   another card.
+
+6. **Over the cable.** Items 2 and 3 through `heartwoodd`, on a signer in USB mode.

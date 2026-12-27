@@ -38,8 +38,8 @@ use zeroize::Zeroize;
 use crate::approval::ApprovalResult;
 use crate::oled::Display;
 use heartwood_common::policy::{
-    classify_connect_pubkey, resume_decision, CardKind, ConnectPubkeyClass, Gate, ResumeDecision,
-    ShownCard,
+    classify_connect_pubkey, connect_card, resume_decision, CardKind, ConnectPubkeyClass, Gate,
+    ResumeDecision, ShownCard,
 };
 use crate::policy::PolicyEngine;
 
@@ -2000,8 +2000,10 @@ fn dispatch_inner(
                         let slot_can_sign =
                             slot.allowed_methods.iter().any(|m| m == "sign_event");
                         // Classify against the pre-mutation state: this is what
-                        // decides how the client's key is treated below.
+                        // decides how the client's key is treated below, and
+                        // whether the owner must hold before it is bound.
                         let class = classify_connect_pubkey(slot, &client_hex);
+                        let card = connect_card(slot, &client_hex);
                         // #75: mutations must be durable before acknowledgement.
                         // Capture the rollback snapshot fallibly only when a
                         // branch is actually going to mutate slot state (after
@@ -2107,16 +2109,20 @@ fn dispatch_inner(
                                 // deviation, deliberate: connect-slots-design
                                 // §"Connect Flow" specified the flash; the audit
                                 // showed the flash is not an approval.)
-                                if slot_can_sign {
+                                //
+                                // A full pairing takes the hold whether or not
+                                // it can sign, because binding the key pushes
+                                // the oldest device out (#228).
+                                if let Some(card) = card {
                                     let preview = format!("{}... / {}", &client_hex[..8], slot_label);
                                     let heading = "ADD DEVICE".to_string();
-                                    match hold_for_card(approval, false, display, buttons, &heading, "connect", &preview, &request.id) {
+                                    match hold_for_card(approval, false, display, buttons, &heading, card.line(), &preview, &request.id) {
                                         Hold::Refused(response) => return response,
                                         Hold::Deferred => {
                                             *deferred = Some(Box::new(DeferredAsk {
                                                 card: AskCard::Extension {
                                                     heading,
-                                                    method: request.method.clone(),
+                                                    method: card.line().to_string(),
                                                     preview,
                                                 },
                                                 request,
@@ -2132,8 +2138,10 @@ fn dispatch_inner(
                                 let Some(snap) = policy_engine.try_snapshot_slot_state(master_slot) else {
                                     return build_error_json(&request.id, -4, "device low on memory; retry shortly");
                                 };
-                                // The hold approves this new client for the served identity;
-                                // existing clients retain their own consent.
+                                // On a pairing that can sign, the hold approves this new
+                                // client for the served identity; existing clients retain
+                                // their own consent. On one that cannot, it only lets the
+                                // client in, and its first use still asks.
                                 if !policy_engine.assign_pubkey_to_slot(
                                     master_slot,
                                     slot_index,
@@ -2148,7 +2156,7 @@ fn dispatch_inner(
                                         policy_engine.record_identity(master_slot, Err(slot_index), &served);
                                     }
                                 } else {
-                                    flash_non_signing_rebind = true;
+                                    flash_non_signing_rebind = card.is_none();
                                 }
                                 log::info!("Slot {} ({}) pubkey swapped", slot_index, slot_label);
                                 bind_snapshot = Some(snap);

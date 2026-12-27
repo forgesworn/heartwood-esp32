@@ -14,7 +14,7 @@ manager.
 | **Master seed** | 32-byte root (the 12-word phrase) | Full impersonation — the attacker *is* the identity |
 | **Operator key** | kind-24134 management authority (Sapwood) | Can manage clients, scoped signing policy, and WiFi configuration (see below) |
 | **Bridge secret** | USB management session auth | Can manage clients over USB |
-| **Slot secrets** | per-client bunker connection credentials | Bearer credential — first connect binds the presenter's pubkey with no confirmation (TOFU); a rebind on a signing-capable slot needs the physical hold. See "Slot-secret custody" below |
+| **Slot secrets** | per-client bunker connection credentials | Bearer credential — first connect binds the presenter's pubkey with no confirmation (TOFU); a rebind on a signing-capable or full slot needs the physical hold. See "Slot-secret custody" below |
 | **Bearer notes** | LUD-25 (LNURLcash) note secrets held by the note locker | Spendable cash — whoever reads the secrets can redeem the notes first |
 
 The master seed is the crown jewel. For an identity **generated on-device**
@@ -111,8 +111,18 @@ stored in every paired client app. Treat any copy as compromised together:
   slot's current policy includes `sign_event`, swapping to a different client
   pubkey stops for the same button approval as any other authority grant — a
   stolen secret no longer silently inherits signing authority. (Non-signing
-  slots — encrypt/decrypt only — still swap with just an OLED flash: there is
-  no signing authority to inherit, and the flash keeps the event visible.)
+  slots — encrypt/decrypt only — still swap with just an OLED flash while they
+  have room: there is no signing authority to inherit, the new pubkey's first
+  use as an identity still asks, and the flash keeps the event visible.)
+- **Pushing a device out needs the hold too, whether or not the slot can
+  sign.** A slot remembers eight client pubkeys, and a ninth makes it forget
+  the oldest, along with what the owner had approved for that device. So a new
+  pubkey on a full slot always waits for the button, and its card reads
+  `ADD DEVICE` / `replaces oldest`. Firmware 0.18.0-beta.53 and earlier asks
+  only when the slot can sign. What a stolen secret can still do without a
+  hold is use up a non-signing slot's free places, and then the next device the
+  owner adds replaces a real one. Revoke and recreate a slot whose secret has
+  leaked.
 - **There is no rotation frame.** The leak response is revoke + recreate the
   slot (fresh secret) — either operator can do it remotely. A backup restore
   never re-imports signing: grants are stripped on import and each slot
@@ -192,7 +202,7 @@ on the cable. Two independent gates apply:
   deliberate physical act), SET_PIN, VAULT_SET (0x62 — also bridge-auth),
   SET/PATCH_NET_CONFIG, SET_OPERATOR (also revision-bound), backup import,
   and OTA (additionally release-signed). A relay-side client rebind on a
-  signing-capable slot takes the same hold via the deferred-approval
+  signing-capable or full slot takes the same hold via the deferred-approval
   machinery.
 
 **Moving USB management (usb_move_v1).** By default `SET_BRIDGE_SECRET`

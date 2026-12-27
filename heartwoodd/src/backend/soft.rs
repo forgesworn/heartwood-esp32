@@ -25,7 +25,7 @@ use heartwood_common::nip44;
 use heartwood_common::nip46::{
     self, Nip46Method, SignedEvent, UnsignedEvent, compute_event_id,
 };
-use heartwood_common::policy::{self, ConnectSlot};
+use heartwood_common::policy::{self, ConnectCard, ConnectPubkeyClass, ConnectSlot};
 
 use super::soft_store::{
     self, Keystore, SoftMaster, DEFAULT_M_COST, DEFAULT_P_COST, DEFAULT_T_COST,
@@ -78,6 +78,26 @@ pub struct PendingApproval {
     pub master_pubkey: [u8; 32],
     pub client_pubkey: [u8; 32],
     pub ciphertext: String,
+    /// A new device asks to join a full pairing, so approving it makes the
+    /// pairing forget its oldest device.
+    pub replaces_oldest: bool,
+}
+
+/// The owner approved a request from the queue.
+#[derive(Clone, Copy)]
+struct Approved {
+    /// The entry said that a device would be forgotten.
+    replaces_oldest: bool,
+}
+
+/// What became of a `connect` that brought a pairing's secret.
+enum Join {
+    /// The device is on the pairing.
+    Joined,
+    /// No pairing has this secret.
+    WrongSecret,
+    /// The pairing is in use and does not know the device: the owner decides.
+    AskOwner { slot_label: String, replaces_oldest: bool },
 }
 
 /// Soft-mode signing backend.
@@ -568,7 +588,7 @@ impl SigningBackend for SoftBackend {
         created_at: u64,
         ciphertext: &str,
     ) -> Result<String, BackendError> {
-        self.process_request(master_pubkey, client_pubkey, created_at, ciphertext, false)
+        self.process_request(master_pubkey, client_pubkey, created_at, ciphertext, None)
     }
 
     fn handle_approved_request(
@@ -578,7 +598,8 @@ impl SigningBackend for SoftBackend {
         created_at: u64,
         ciphertext: &str,
     ) -> Result<String, BackendError> {
-        self.process_request(master_pubkey, client_pubkey, created_at, ciphertext, true)
+        let approved = Approved { replaces_oldest: false };
+        self.process_request(master_pubkey, client_pubkey, created_at, ciphertext, Some(approved))
     }
 
     fn sign_envelope(
@@ -955,8 +976,12 @@ impl SigningBackend for SoftBackend {
             now.duration_since(v.created_at).as_secs() < APPROVAL_TTL_SECS
         });
 
-        approvals
-            .values()
+        // Oldest first. The map has no order of its own, so a manager that
+        // reads the list again would see the entries change places.
+        let mut waiting: Vec<&PendingApproval> = approvals.values().collect();
+        waiting.sort_by_key(|a| a.created_at);
+        waiting
+            .into_iter()
             .map(|a| {
                 serde_json::json!({
                     "id": a.id,
@@ -965,6 +990,8 @@ impl SigningBackend for SoftBackend {
                     "content_preview": a.content_preview,
                     "slot_label": a.slot_label,
                     "master_slot": a.master_slot,
+                    "client_pubkey": hex_encode(&a.client_pubkey),
+                    "replaces_oldest": a.replaces_oldest,
                     "age_secs": now.duration_since(a.created_at).as_secs(),
                 })
             })
@@ -992,7 +1019,7 @@ impl SigningBackend for SoftBackend {
             &approval.client_pubkey,
             created_at,
             &approval.ciphertext,
-            true,
+            Some(Approved { replaces_oldest: approval.replaces_oldest }),
         )?;
 
         // Hand the signed envelope to the relay publisher task.
@@ -1161,21 +1188,70 @@ impl SigningBackend for SoftBackend {
 }
 
 impl SoftBackend {
+    /// Put a device on the pairing that has `secret`.
+    ///
+    /// The first device of a pairing is let in at once. Any later one the
+    /// pairing does not know is a new holder of a link that may have been
+    /// copied. Once it is on the pairing, nothing here asks about that device
+    /// again, so it waits for the owner whatever the pairing may do.
+    ///
+    /// An approval covers only what the owner was told. If the pairing filled
+    /// up since, they are asked again before a device is forgotten.
+    fn join_pairing(
+        &self,
+        master_slot: u8,
+        secret: &str,
+        device: &str,
+        approved: Option<Approved>,
+    ) -> Result<Join, BackendError> {
+        let mut guard = self.state_write();
+        let state = guard.as_mut().ok_or(BackendError::Locked)?;
+        let slots = &mut state
+            .keystore
+            .masters
+            .iter_mut()
+            .find(|m| m.slot == master_slot)
+            .ok_or_else(|| BackendError::Internal("master not found on write".into()))?
+            .connection_slots;
+
+        let Some(slot) = policy::find_slot_by_secret(slots, secret) else {
+            return Ok(Join::WrongSecret);
+        };
+        let slot_index = slot.slot_index;
+        if policy::classify_connect_pubkey(slot, device) == ConnectPubkeyClass::Unknown {
+            let replaces_oldest =
+                policy::connect_card(slot, device) == Some(ConnectCard::ReplaceOldest);
+            let allowed = match approved {
+                Some(told) => told.replaces_oldest || !replaces_oldest,
+                None => false,
+            };
+            if !allowed {
+                let slot_label = slot.label.clone();
+                return Ok(Join::AskOwner { slot_label, replaces_oldest });
+            }
+        }
+
+        policy::authorize_pubkey_on_unique_slot(slots, slot_index, device);
+        Self::persist(state, &self.keyfile_path())?;
+        Ok(Join::Joined)
+    }
+
     /// Decrypt, policy-check and answer one NIP-46 request, returning the
     /// signed kind:24133 envelope JSON.
     ///
-    /// `preapproved` is set only by the manual-approval path (`approve_request`
-    /// via `handle_approved_request`): the operator's approval IS the
-    /// authorisation, so slot-policy checks are skipped — re-evaluating them
-    /// would just re-queue the same request.
+    /// `approved` is set only by the manual-approval path (`approve_request`):
+    /// the operator's approval IS the authorisation, so slot-policy checks are
+    /// skipped — re-evaluating them would just re-queue the same request.
     fn process_request(
         &self,
         master_pubkey: &[u8; 32],
         client_pubkey: &[u8; 32],
         created_at: u64,
         ciphertext: &str,
-        preapproved: bool,
+        approved: Option<Approved>,
     ) -> Result<String, BackendError> {
+        let preapproved = approved.is_some();
+
         // Take a read lock to fetch what we need, then release before any
         // potential write that persist() would need.
         let (master_secret, slot_info, master_slot_index) = {
@@ -1290,38 +1366,50 @@ impl SoftBackend {
 
             // Find the slot by secret and bind it to this client pubkey.
             if !provided_secret.is_empty() {
-                let mut guard = self.state_write();
-                let state = guard.as_mut().ok_or(BackendError::Locked)?;
-                let master_mut = state
-                    .keystore
-                    .masters
-                    .iter_mut()
-                    .find(|m| m.slot == master_slot_index)
-                    .ok_or_else(|| BackendError::Internal("master not found on write".into()))?;
-
-                let matched = policy::find_slot_by_secret(
-                    &master_mut.connection_slots,
+                match self.join_pairing(
+                    master_slot_index,
                     &provided_secret,
-                )
-                .map(|slot| slot.slot_index);
-                if let Some(slot_index) = matched {
-                    policy::authorize_pubkey_on_unique_slot(
-                        &mut master_mut.connection_slots,
-                        slot_index,
-                        &client_pubkey_hex,
-                    );
-                    let path = self.keyfile_path();
-                    Self::persist(state, &path)?;
-                } else {
-                    // Secret not recognised -- return error.
-                    let error_json = nip46::build_error_response(&req.id, -32600, "invalid secret")
-                        .map_err(|e| BackendError::Internal(format!("build error response: {e}")))?;
-                    let mut nonce = [0u8; 32];
-                    getrandom::getrandom(&mut nonce)
-                        .map_err(|e| BackendError::Internal(format!("nonce generation: {e}")))?;
-                    let ct = nip44::encrypt(&conv_key, &error_json, &nonce)
-                        .map_err(|e| BackendError::Internal(format!("NIP-44 encrypt: {e}")))?;
-                    return Self::wrap_in_envelope(&master_secret, client_pubkey, created_at, &ct);
+                    &client_pubkey_hex,
+                    approved,
+                )? {
+                    Join::Joined if preapproved => {
+                        log::info!("soft: connect from {client_short}… APPROVED BY OPERATOR");
+                    }
+                    Join::Joined => {}
+                    Join::AskOwner { slot_label, replaces_oldest } => {
+                        log::warn!(
+                            "soft: connect from {client_short}… QUEUED — new device on slot \"{slot_label}\"{}",
+                            if replaces_oldest { ", which is full" } else { "" },
+                        );
+                        let approval_id = Uuid::new_v4().to_string();
+                        self.queue_approval(PendingApproval {
+                            id: approval_id.clone(),
+                            method: req.method.clone(),
+                            event_kind: None,
+                            content_preview: String::new(),
+                            slot_label,
+                            master_slot: master_slot_index,
+                            created_at: Instant::now(),
+                            master_pubkey: *master_pubkey,
+                            client_pubkey: *client_pubkey,
+                            ciphertext: ciphertext.to_string(),
+                            replaces_oldest,
+                        });
+                        return Err(BackendError::PendingApproval(approval_id));
+                    }
+                    Join::WrongSecret => {
+                        let error_json =
+                            nip46::build_error_response(&req.id, -32600, "invalid secret")
+                                .map_err(|e| {
+                                    BackendError::Internal(format!("build error response: {e}"))
+                                })?;
+                        let mut nonce = [0u8; 32];
+                        getrandom::getrandom(&mut nonce)
+                            .map_err(|e| BackendError::Internal(format!("nonce generation: {e}")))?;
+                        let ct = nip44::encrypt(&conv_key, &error_json, &nonce)
+                            .map_err(|e| BackendError::Internal(format!("NIP-44 encrypt: {e}")))?;
+                        return Self::wrap_in_envelope(&master_secret, client_pubkey, created_at, &ct);
+                    }
                 }
             }
 
@@ -1382,6 +1470,7 @@ impl SoftBackend {
                     master_pubkey: *master_pubkey,
                     client_pubkey: *client_pubkey,
                     ciphertext: ciphertext.to_string(),
+                    replaces_oldest: false,
                 };
                 self.queue_approval(approval);
                 return Err(BackendError::PendingApproval(approval_id));
@@ -1409,6 +1498,7 @@ impl SoftBackend {
                 master_pubkey: *master_pubkey,
                 client_pubkey: *client_pubkey,
                 ciphertext: ciphertext.to_string(),
+                replaces_oldest: false,
             };
             self.queue_approval(approval);
             return Err(BackendError::PendingApproval(approval_id));
@@ -1442,6 +1532,7 @@ impl SoftBackend {
                         master_pubkey: *master_pubkey,
                         client_pubkey: *client_pubkey,
                         ciphertext: ciphertext.to_string(),
+                        replaces_oldest: false,
                     };
                     self.queue_approval(approval);
                     return Err(BackendError::PendingApproval(approval_id));
@@ -1464,6 +1555,7 @@ impl SoftBackend {
                     master_pubkey: *master_pubkey,
                     client_pubkey: *client_pubkey,
                     ciphertext: ciphertext.to_string(),
+                    replaces_oldest: false,
                 };
                 self.queue_approval(approval);
                 return Err(BackendError::PendingApproval(approval_id));
@@ -2596,6 +2688,7 @@ mod tests {
         backend: SoftBackend,
         master: [u8; 32],
         secret: String,
+        published: tokio::sync::mpsc::UnboundedReceiver<String>,
         _dir: TempDir,
     }
 
@@ -2609,10 +2702,13 @@ mod tests {
                 let methods = policy::TOFU_SAFE_METHODS;
                 backend.update_slot(0, 0, serde_json::json!({ "allowed_methods": methods })).unwrap();
             }
+            let (tx, published) = tokio::sync::mpsc::unbounded_channel();
+            backend.set_response_sender(tx);
             let mut pairing = Self {
                 backend,
                 master: hex_to_32(master["pubkey"].as_str().unwrap()).unwrap(),
                 secret: String::new(),
+                published,
                 _dir: dir,
             };
             pairing.secret = hex_encode(&pairing.slot().secret);
@@ -2621,6 +2717,11 @@ mod tests {
 
         fn slot(&self) -> ConnectSlot {
             self.backend.state_read().as_ref().unwrap().keystore.masters[0].connection_slots[0].clone()
+        }
+
+        /// Everything the signer holds about the pairing, to compare.
+        fn stored(&self) -> String {
+            format!("{:?}", self.slot())
         }
 
         /// Device `n`'s secret and public key.
@@ -2657,6 +2758,36 @@ mod tests {
             let key = nip44::get_conversation_key(&friend, &self.master).unwrap();
             let message = nip44::encrypt(&key, "for the owner", &[9u8; 32]).unwrap();
             self.ask(n, "nip44_decrypt", serde_json::json!([hex_encode(&friend_pubkey), message]))
+        }
+
+        fn sign(&self, n: u8) -> Result<Value, BackendError> {
+            let event = serde_json::json!({
+                "kind": 1, "content": "hi", "tags": [], "created_at": 1_700_000_000u64,
+                "pubkey": hex_encode(&self.master),
+            });
+            self.ask(n, "sign_event", serde_json::json!([event.to_string()]))
+        }
+
+        /// The reply published to device `n` once the owner had answered.
+        fn published_to(&mut self, n: u8) -> Value {
+            let envelope = self.published.try_recv().expect("a published reply");
+            decrypted_reply(&Self::device(n).0, &self.master, &envelope)
+        }
+
+        /// Put device `n` on the pairing, with the owner's approval if it waits for one.
+        fn join(&mut self, n: u8) {
+            if let Err(BackendError::PendingApproval(id)) = self.connect(n) {
+                self.backend.approve_request(&id).unwrap();
+                self.published_to(n);
+            }
+            assert!(self.knows(n), "device {n}");
+        }
+    }
+
+    fn waits(result: Result<Value, BackendError>) -> String {
+        match result {
+            Err(BackendError::PendingApproval(id)) => id,
+            other => panic!("not waiting for the owner: {other:?}"),
         }
     }
 
@@ -2707,6 +2838,113 @@ mod tests {
         });
     }
 
+    #[test]
+    fn a_new_device_on_a_pairing_in_use_waits_for_the_owner() {
+        for signs in [false, true] {
+            let mut pairing = Pairing::new(signs);
+            // The first device of a pairing is let in at once.
+            assert_eq!(pairing.connect(1).unwrap()["result"], pairing.secret.as_str());
+            let before = pairing.stored();
+
+            // Anyone else who has the link waits, whatever the pairing may do.
+            let id = waits(pairing.connect(2));
+            assert_eq!(pairing.stored(), before, "signs {signs}");
+            waits(pairing.read_message(2));
+            waits(pairing.sign(2));
+
+            // The owner sees which pairing and which device, never the secret.
+            let approvals = pairing.backend.list_approvals();
+            let entry = approvals.iter().find(|a| a["id"] == id.as_str()).unwrap();
+            assert_eq!(entry["method"], "connect");
+            assert_eq!(entry["slot_label"], "Notes");
+            assert_eq!(entry["client_pubkey"], hex_encode(&Pairing::device(2).1));
+            assert_eq!(entry["replaces_oldest"], false);
+            assert!(!serde_json::to_string(&approvals).unwrap().contains(&pairing.secret));
+
+            // The device already there is not disturbed.
+            assert!(pairing.connect(1).unwrap().get("error").is_none());
+            assert_eq!(pairing.read_message(1).unwrap()["result"], "for the owner");
+
+            pairing.backend.approve_request(&id).unwrap();
+            let reply = pairing.published_to(2);
+            assert_eq!((&reply["id"], &reply["result"]), (&"connect".into(), &pairing.secret.as_str().into()));
+            assert_eq!(pairing.read_message(2).unwrap()["result"], "for the owner");
+            assert_eq!(pairing.sign(2).is_ok(), signs);
+            // Both are known now, so neither waits again.
+            assert!(pairing.connect(1).is_ok() && pairing.connect(2).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_device_the_owner_turns_away_stays_off_the_pairing() {
+        let mut pairing = Pairing::new(true);
+        pairing.join(1);
+        let before = pairing.stored();
+        let id = waits(pairing.connect(2));
+        pairing.backend.deny_request(&id).unwrap();
+        assert_eq!(pairing.published_to(2)["error"], "user denied");
+        assert_eq!(pairing.stored(), before);
+        waits(pairing.sign(2));
+    }
+
+    #[test]
+    fn a_copied_link_cannot_push_a_device_off_a_pairing() {
+        let full = policy::MAX_AUTHORIZED_PUBKEYS as u8;
+        let mut pairing = Pairing::new(false);
+        for n in 1..=full {
+            pairing.join(n);
+        }
+        let waiting: Vec<String> = (0x40..0x50).map(|n| waits(pairing.connect(n))).collect();
+        for n in 1..=full {
+            assert_eq!(pairing.read_message(n).unwrap()["result"], "for the owner", "device {n}");
+        }
+
+        // One the owner lets in does take the oldest one's place, and the
+        // owner was told.
+        let approvals = pairing.backend.list_approvals();
+        assert!(approvals.iter().all(|a| a["replaces_oldest"] == true));
+        pairing.backend.approve_request(&waiting[0]).unwrap();
+        assert!(pairing.knows(0x40) && !pairing.knows(1));
+        assert!((2..=full).all(|n| pairing.knows(n)));
+    }
+
+    #[test]
+    fn a_pairing_that_filled_up_since_asks_again_before_a_device_goes() {
+        let full = policy::MAX_AUTHORIZED_PUBKEYS as u8;
+        let mut pairing = Pairing::new(false);
+        for n in 1..full {
+            pairing.join(n);
+        }
+        // Two wait for the last place, and neither was said to cost a device.
+        let first = waits(pairing.connect(0x40));
+        let second = waits(pairing.connect(0x41));
+        assert!(pairing.backend.list_approvals().iter().all(|a| a["replaces_oldest"] == false));
+        pairing.backend.approve_request(&first).unwrap();
+
+        let again = match pairing.backend.approve_request(&second) {
+            Err(BackendError::PendingApproval(id)) => id,
+            other => panic!("a device went that the owner was not told about: {other:?}"),
+        };
+        assert!(pairing.knows(1) && !pairing.knows(0x41));
+        let approvals = pairing.backend.list_approvals();
+        assert_eq!(approvals.len(), 1);
+        assert_eq!((&approvals[0]["id"], &approvals[0]["replaces_oldest"]), (&again.as_str().into(), &true.into()));
+        pairing.backend.approve_request(&again).unwrap();
+        assert!(pairing.knows(0x41) && !pairing.knows(1));
+    }
+
+    #[test]
+    fn approvals_are_listed_oldest_first() {
+        // Sapwood reads the list every few seconds. In another order each time,
+        // the buttons would move under the owner's pointer.
+        let backend = make_cheap_backend(&TempDir::new().unwrap());
+        for age in [7u64, 30, 2, 19, 11, 41, 25, 3] {
+            backend.queue_approval(make_approval(&age.to_string(), age));
+        }
+        let ids: Vec<Value> = backend.list_approvals().iter().map(|a| a["id"].clone()).collect();
+        assert_eq!(ids, ["41", "30", "25", "19", "11", "7", "3", "2"]);
+    }
+
     fn make_approval(id: &str, age_secs: u64) -> PendingApproval {
         PendingApproval {
             id: id.to_string(),
@@ -2721,6 +2959,7 @@ mod tests {
             master_pubkey: [0u8; 32],
             client_pubkey: [0u8; 32],
             ciphertext: String::new(),
+            replaces_oldest: false,
         }
     }
 

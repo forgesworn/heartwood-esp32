@@ -185,7 +185,7 @@ Three components:
 
 1. **Master pubkey** — the x-only pubkey of the HSM master you want clients to sign through. Clients NIP-44 encrypt their requests to this pubkey; only the HSM can decrypt.
 2. **Relays** — the public mailboxes where Bark publishes requests and the bridge publishes responses. Both sides subscribe and read asynchronously; neither needs direct network reachability.
-3. **Connect secret** — 32 random bytes generated on-device for one client slot and stored with that slot in NVS. Clients echo it back on first `connect`. Successful match binds the client key to that slot and its policy; failed match is rejected as `unauthorised`. **It is not a signing key or encryption key — it is a bearer credential proving possession of that slot URI.**
+3. **Connect secret** — 32 random bytes generated on-device for one client slot and stored with that slot in NVS. Clients echo it back on first `connect`. Successful match binds the client key to that slot and its policy; failed match is rejected as `unauthorised`. Once a slot has a client, a new key may have to wait for the owner first ([SECURITY-MODEL.md](SECURITY-MODEL.md), "Slot-secret custody"). **It is not a signing key or encryption key — it is a bearer credential proving possession of that slot URI.**
 
 The bridge queries the device for this URI at startup via the `BUNKER_URI_REQUEST` frame and serves it on `GET /api/bridge/info`. The bridge does not generate any part of the URI itself; it is a pure transcriber from the HSM's NVS-stored values.
 

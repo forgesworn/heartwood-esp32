@@ -5020,3 +5020,18 @@ and a NIP-46 client that takes a fresh key each time.
    another card.
 
 6. **Over the cable.** Items 2 and 3 through `heartwoodd`, on a signer in USB mode.
+
+## 58. The bridge asks for a backup only if it can keep one (added 2026-12-27, NOT YET BENCH-RUN)
+
+`heartwoodd` used to ask the signer for a backup after every change to a pairing, and
+throw it away if no backup passphrase was set. Tried so far only against a simulated
+signer. Use a signer in USB mode behind `heartwoodd`, and a data directory with no
+`backup-passphrase.json` in it.
+
+1. **No passphrase.** In Sapwood, over the bridge, connect an app, change what it may do,
+   and disconnect it. The signer asks about the permissions, and `Export backup?` never
+   goes up. The log says `Auto-snapshot: none made` each time.
+
+2. **A passphrase.** Set one with `PUT /api/backup/passphrase`, and connect another app.
+   `Export backup?` goes up. Hold: the log says `backup saved`, and
+   `GET /api/backup/status` answers.

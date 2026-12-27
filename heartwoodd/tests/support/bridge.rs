@@ -87,12 +87,19 @@ impl Bridge {
 
     /// Ask its API. The status, and the answer.
     pub fn api(&self, method: &str, path: &str) -> (u16, Value) {
+        self.send(method, path, "")
+    }
+
+    /// As `api`, with a JSON body.
+    pub fn send(&self, method: &str, path: &str, body: &str) -> (u16, Value) {
         let log = self.log();
         let at = log.split("listening on http://").nth(1).expect("the API is not up yet");
         let address = at.lines().next().unwrap().trim();
         let mut line = TcpStream::connect(address).unwrap();
         let ask = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n"
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {TOKEN}\r\nConnection: close\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
         );
         line.write_all(ask.as_bytes()).unwrap();
         let mut reply = String::new();

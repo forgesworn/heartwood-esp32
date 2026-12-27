@@ -638,28 +638,39 @@ async fn get_backup(State(state): State<AppState>) -> Response {
     }
 }
 
+/// Export a backup from the signer, encrypt it with the stored passphrase and
+/// save it. A board has its owner approve an export, and until then it takes
+/// nothing else, so it is not asked for a backup that could not be kept. The
+/// passphrase is read again afterwards because it may have been changed while
+/// the board was asking, and a restore uses the one stored now.
+fn save_backup(state: &AppState) -> Result<crate::backup::BackupEnvelope, BackendError> {
+    let passphrase = || {
+        let token = state.api_token.as_deref().map(|s| s.as_str()).unwrap_or("");
+        crate::backup::read_passphrase(&state.passphrase_path, token)
+            .map_err(|e| BackendError::Internal(format!("read passphrase: {e}")))
+    };
+    passphrase()?;
+
+    let mut payload = state.backend.backup_export()?;
+    payload.created_at = crate::backup::unix_now();
+
+    let envelope = crate::backup::encrypt_backup(
+        &payload,
+        &passphrase()?,
+        crate::backup::DEFAULT_M_COST,
+        crate::backup::DEFAULT_T_COST,
+        crate::backup::DEFAULT_P_COST,
+    ).map_err(|e| BackendError::Internal(format!("encrypt backup: {e}")))?;
+
+    crate::backup::write_backup(&state.backup_path, &envelope)
+        .map_err(|e| BackendError::Internal(format!("write backup: {e}")))?;
+    Ok(envelope)
+}
+
 /// Protected: trigger a fresh export, encrypt with the stored passphrase, save to disk, and return.
 async fn post_backup_export(State(state): State<AppState>) -> Response {
     let result = join_backend(tokio::task::spawn_blocking(move || {
-        let mut payload = state.backend.backup_export()?;
-        payload.created_at = crate::backup::unix_now();
-
-        let token = state.api_token.as_deref().map(|s| s.as_str()).unwrap_or("");
-        let passphrase = crate::backup::read_passphrase(&state.passphrase_path, token)
-            .map_err(|e| BackendError::Internal(format!("read passphrase: {e}")))?;
-
-        let envelope = crate::backup::encrypt_backup(
-            &payload,
-            &passphrase,
-            crate::backup::DEFAULT_M_COST,
-            crate::backup::DEFAULT_T_COST,
-            crate::backup::DEFAULT_P_COST,
-        ).map_err(|e| BackendError::Internal(format!("encrypt backup: {e}")))?;
-
-        crate::backup::write_backup(&state.backup_path, &envelope)
-            .map_err(|e| BackendError::Internal(format!("write backup: {e}")))?;
-
-        let json = serde_json::to_vec(&envelope)
+        let json = serde_json::to_vec(&save_backup(&state)?)
             .map_err(|e| BackendError::Internal(format!("serialise envelope: {e}")))?;
         Ok::<_, BackendError>(json)
     })).await;
@@ -893,37 +904,22 @@ async fn put_backup_passphrase(
     }
 }
 
-/// Fire-and-forget: export a fresh backup after a slot-modifying operation.
+/// Fire-and-forget: export a fresh backup after a slot-modifying operation,
+/// once the owner has set a passphrase to keep it under.
 /// Runs in a background tokio task. Errors are logged, not propagated.
 fn trigger_auto_snapshot(state: AppState) {
     if state.backend.is_locked() {
         return;
     }
+    if !state.passphrase_path.exists() {
+        log::info!("Auto-snapshot: none made, as no backup passphrase is set (PUT /api/backup/passphrase)");
+        return;
+    }
     tokio::spawn(async move {
-        let result = join_backend(tokio::task::spawn_blocking(move || {
-            let mut payload = state.backend.backup_export()?;
-            payload.created_at = crate::backup::unix_now();
-
-            let token = state.api_token.as_deref().map(|s| s.as_str()).unwrap_or("");
-            let passphrase = crate::backup::read_passphrase(&state.passphrase_path, token)
-                .map_err(|e| BackendError::Internal(format!("read passphrase: {e}")))?;
-
-            let envelope = crate::backup::encrypt_backup(
-                &payload,
-                &passphrase,
-                crate::backup::DEFAULT_M_COST,
-                crate::backup::DEFAULT_T_COST,
-                crate::backup::DEFAULT_P_COST,
-            ).map_err(|e| BackendError::Internal(format!("encrypt: {e}")))?;
-
-            crate::backup::write_backup(&state.backup_path, &envelope)
-                .map_err(|e| BackendError::Internal(format!("write: {e}")))?;
-
-            Ok::<_, BackendError>(())
-        })).await;
+        let result = join_backend(tokio::task::spawn_blocking(move || save_backup(&state))).await;
 
         match result {
-            Ok(()) => log::info!("Auto-snapshot: backup saved"),
+            Ok(_) => log::info!("Auto-snapshot: backup saved"),
             Err(e) => log::warn!("Auto-snapshot failed: {e}"),
         }
     });

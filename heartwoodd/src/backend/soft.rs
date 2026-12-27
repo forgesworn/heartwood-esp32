@@ -672,6 +672,7 @@ impl SigningBackend for SoftBackend {
             let npub = encode_npub(&pubkey_bytes);
             let pubkey_hex = hex_encode(&pubkey_bytes);
             result.push(serde_json::json!({
+                "slot": m.slot,
                 "index": m.slot,
                 "label": m.label,
                 "npub": npub,
@@ -740,6 +741,7 @@ impl SigningBackend for SoftBackend {
         persist_result?;
 
         Ok(serde_json::json!({
+            "slot": slot_index,
             "index": slot_index,
             "label": label,
             "npub": npub,
@@ -2999,6 +3001,19 @@ mod tests {
         // Rejection happened before any keyfile was created.
         assert!(!dir.path().join(KEYSTORE_FILE).exists());
         assert!(backend.is_locked());
+    }
+
+    #[test]
+    fn an_identity_is_numbered_as_a_board_numbers_it() {
+        let dir = TempDir::new().unwrap();
+        let backend = make_cheap_backend(&dir);
+        let mut rows: Vec<Value> =
+            ["personal", "work"].iter().map(|label| backend.create_master(label, 12).unwrap()).collect();
+        rows.extend(backend.list_masters().unwrap());
+        // Sapwood reads `slot`, a board's name for it. `index` stays for whoever reads that.
+        for key in ["slot", "index"] {
+            assert_eq!(rows.iter().map(|row| row[key].as_u64()).collect::<Vec<_>>(), [0, 1, 0, 1].map(Some), "{key}");
+        }
     }
 
     #[test]

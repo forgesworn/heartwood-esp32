@@ -79,6 +79,8 @@ pub struct Board {
     pub busy_until: Option<Instant>,
     /// Its connected apps, by slot.
     pub apps: Vec<u8>,
+    /// How long its owner takes to hold the button for a backup.
+    pub hold: Duration,
     /// The type of every frame it has read.
     pub read: Vec<u8>,
 }
@@ -106,6 +108,7 @@ impl Board {
             info: Some(("heltec-v4", "0.18.0")),
             busy_until: None,
             apps: vec![1, 2],
+            hold: Duration::ZERO,
             read: Vec::new(),
         }
     }
@@ -304,6 +307,13 @@ fn answer(board: &Mutex<Board>, frame: &Frame) -> Option<(u8, Vec<u8>)> {
             b.apps.retain(|app| *app != frame.payload[1]);
             let done: &[u8] = if b.apps.len() < held { b"ok" } else { b"not found" };
             Some((FRAME_TYPE_CONNSLOT_REVOKE_RESP, done.to_vec()))
+        }
+        FRAME_TYPE_BACKUP_EXPORT_REQUEST if b.session && !b.locked => {
+            let hold = b.hold;
+            drop(b);
+            std::thread::sleep(hold);
+            let backup = json!({"created_at": 0, "device_id": "", "masters": [], "bridge_secret": ""});
+            Some((FRAME_TYPE_BACKUP_EXPORT_RESPONSE, backup.to_string().into_bytes()))
         }
         // It restarts for this, and hears nothing for a second.
         FRAME_TYPE_PROVISION_REMOVE if !b.locked => {

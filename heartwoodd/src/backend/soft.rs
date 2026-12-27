@@ -398,31 +398,23 @@ impl SoftBackend {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        self.wrap_in_envelope(
-            &approval.master_pubkey, &approval.client_pubkey, created_at, &ciphertext,
-        )
+        Self::wrap_in_envelope(&master_secret, &approval.client_pubkey, created_at, &ciphertext)
     }
 
     /// Build and sign a kind:24133 envelope event wrapping the given NIP-44
     /// ciphertext. Used by handle_encrypted_request to return a signed event
     /// instead of raw ciphertext.
+    ///
+    /// It takes the key and not the state lock, because its callers may hold
+    /// that lock. Taking it twice hangs the signer for good when the caller is
+    /// writing, and when a change is waiting for the lock.
     fn wrap_in_envelope(
-        &self,
-        master_pubkey: &[u8; 32],
+        master_secret: &[u8; 32],
         client_pubkey: &[u8; 32],
         created_at: u64,
         ciphertext: &str,
     ) -> Result<String, BackendError> {
-        let guard = self.state_read();
-        let state = guard.as_ref().ok_or(BackendError::Locked)?;
-
-        let master = Self::find_master_by_pubkey(&state.keystore, master_pubkey)
-            .ok_or_else(|| BackendError::Internal("master not found".into()))?;
-
-        let secret_bytes = hex_to_32(&master.secret_key)
-            .map_err(|e| BackendError::Internal(format!("master secret: {e}")))?;
-
-        let master_pubkey_hex = derive_pubkey_hex(&secret_bytes)
+        let master_pubkey_hex = derive_pubkey_hex(master_secret)
             .map_err(|e| BackendError::Internal(format!("derive pubkey: {e}")))?;
         let client_pubkey_hex = hex_encode(client_pubkey);
 
@@ -437,7 +429,7 @@ impl SoftBackend {
         let event_id = compute_event_id(&unsigned);
         let event_id_hex = hex_encode(&event_id);
 
-        let signing_key = k256::schnorr::SigningKey::from_bytes((&secret_bytes).into())
+        let signing_key = k256::schnorr::SigningKey::from_bytes(master_secret.into())
             .map_err(|e| BackendError::Internal(format!("signing key: {e}")))?;
         // BIP340 over the 32-byte event id itself. Signer::sign would prehash
         // the id with SHA-256 first, producing signatures no Nostr client
@@ -1226,7 +1218,7 @@ impl SoftBackend {
                     .map_err(|e| BackendError::Internal(format!("nonce generation: {e}")))?;
                 let ct = nip44::encrypt(&conv_key, &error_json, &nonce)
                     .map_err(|e| BackendError::Internal(format!("NIP-44 encrypt: {e}")))?;
-                return self.wrap_in_envelope(master_pubkey, client_pubkey, created_at, &ct);
+                return Self::wrap_in_envelope(&master_secret, client_pubkey, created_at, &ct);
             }
         };
 
@@ -1276,7 +1268,7 @@ impl SoftBackend {
                         .map_err(|e| BackendError::Internal(format!("nonce generation: {e}")))?;
                     let ct = nip44::encrypt(&conv_key, &error_json, &nonce)
                         .map_err(|e| BackendError::Internal(format!("NIP-44 encrypt: {e}")))?;
-                    return self.wrap_in_envelope(master_pubkey, client_pubkey, created_at, &ct);
+                    return Self::wrap_in_envelope(&master_secret, client_pubkey, created_at, &ct);
                 }
             }
             match sign_kind {
@@ -1329,7 +1321,7 @@ impl SoftBackend {
                         .map_err(|e| BackendError::Internal(format!("nonce generation: {e}")))?;
                     let ct = nip44::encrypt(&conv_key, &error_json, &nonce)
                         .map_err(|e| BackendError::Internal(format!("NIP-44 encrypt: {e}")))?;
-                    return self.wrap_in_envelope(master_pubkey, client_pubkey, created_at, &ct);
+                    return Self::wrap_in_envelope(&master_secret, client_pubkey, created_at, &ct);
                 }
             }
 
@@ -1349,7 +1341,7 @@ impl SoftBackend {
                 .map_err(|e| BackendError::Internal(format!("nonce generation: {e}")))?;
             let response_ct = nip44::encrypt(&conv_key, &response_json, &nonce)
                 .map_err(|e| BackendError::Internal(format!("NIP-44 encrypt response: {e}")))?;
-            return self.wrap_in_envelope(master_pubkey, client_pubkey, created_at, &response_ct);
+            return Self::wrap_in_envelope(&master_secret, client_pubkey, created_at, &response_ct);
         }
 
         // Always-auto-approve methods (ping, get_public_key, heartwood_list_identities, etc.).
@@ -1364,7 +1356,7 @@ impl SoftBackend {
                 .map_err(|e| BackendError::Internal(format!("nonce generation: {e}")))?;
             let response_ct = nip44::encrypt(&conv_key, &response_json, &nonce)
                 .map_err(|e| BackendError::Internal(format!("NIP-44 encrypt response: {e}")))?;
-            return self.wrap_in_envelope(master_pubkey, client_pubkey, created_at, &response_ct);
+            return Self::wrap_in_envelope(&master_secret, client_pubkey, created_at, &response_ct);
         }
 
         // For sign_event and other methods, check the slot policy (unless the
@@ -1502,7 +1494,7 @@ impl SoftBackend {
         let response_ct = nip44::encrypt(&conv_key, &response_json, &nonce)
             .map_err(|e| BackendError::Internal(format!("NIP-44 encrypt response: {e}")))?;
 
-        self.wrap_in_envelope(master_pubkey, client_pubkey, created_at, &response_ct)
+        Self::wrap_in_envelope(&master_secret, client_pubkey, created_at, &response_ct)
     }
 }
 
@@ -2597,6 +2589,122 @@ mod tests {
             .expect("refusal reply");
         assert!(decrypted_reply(&client_secret, &master_pubkey, &reply).get("error").is_some());
         assert!(backend.list_approvals().is_empty());
+    }
+
+    /// A signer with one pairing, `Notes`, and the devices that use its link.
+    struct Pairing {
+        backend: SoftBackend,
+        master: [u8; 32],
+        secret: String,
+        _dir: TempDir,
+    }
+
+    impl Pairing {
+        fn new(signs: bool) -> Self {
+            let dir = TempDir::new().unwrap();
+            let backend = make_cheap_backend(&dir);
+            let master = backend.create_master("owner", 12).unwrap();
+            backend.create_slot(0, "Notes").unwrap();
+            if signs {
+                let methods = policy::TOFU_SAFE_METHODS;
+                backend.update_slot(0, 0, serde_json::json!({ "allowed_methods": methods })).unwrap();
+            }
+            let mut pairing = Self {
+                backend,
+                master: hex_to_32(master["pubkey"].as_str().unwrap()).unwrap(),
+                secret: String::new(),
+                _dir: dir,
+            };
+            pairing.secret = hex_encode(&pairing.slot().secret);
+            pairing
+        }
+
+        fn slot(&self) -> ConnectSlot {
+            self.backend.state_read().as_ref().unwrap().keystore.masters[0].connection_slots[0].clone()
+        }
+
+        /// Device `n`'s secret and public key.
+        fn device(n: u8) -> ([u8; 32], [u8; 32]) {
+            (
+                [n; 32],
+                hex_to_32(&derive_pubkey_hex(&[n; 32]).unwrap()).unwrap(),
+            )
+        }
+
+        /// Whether the pairing knows device `n`.
+        fn knows(&self, n: u8) -> bool {
+            policy::slot_authorizes_key(&self.slot(), &Self::device(n).1)
+        }
+
+        /// The reply device `n` gets, or why there is none.
+        fn ask(&self, n: u8, method: &str, params: Value) -> Result<Value, BackendError> {
+            let (secret, pubkey) = Self::device(n);
+            let key = nip44::get_conversation_key(&secret, &self.master).unwrap();
+            let request = serde_json::json!({ "id": method, "method": method, "params": params });
+            let ciphertext = nip44::encrypt(&key, &request.to_string(), &[n; 32]).unwrap();
+            self.backend
+                .handle_encrypted_request(&self.master, &pubkey, 1_700_000_001, &ciphertext)
+                .map(|envelope| decrypted_reply(&secret, &self.master, &envelope))
+        }
+
+        fn connect(&self, n: u8) -> Result<Value, BackendError> {
+            self.ask(n, "connect", serde_json::json!([hex_encode(&self.master), self.secret]))
+        }
+
+        /// Device `n` asks for a message that a friend sent to the owner.
+        fn read_message(&self, n: u8) -> Result<Value, BackendError> {
+            let (friend, friend_pubkey) = Self::device(0xf0);
+            let key = nip44::get_conversation_key(&friend, &self.master).unwrap();
+            let message = nip44::encrypt(&key, "for the owner", &[9u8; 32]).unwrap();
+            self.ask(n, "nip44_decrypt", serde_json::json!([hex_encode(&friend_pubkey), message]))
+        }
+    }
+
+    /// Run `body` on its own thread, so that a signer that hangs fails the test
+    /// instead of hanging it.
+    fn within_a_minute(body: impl FnOnce() + Send + 'static) {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            body();
+            let _ = done.send(());
+        });
+        finished
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the signer hangs, or a check above failed");
+    }
+
+    #[test]
+    fn a_wrong_pairing_secret_is_refused_and_the_signer_carries_on() {
+        within_a_minute(|| {
+            let pairing = Pairing::new(false);
+            pairing.connect(1).unwrap();
+            let wrong = serde_json::json!([hex_encode(&pairing.master), "ab".repeat(32)]);
+            let reply = pairing.ask(2, "connect", wrong).unwrap();
+            assert_eq!(reply["error"], "invalid secret");
+            assert!(pairing.backend.list_approvals().is_empty());
+            assert!(!pairing.knows(2));
+            assert_eq!(pairing.read_message(1).unwrap()["result"], "for the owner");
+        });
+    }
+
+    #[test]
+    fn requests_are_answered_while_the_owner_changes_the_pairing() {
+        within_a_minute(|| {
+            let pairing = &Pairing::new(true);
+            pairing.connect(1).unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    for _ in 0..60 {
+                        pairing.backend.update_slot(0, 0, serde_json::json!({ "label": "Notes" })).unwrap();
+                    }
+                });
+                for _ in 0..60 {
+                    pairing.connect(1).unwrap();
+                    pairing.ask(1, "ping", serde_json::json!([])).unwrap();
+                    pairing.read_message(1).unwrap();
+                }
+            });
+        });
     }
 
     fn make_approval(id: &str, age_secs: u64) -> PendingApproval {

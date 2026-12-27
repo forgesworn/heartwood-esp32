@@ -1453,8 +1453,8 @@ pub fn authorize_pubkey_on_slot(slot: &mut ConnectSlot, pubkey: &str) -> bool {
         // A full pairing forgets its oldest key, as `MAX_AUTHORIZED_PUBKEYS`
         // always promised, rather than refusing the newcomer. Never the
         // current key, and with it go only that key's own consent records,
-        // so a device that comes back later is new and asks again. On the
-        // signer a new key gets here only after the owner's hold when the
+        // so a device that comes back later is new and asks again. On a
+        // board a new key gets here only after the owner's hold when the
         // pairing is full or can sign (`connect_card`).
         let mut next = grants.clone();
         let mut evicted = None;

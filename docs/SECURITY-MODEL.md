@@ -114,15 +114,14 @@ stored in every paired client app. Treat any copy as compromised together:
   slots — encrypt/decrypt only — still swap with just an OLED flash while they
   have room: there is no signing authority to inherit, the new pubkey's first
   use as an identity still asks, and the flash keeps the event visible.)
-- **Pushing a device out needs the hold too, whether or not the slot can
-  sign.** A slot remembers eight client pubkeys, and a ninth makes it forget
-  the oldest, along with what the owner had approved for that device. So a new
-  pubkey on a full slot always waits for the button, and its card reads
+- **On a board, pushing a device out needs the hold too, whether or not the
+  slot can sign.** A slot remembers eight client pubkeys, and a ninth makes it
+  forget the oldest, along with what the owner had approved for that device. So
+  a new pubkey on a full slot waits for the button, and its card reads
   `ADD DEVICE` / `replaces oldest`. Firmware 0.18.0-beta.53 and earlier asks
-  only when the slot can sign. What a stolen secret can still do without a
-  hold is use up a non-signing slot's free places, and then the next device the
-  owner adds replaces a real one. Revoke and recreate a slot whose secret has
-  leaked.
+  only when the slot can sign. A stolen secret can still use up a non-signing
+  slot's free places without a hold, and the next device the owner adds then
+  replaces a real one. Revoke and recreate a slot whose secret has leaked.
 - **There is no rotation frame.** The leak response is revoke + recreate the
   slot (fresh secret) — either operator can do it remotely. A backup restore
   never re-imports signing: grants are stripped on import and each slot

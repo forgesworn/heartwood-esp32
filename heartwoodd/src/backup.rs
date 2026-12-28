@@ -41,6 +41,11 @@ pub const DEFAULT_M_COST: u32 = 65_536; // 64 MiB
 pub const DEFAULT_T_COST: u32 = 3;
 pub const DEFAULT_P_COST: u32 = 1;
 
+/// The passphrase that versions before 8 August 2026 stored when they made
+/// their first backup, if the owner had not set one. It is in the public
+/// source, so it counts as none, except to open what was sealed with it.
+pub const OLD_DEFAULT_PASSPHRASE: &str = "heartwood";
+
 /// Ceilings for KDF parameters read from an uploaded backup envelope. The
 /// envelope is attacker-controlled (any API-token holder can upload one), and
 /// unbounded values let a crafted file demand absurd Argon2 resources
@@ -260,19 +265,15 @@ fn passphrase_wrapping_key(api_token: &str) -> Zeroizing<[u8; 32]> {
     key
 }
 
-/// Read the backup passphrase from `path`.
+/// Read the backup passphrase the owner set from `path`, or `None` if there
+/// is none.
 ///
-/// Fails closed when no passphrase file exists: backups encrypt the bridge
-/// secret and every connection-slot secret, so we never fall back to a
-/// publicly known default passphrase. The operator must set one explicitly
-/// first (PUT /api/backup/passphrase, no old passphrase required on initial
-/// set). If the file exists, decrypts and returns the stored passphrase.
-pub fn read_passphrase(path: &Path, api_token: &str) -> Result<String, String> {
+/// Backups encrypt the bridge secret and every connection-slot secret, so none
+/// is made under a publicly known passphrase: the owner must set one first
+/// (PUT /api/backup/passphrase). That is why the old default is `None` too.
+pub fn read_passphrase(path: &Path, api_token: &str) -> Result<Option<String>, String> {
     if !path.exists() {
-        return Err(
-            "no backup passphrase set — set one via PUT /api/backup/passphrase before creating backups"
-                .to_string(),
-        );
+        return Ok(None);
     }
 
     let data = fs::read_to_string(path)
@@ -295,13 +296,25 @@ pub fn read_passphrase(path: &Path, api_token: &str) -> Result<String, String> {
     }
     let nonce_arr: [u8; NONCE_LEN] = nonce_bytes.try_into().unwrap();
 
-    let wrapping_key = passphrase_wrapping_key(api_token);
-    let cipher = XChaCha20Poly1305::new(wrapping_key.as_ref().into());
-    let plaintext = cipher
-        .decrypt(nonce_arr.as_ref().into(), ciphertext.as_slice())
+    let open = |token: &str| {
+        XChaCha20Poly1305::new(passphrase_wrapping_key(token).as_ref().into())
+            .decrypt(nonce_arr.as_ref().into(), ciphertext.as_slice())
+    };
+    // Until 8 August 2026 a bridge could run without an API token, and sealed
+    // this file with an empty one. It has had a token of its own since.
+    let plaintext = open(api_token)
+        .or_else(|_| open(""))
         .map_err(|_| "wrong api token or corrupted passphrase file".to_string())?;
 
-    String::from_utf8(plaintext).map_err(|e| format!("passphrase utf-8: {e}"))
+    let passphrase = String::from_utf8(plaintext).map_err(|e| format!("passphrase utf-8: {e}"))?;
+    if passphrase == OLD_DEFAULT_PASSPHRASE {
+        log::warn!(
+            "The stored backup passphrase is the old default, which is public, so it counts as none. \
+             Set your own (PUT /api/backup/passphrase)"
+        );
+        return Ok(None);
+    }
+    Ok(Some(passphrase))
 }
 
 /// Encrypt `passphrase` with a key derived from `api_token` and write atomically to `path`.
@@ -499,25 +512,31 @@ mod tests {
         write_passphrase(&path, "my-secret-passphrase", "api-token-abc").unwrap();
         let result = read_passphrase(&path, "api-token-abc").unwrap();
 
-        assert_eq!(result, "my-secret-passphrase");
+        assert_eq!(result.as_deref(), Some("my-secret-passphrase"));
     }
 
     #[test]
-    fn passphrase_missing_fails_closed() {
+    fn passphrase_missing_is_none() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("backup-passphrase.json");
 
-        // File does not exist yet.
-        assert!(!path.exists());
-
-        let err = read_passphrase(&path, "any-token").unwrap_err();
-
         // No default passphrase, and no file is created.
-        assert!(
-            err.contains("no backup passphrase set"),
-            "expected 'no backup passphrase set' in error, got: {err}"
-        );
+        assert_eq!(read_passphrase(&path, "any-token"), Ok(None));
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn passphrase_from_a_bridge_without_a_token_opens_and_the_old_default_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("backup-passphrase.json");
+        for sealed_with in ["api-token-abc", ""] {
+            write_passphrase(&path, "my-secret-passphrase", sealed_with).unwrap();
+            let owners = read_passphrase(&path, "api-token-abc").unwrap();
+            assert_eq!(owners.as_deref(), Some("my-secret-passphrase"), "sealed with {sealed_with:?}");
+
+            write_passphrase(&path, OLD_DEFAULT_PASSPHRASE, sealed_with).unwrap();
+            assert_eq!(read_passphrase(&path, "api-token-abc"), Ok(None), "sealed with {sealed_with:?}");
+        }
     }
 
     #[test]

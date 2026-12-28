@@ -1709,6 +1709,31 @@ mod tests {
         assert!(crate::api::import_backup_file(&backend, &passphrase_path, "", &seal(&export), false).is_ok());
     }
 
+    #[test]
+    fn a_backup_made_with_the_old_default_is_restored_only_while_no_passphrase_is_set() {
+        use crate::backup::{encrypt_backup, write_passphrase, OLD_DEFAULT_PASSPHRASE};
+        let dir = TempDir::new().unwrap();
+        let backend = make_cheap_backend(&dir);
+        let m = backend.create_master("restore", 12).unwrap()["index"].as_u64().unwrap() as u8;
+        backend.create_slot(m, "app").unwrap();
+        let export = backend.backup_export().unwrap();
+        let made_with = |passphrase: &str| {
+            serde_json::to_vec(&encrypt_backup(&export, passphrase, 256, 1, 1).unwrap()).unwrap()
+        };
+        let passphrase_path = dir.path().join("backup-passphrase.json");
+        let restore = |file: Vec<u8>| crate::api::import_backup_file(&backend, &passphrase_path, "a token", &file, false);
+
+        assert!(restore(made_with(OLD_DEFAULT_PASSPHRASE)).is_ok(), "none stored");
+        write_passphrase(&passphrase_path, OLD_DEFAULT_PASSPHRASE, "").unwrap();
+        assert!(restore(made_with(OLD_DEFAULT_PASSPHRASE)).is_ok(), "the old default stored");
+        let refused = restore(made_with("a passphrase")).unwrap_err().to_string();
+        assert!(refused.contains("no backup passphrase set"), "{refused}");
+
+        write_passphrase(&passphrase_path, "a passphrase", "a token").unwrap();
+        assert!(restore(made_with("a passphrase")).is_ok());
+        assert!(restore(made_with(OLD_DEFAULT_PASSPHRASE)).is_err());
+    }
+
     /// Soft mode keeps no persona registry: a file carrying personas (a
     /// hardware board's version 2 export) restores its pairings and says how
     /// many personas it left out, and the API's `without_personas` says the

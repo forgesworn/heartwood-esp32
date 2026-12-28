@@ -102,7 +102,8 @@ struct Cli {
     #[arg(long)]
     cors: bool,
 
-    /// Bearer token for API auth (env: HEARTWOOD_API_TOKEN)
+    /// Bearer token for API auth (env: HEARTWOOD_API_TOKEN). If there is none, or
+    /// it is blank, one is generated into <data-dir>/api-token.
     #[arg(long, env = "HEARTWOOD_API_TOKEN", hide_env_values = true)]
     api_token: Option<String>,
 
@@ -856,7 +857,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // API token: explicit flag/env wins. Otherwise load the per-install token
     // from <data_dir>/api-token, generating one on first boot -- auth is never
     // silently disabled (an open API lets any LAN client factory-reset the
-    // signer or export backups).
+    // signer or export backups). A blank one would match a request that carries
+    // no token, so it counts as none.
+    if cli.api_token.as_ref().is_some_and(|token| token.trim().is_empty()) {
+        log::warn!("The API token given (HEARTWOOD_API_TOKEN or --api-token) is blank, so it counts as none");
+        cli.api_token = None;
+    }
     let api_token = match cli.api_token.clone() {
         Some(token) => token,
         None => load_or_generate_api_token(&cli.data_dir)?,

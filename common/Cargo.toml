@@ -23,7 +23,7 @@ hkdf = { version = "0.12", default-features = false, optional = true }
 base64 = { version = "0.22", default-features = false, features = ["alloc"], optional = true }
 chacha20 = { version = "0.9", default-features = false, optional = true }
 aes = { version = "0.8", default-features = false, optional = true }
-cbc = { version = "0.1", default-features = false, features = ["alloc", "block-padding"], optional = true }
+cbc = { version = "0.2", default-features = false, features = ["alloc", "block-padding"], optional = true }
 # BIP-39 wordlist + PBKDF2 seed for on-device phrase entry/generation. The BIP-32
 # step is hand-rolled (derive::backend::tweak_add) to avoid the bip32 crate's
 # second curve impl (overflowed the 2 MB OTA slot). default-features=false so it is

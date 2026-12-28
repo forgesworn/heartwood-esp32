@@ -53,6 +53,13 @@ fn warned(bridge: &Bridge, of: &str) -> bool {
     bridge.log().lines().any(|line| line.contains("WARN") && line.contains(of))
 }
 
+/// What the bridge says of the passphrase, and whether it has made a backup.
+fn status(bridge: &Bridge) -> (String, bool) {
+    let (code, said) = bridge.api("GET", "/api/backup/status");
+    assert_eq!(code, 200, "{said}");
+    (said["passphrase_state"].as_str().unwrap().to_string(), !said["last_modified"].is_null())
+}
+
 fn asked(signer: &Signer) -> usize {
     signer.board().was_sent(FRAME_TYPE_BACKUP_EXPORT_REQUEST)
 }
@@ -66,11 +73,13 @@ fn a_board_is_asked_only_once_there_is_a_passphrase() {
     assert!(answer["error"].as_str().unwrap().contains("no backup passphrase set"), "{answer}");
     assert_eq!(asked(&signer), 0, "{}", bridge.log());
     assert!(!warned(&bridge, "Auto-snapshot"), "nothing is wrong:\n{}", bridge.log());
+    assert_eq!(status(&bridge), ("none".into(), false));
 
     assert_eq!(set_passphrase(&bridge, None, "a passphrase"), (200, json!({"ok": true})));
+    assert_eq!(status(&bridge), ("set".into(), false));
     disconnect(&bridge, 2);
     assert_eq!(asked(&signer), 1);
-    assert_eq!(bridge.api("GET", "/api/backup/status").0, 200, "{}", bridge.log());
+    assert_eq!(status(&bridge), ("set".into(), true), "{}", bridge.log());
     assert_eq!(bridge.api("POST", "/api/backup/export").0, 200);
     assert_eq!(asked(&signer), 2);
 }
@@ -89,11 +98,15 @@ fn a_board_is_not_asked_while_the_passphrase_is_the_old_default() {
         disconnect(&bridge, 1);
         assert_eq!(asked(&signer), 0, "{}", bridge.log());
         assert!(warned(&bridge, "the old default, which is public"), "{}", bridge.log());
+        // A manager asks for this every few seconds, so it adds nothing to the log.
+        let logged = bridge.log();
+        assert_eq!(status(&bridge), ("none".into(), false));
+        assert_eq!(bridge.log(), logged);
 
         assert_eq!(set_passphrase(&bridge, None, "a passphrase"), (200, json!({"ok": true})));
         disconnect(&bridge, 2);
         assert_eq!(asked(&signer), 1);
-        assert_eq!(bridge.api("GET", "/api/backup/status").0, 200, "{}", bridge.log());
+        assert_eq!(status(&bridge), ("set".into(), true), "{}", bridge.log());
     }
 }
 
@@ -104,6 +117,7 @@ fn a_board_is_not_asked_if_the_passphrase_cannot_be_read() {
     disconnect(&bridge, 1);
     assert_eq!(asked(&signer), 0, "{}", bridge.log());
     assert!(warned(&bridge, "wrong api token or corrupted passphrase file"), "{}", bridge.log());
+    assert_eq!(status(&bridge), ("unreadable".into(), false));
 }
 
 #[test]
@@ -114,7 +128,7 @@ fn a_backup_opens_with_the_passphrase_set_while_the_board_was_asking() {
     assert_eq!(bridge.api("DELETE", "/api/slots/0/1").0, 200);
     wait_for(&bridge, "the board to be asked", |_| asked(&signer) == 1);
     assert_eq!(set_passphrase(&bridge, Some("the first one"), "the second one"), (200, json!({"ok": true})));
-    assert_eq!(bridge.api("GET", "/api/backup/status").0, 404, "the board was still asking");
+    assert_eq!(status(&bridge), ("set".into(), false), "the board was still asking");
     wait_for(&bridge, "the backup", |b| b.log().contains("Auto-snapshot: backup saved"));
     // It opens the backup to seal it again.
     assert_eq!(set_passphrase(&bridge, Some("the second one"), "the third one"), (200, json!({"ok": true})));

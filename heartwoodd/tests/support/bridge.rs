@@ -36,14 +36,10 @@ impl Bridge {
             .arg("--data-dir")
             .arg(data_dir)
             .args(more)
-            .env("RUST_LOG", "heartwoodd=info")
             .env("HEARTWOOD_BRIDGE_SECRET", hex_encode(&SECRET))
             .env("HEARTWOOD_API_TOKEN", TOKEN)
             .env("HEARTWOOD_PIN", pin)
-            .env_remove("HEARTWOOD_BUNKER_SECRET")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            .env_remove("HEARTWOOD_BUNKER_SECRET");
         if bunker {
             command.env("HEARTWOOD_BUNKER_SECRET", "07".repeat(32));
         }
@@ -52,6 +48,23 @@ impl Bridge {
         if signer.board().release != Release::Today {
             command.env_remove("HEARTWOOD_BRIDGE_SECRET");
         }
+        Self::run(command)
+    }
+
+    /// With no board, and `token` for its API.
+    pub fn software(data_dir: &Path, token: &str) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_heartwoodd"));
+        command
+            .args(["--mode", "soft", "--relays", "ws://127.0.0.1:9", "--api-port", "0"])
+            .arg("--data-dir")
+            .arg(data_dir)
+            .env("HEARTWOOD_API_TOKEN", token)
+            .env_remove("HEARTWOOD_BUNKER_SECRET");
+        Self::run(command)
+    }
+
+    fn run(mut command: Command) -> Self {
+        command.env("RUST_LOG", "heartwoodd=info").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
         let mut child = {
             let _starting = STARTING.lock().unwrap_or_else(|p| p.into_inner());
             command.spawn().expect("start heartwoodd")
@@ -85,6 +98,18 @@ impl Bridge {
         }
     }
 
+    /// Where its API listens, once it does.
+    pub fn address(&self) -> String {
+        let give_up = Instant::now() + Duration::from_secs(45);
+        loop {
+            if let Some(at) = self.log().split("listening on http://").nth(1) {
+                return at.lines().next().unwrap().trim().to_string();
+            }
+            assert!(Instant::now() < give_up, "its API is not up:\n{}", self.log());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Ask its API. The status, and the answer.
     pub fn api(&self, method: &str, path: &str) -> (u16, Value) {
         self.send(method, path, "")
@@ -92,10 +117,8 @@ impl Bridge {
 
     /// As `api`, with a JSON body.
     pub fn send(&self, method: &str, path: &str, body: &str) -> (u16, Value) {
-        let log = self.log();
-        let at = log.split("listening on http://").nth(1).expect("the API is not up yet");
-        let address = at.lines().next().unwrap().trim();
-        let mut line = TcpStream::connect(address).unwrap();
+        let address = self.address();
+        let mut line = TcpStream::connect(&address).unwrap();
         let ask = format!(
             "{method} {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {TOKEN}\r\nConnection: close\r\n\
              Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",

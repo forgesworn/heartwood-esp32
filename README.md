@@ -414,7 +414,7 @@ Secrets are read from the environment, not argv, so they stay out of
 |----------|------|---------|
 | `HEARTWOOD_BUNKER_SECRET` | `--bunker-secret` | Relay-layer transport key (nsec or hex). Required in Hard mode; Soft mode generates an ephemeral one if omitted. It holds no signing authority. |
 | `HEARTWOOD_BRIDGE_SECRET` | `--bridge-secret` | 64-hex session secret that must match the device's stored bridge secret |
-| `HEARTWOOD_API_TOKEN` | `--api-token` | Bearer token for `/api/*`. If unset, one is generated into `<data-dir>/api-token` (mode 0600) |
+| `HEARTWOOD_API_TOKEN` | `--api-token` | Bearer token for `/api/*`. If unset or blank, one is generated into `<data-dir>/api-token` (mode 0600) |
 | `HEARTWOOD_PIN` | `--pin` | Boot PIN (4-8 digits), sent to a signer that says it is locked. See below |
 
 **The boot PIN.** The signer erases itself on the fifth wrong PIN, and it counts

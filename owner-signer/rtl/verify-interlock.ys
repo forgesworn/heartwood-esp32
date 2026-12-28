@@ -1,0 +1,16 @@
+read_verilog -formal -sv rtl/signer_interlock.sv rtl/signer_interlock_properties.sv
+prep -top signer_interlock_properties -flatten
+clk2fflogic
+chformal -lower
+sat -tempinduct -seq 3 -set-init-def -set-def-inputs -prove-asserts -verify
+
+design -reset
+read_verilog -sv rtl/signer_interlock.sv
+prep -top signer_interlock
+clk2fflogic
+
+# A closed window at power-on, then healthy rails, attempt start, CDONE and verified pulse.
+sat -seq 5 -set-init-def -set-def-inputs -set rails_good 1 -set attempt_window 1 -set-at 1 attempt_window 0 -set attempt_start 0 -set-at 3 attempt_start 1 -set configuration_done 1 -set-at 1 configuration_done 0 -set-at 2 configuration_done 0 -set-at 3 configuration_done 0 -set normal_mode 1 -set verified_pulse 0 -set-at 5 verified_pulse 1 -prove-skip 4 -prove signer_enable 1 -verify
+
+# A rail drop during the attempt makes a later verified pulse ineffective, even after power recovers.
+sat -seq 6 -set-init-def -set-def-inputs -set rails_good 1 -set-at 4 rails_good 0 -set attempt_window 1 -set-at 1 attempt_window 0 -set attempt_start 0 -set-at 3 attempt_start 1 -set configuration_done 1 -set-at 1 configuration_done 0 -set-at 2 configuration_done 0 -set-at 3 configuration_done 0 -set-at 4 configuration_done 0 -set normal_mode 1 -set verified_pulse 0 -set-at 6 verified_pulse 1 -prove signer_enable 0 -verify

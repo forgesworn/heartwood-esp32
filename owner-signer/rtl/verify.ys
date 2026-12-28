@@ -1,0 +1,11 @@
+read_verilog -formal -sv rtl/approval_gate.sv rtl/approval_gate_properties.sv
+prep -top approval_gate_properties -flatten
+async2sync
+chformal -lower
+sat -tempinduct -seq 2 -set-init-zero -set-def-inputs -prove-asserts -verify
+
+design -reset
+read_verilog -sv rtl/approval_gate.sv
+prep -top approval_gate
+# Exercise an actual accepted request, completed display, release and fresh press.
+sat -seq 4 -set-init-zero -set-def-inputs -set boot_verified 1 -set cancel 0 -set reset 0 -set-at 1 reset 1 -set request_valid 0 -set-at 2 request_valid 1 -set request_digest 42 -set screen_valid 0 -set-at 3 screen_valid 1 -set-at 4 screen_valid 1 -set screen_digest 42 -set button_down 0 -set-at 4 button_down 1 -prove-skip 3 -prove approval_valid 1 -verify

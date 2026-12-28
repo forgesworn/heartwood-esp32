@@ -169,7 +169,7 @@ struct ApprovalAction {
 #[derive(Deserialize)]
 struct ChangePassphraseBody {
     /// Required when changing an existing passphrase; omitted on initial set
-    /// (no passphrase file yet).
+    /// (none yet, or only the old default).
     old_passphrase: Option<String>,
     new_passphrase: String,
 }
@@ -193,8 +193,9 @@ async fn join_backend<T>(
         .unwrap_or_else(|e| Err(BackendError::Internal(format!("backend task failed: {e}"))))
 }
 
-/// Constant-time bearer-token comparison, shared by the `Authorization`
-/// header middleware and the `/api/logs` WebSocket query-param path (HD-M2).
+/// Constant-time comparison of a bearer token, shared by the `Authorization`
+/// header middleware and the `/api/logs` WebSocket query-param path (HD-M2),
+/// and of the backup passphrase.
 fn token_matches(expected: &str, presented: &str) -> bool {
     let expected_bytes = expected.as_bytes();
     let presented_bytes = presented.as_bytes();
@@ -639,24 +640,28 @@ async fn get_backup(State(state): State<AppState>) -> Response {
 }
 
 /// Export a backup from the signer, encrypt it with the stored passphrase and
-/// save it. A board has its owner approve an export, and until then it takes
-/// nothing else, so it is not asked for a backup that could not be kept. The
-/// passphrase is read again afterwards because it may have been changed while
-/// the board was asking, and a restore uses the one stored now.
-fn save_backup(state: &AppState) -> Result<crate::backup::BackupEnvelope, BackendError> {
+/// save it, or `None` if no passphrase is set. A board has its owner approve an
+/// export, and until then it takes nothing else, so it is not asked for a
+/// backup that could not be kept. The passphrase is read again afterwards
+/// because it may have been changed while the board was asking, and a restore
+/// uses the one stored now.
+fn save_backup(state: &AppState) -> Result<Option<crate::backup::BackupEnvelope>, BackendError> {
     let passphrase = || {
         let token = state.api_token.as_deref().map(|s| s.as_str()).unwrap_or("");
         crate::backup::read_passphrase(&state.passphrase_path, token)
             .map_err(|e| BackendError::Internal(format!("read passphrase: {e}")))
     };
-    passphrase()?;
+    if passphrase()?.is_none() {
+        return Ok(None);
+    }
 
     let mut payload = state.backend.backup_export()?;
     payload.created_at = crate::backup::unix_now();
 
+    let Some(passphrase) = passphrase()? else { return Ok(None) };
     let envelope = crate::backup::encrypt_backup(
         &payload,
-        &passphrase()?,
+        &passphrase,
         crate::backup::DEFAULT_M_COST,
         crate::backup::DEFAULT_T_COST,
         crate::backup::DEFAULT_P_COST,
@@ -664,13 +669,16 @@ fn save_backup(state: &AppState) -> Result<crate::backup::BackupEnvelope, Backen
 
     crate::backup::write_backup(&state.backup_path, &envelope)
         .map_err(|e| BackendError::Internal(format!("write backup: {e}")))?;
-    Ok(envelope)
+    Ok(Some(envelope))
 }
 
 /// Protected: trigger a fresh export, encrypt with the stored passphrase, save to disk, and return.
 async fn post_backup_export(State(state): State<AppState>) -> Response {
     let result = join_backend(tokio::task::spawn_blocking(move || {
-        let json = serde_json::to_vec(&save_backup(&state)?)
+        let envelope = save_backup(&state)?.ok_or_else(|| BackendError::Internal(
+            "no backup passphrase set — set one via PUT /api/backup/passphrase before creating backups".to_string(),
+        ))?;
+        let json = serde_json::to_vec(&envelope)
             .map_err(|e| BackendError::Internal(format!("serialise envelope: {e}")))?;
         Ok::<_, BackendError>(json)
     })).await;
@@ -742,8 +750,14 @@ pub(crate) fn import_backup_file(
         let passphrase = crate::backup::read_passphrase(passphrase_path, token)
             .map_err(|e| BackendError::Internal(format!("read passphrase: {e}")))?;
 
-        let payload = crate::backup::decrypt_backup(&envelope, &passphrase)
-            .map_err(|e| BackendError::Internal(e))?;
+        let payload = match &passphrase {
+            Some(passphrase) => crate::backup::decrypt_backup(&envelope, passphrase),
+            // It may be from before its owner had to set one.
+            None => crate::backup::decrypt_backup(&envelope, crate::backup::OLD_DEFAULT_PASSPHRASE).map_err(|e| {
+                format!("no backup passphrase set: set the one this backup was made with via PUT /api/backup/passphrase ({e})")
+            }),
+        }
+        .map_err(BackendError::Internal)?;
 
         // Match backup masters against device masters.
         let device_masters = backend.list_masters()?;
@@ -826,8 +840,8 @@ async fn get_backup_status(State(state): State<AppState>) -> Response {
 }
 
 /// Protected: set or change the backup passphrase, re-encrypting the existing
-/// backup if present. Initial set (no passphrase file yet) does not require
-/// the old passphrase; afterwards the old passphrase must be supplied.
+/// backup if present. Initial set (none yet, or only the old default) does not
+/// require the old passphrase; afterwards the old passphrase must be supplied.
 async fn put_backup_passphrase(
     State(state): State<AppState>,
     Json(body): Json<ChangePassphraseBody>,
@@ -841,54 +855,46 @@ async fn put_backup_passphrase(
             ));
         }
 
-        let initial_set = !state.passphrase_path.exists();
-
-        if initial_set {
-            // First-time setup: nothing to verify against, and no backup can
-            // exist yet (backups fail closed without a passphrase).
-            crate::backup::write_passphrase(
-                &state.passphrase_path,
-                &body.new_passphrase,
-                token,
-            )
-            .map_err(BackendError::Internal)?;
-            return Ok::<_, BackendError>(());
+        // It would count as none, and no backup would be made.
+        if body.new_passphrase == crate::backup::OLD_DEFAULT_PASSPHRASE {
+            return Err(BackendError::Internal(
+                "that passphrase is the old default, which is public: choose another".to_string(),
+            ));
         }
 
-        // Verify old passphrase (constant-time to avoid timing leaks).
         let stored = crate::backup::read_passphrase(&state.passphrase_path, token)
             .map_err(|e| BackendError::Internal(format!("read passphrase: {e}")))?;
-        let provided = body.old_passphrase.as_deref().unwrap_or("");
-        let stored_bytes = stored.as_bytes();
-        let provided_bytes = provided.as_bytes();
-        let mismatch = if stored_bytes.len() != provided_bytes.len() {
-            true
-        } else {
-            let mut diff = 0u8;
-            for (a, b) in stored_bytes.iter().zip(provided_bytes.iter()) {
-                diff |= a ^ b;
+
+        // Verify old passphrase (constant-time to avoid timing leaks). On an
+        // initial set there is nothing to verify against.
+        if let Some(stored) = &stored {
+            if !token_matches(stored, body.old_passphrase.as_deref().unwrap_or("")) {
+                return Err(BackendError::Internal("old passphrase does not match".to_string()));
             }
-            diff != 0
-        };
-        if mismatch {
-            return Err(BackendError::Internal("old passphrase does not match".to_string()));
         }
 
-        // Re-encrypt existing backup with new passphrase if one exists.
+        // Re-encrypt existing backup with new passphrase if one exists. On an
+        // initial set it can be one made with the old default. If that does not
+        // open it, it stays as it is, and the next backup replaces it.
         if state.backup_path.exists() {
-            let envelope = crate::backup::read_backup(&state.backup_path)
-                .map_err(|e| BackendError::Internal(e))?;
-            let payload = crate::backup::decrypt_backup(&envelope, &stored)
-                .map_err(|e| BackendError::Internal(e))?;
-            let new_envelope = crate::backup::encrypt_backup(
-                &payload,
-                &body.new_passphrase,
-                crate::backup::DEFAULT_M_COST,
-                crate::backup::DEFAULT_T_COST,
-                crate::backup::DEFAULT_P_COST,
-            ).map_err(|e| BackendError::Internal(e))?;
-            crate::backup::write_backup(&state.backup_path, &new_envelope)
-                .map_err(|e| BackendError::Internal(e))?;
+            let opens_with = stored.as_deref().unwrap_or(crate::backup::OLD_DEFAULT_PASSPHRASE);
+            let opened = crate::backup::read_backup(&state.backup_path)
+                .and_then(|envelope| crate::backup::decrypt_backup(&envelope, opens_with));
+            match opened {
+                Ok(payload) => {
+                    let new_envelope = crate::backup::encrypt_backup(
+                        &payload,
+                        &body.new_passphrase,
+                        crate::backup::DEFAULT_M_COST,
+                        crate::backup::DEFAULT_T_COST,
+                        crate::backup::DEFAULT_P_COST,
+                    ).map_err(|e| BackendError::Internal(e))?;
+                    crate::backup::write_backup(&state.backup_path, &new_envelope)
+                        .map_err(|e| BackendError::Internal(e))?;
+                }
+                Err(_) if stored.is_none() => {}
+                Err(e) => return Err(BackendError::Internal(e)),
+            }
         }
 
         // Store new passphrase.
@@ -911,15 +917,14 @@ fn trigger_auto_snapshot(state: AppState) {
     if state.backend.is_locked() {
         return;
     }
-    if !state.passphrase_path.exists() {
-        log::info!("Auto-snapshot: none made, as no backup passphrase is set (PUT /api/backup/passphrase)");
-        return;
-    }
     tokio::spawn(async move {
         let result = join_backend(tokio::task::spawn_blocking(move || save_backup(&state))).await;
 
         match result {
-            Ok(_) => log::info!("Auto-snapshot: backup saved"),
+            Ok(Some(_)) => log::info!("Auto-snapshot: backup saved"),
+            Ok(None) => {
+                log::info!("Auto-snapshot: none made, as no backup passphrase is set (PUT /api/backup/passphrase)")
+            }
             Err(e) => log::warn!("Auto-snapshot failed: {e}"),
         }
     });
@@ -1162,6 +1167,78 @@ mod tests {
         assert!(!token_matches("abc123", "abc12"));
         assert!(!token_matches("abc123", "abc1234"));
         assert!(!token_matches("abc123", ""));
+    }
+}
+
+#[cfg(test)]
+mod passphrase_tests {
+    use super::*;
+    use crate::backup::{self, OLD_DEFAULT_PASSPHRASE};
+
+    const TOKEN: &str = "a token";
+
+    fn bridge(dir: &tempfile::TempDir) -> AppState {
+        AppState {
+            backend: Arc::new(crate::backend::soft::SoftBackend::new(dir.path().to_path_buf())),
+            daemon_info: Arc::new(DaemonInfo { tier: Tier::Soft, relays: vec![], start_time: Instant::now() }),
+            log_tx: broadcast::channel(1).0,
+            api_token: Some(Arc::new(TOKEN.to_string())),
+            backup_path: dir.path().join("backup.json"),
+            passphrase_path: dir.path().join("backup-passphrase.json"),
+            vault_key_path: dir.path().join("vault.key"),
+        }
+    }
+
+    async fn set(bridge: &AppState, old: Option<&str>, new: &str) -> StatusCode {
+        let body = ChangePassphraseBody { old_passphrase: old.map(str::to_string), new_passphrase: new.to_string() };
+        put_backup_passphrase(State(bridge.clone()), Json(body)).await.status()
+    }
+
+    fn save_backup_under(bridge: &AppState, passphrase: &str) {
+        let payload = heartwood_common::backup::BackupPayload {
+            persona_registry_unreadable: 0,
+            created_at: 1_700_000_000,
+            device_id: "ab".repeat(32),
+            bridge_secret: "cd".repeat(32),
+            note_inventory: None,
+            note_inventory_unreadable: 0,
+            masters: vec![],
+        };
+        let envelope = backup::encrypt_backup(&payload, passphrase, 256, 1, 1).unwrap();
+        backup::write_backup(&bridge.backup_path, &envelope).unwrap();
+    }
+
+    fn backup_opens_with(bridge: &AppState, passphrase: &str) -> bool {
+        backup::decrypt_backup(&backup::read_backup(&bridge.backup_path).unwrap(), passphrase).is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_first_passphrase_reseals_a_backup_made_with_the_old_default() {
+        // As the old default is stored: with this token, by a bridge without one, or not at all.
+        for sealed_with in [Some(TOKEN), Some(""), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let bridge = bridge(&dir);
+            if let Some(token) = sealed_with {
+                backup::write_passphrase(&bridge.passphrase_path, OLD_DEFAULT_PASSPHRASE, token).unwrap();
+            }
+            save_backup_under(&bridge, OLD_DEFAULT_PASSPHRASE);
+
+            assert_eq!(set(&bridge, None, OLD_DEFAULT_PASSPHRASE).await, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(backup_opens_with(&bridge, OLD_DEFAULT_PASSPHRASE));
+
+            assert_eq!(set(&bridge, None, "a passphrase").await, StatusCode::OK, "{sealed_with:?}");
+            assert!(backup_opens_with(&bridge, "a passphrase"), "{sealed_with:?}");
+            assert_eq!(set(&bridge, None, "another one").await, StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_first_passphrase_leaves_a_backup_it_cannot_open_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = bridge(&dir);
+        save_backup_under(&bridge, "a lost passphrase");
+        assert_eq!(set(&bridge, None, "a passphrase").await, StatusCode::OK);
+        assert!(backup_opens_with(&bridge, "a lost passphrase"));
     }
 }
 

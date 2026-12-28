@@ -75,6 +75,28 @@ fn a_board_is_asked_only_once_there_is_a_passphrase() {
     assert_eq!(asked(&signer), 2);
 }
 
+/// `backup-passphrase.json` holding the old default, as the last `heartwoodd` before 749c8b8
+/// wrote it with its first backup: run with the API token of these tests, and with none.
+const OLD_DEFAULT: [&str; 2] = [
+    r#"{"nonce": "y9ET2TgueSjO+jpAcT1qDhBCKx2zzh0a", "ciphertext": "BmIBLQBIZ5yYFQyuG504D1lxrXK17jK1Xg=="}"#,
+    r#"{"nonce": "NVJuSwi2ged8I4et4mM45xdqM/t+YqpO", "ciphertext": "OluM1Nrm1RYDFt8YdIlkQCshjdc6el0kJg=="}"#,
+];
+
+#[test]
+fn a_board_is_not_asked_while_the_passphrase_is_the_old_default() {
+    for stored in OLD_DEFAULT {
+        let (signer, bridge, _dir) = start(Some(stored));
+        disconnect(&bridge, 1);
+        assert_eq!(asked(&signer), 0, "{}", bridge.log());
+        assert!(warned(&bridge, "the old default, which is public"), "{}", bridge.log());
+
+        assert_eq!(set_passphrase(&bridge, None, "a passphrase"), (200, json!({"ok": true})));
+        disconnect(&bridge, 2);
+        assert_eq!(asked(&signer), 1);
+        assert_eq!(bridge.api("GET", "/api/backup/status").0, 200, "{}", bridge.log());
+    }
+}
+
 #[test]
 fn a_board_is_not_asked_if_the_passphrase_cannot_be_read() {
     let sealed_with_another_token = json!({"nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "ciphertext": "AAAAAAAAAAAAAAAAAAAAAA=="});

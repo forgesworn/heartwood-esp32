@@ -476,7 +476,7 @@ Management API on `:3100` (bearer token required except where noted). While
 | `GET /api/vault/status`, `POST /api/vault/enable`, `POST /api/vault/disable`, `GET /api/vault/export` | At-rest vault key |
 | `POST /api/unlock`, `POST /api/lock` | Soft mode keystore unlock and lock |
 | `GET /api/approvals`, `POST /api/approvals/{id}` | Soft mode approval queue: requests that a pairing does not allow, and a new device on a pairing already in use (`{"action":"approve"\|"deny"}`) |
-| `GET /api/backup`, `POST /api/backup/export`, `POST /api/backup/import`, `GET /api/backup/status`, `PUT /api/backup/passphrase` | Encrypted backup of slots and policies, under a passphrase you set first (`{"new_passphrase": ...}`; `heartwood`, which versions before 8 August 2026 set by themselves, is public and counts as none). From then on `heartwoodd` also makes one after each change to a slot, and a board asks for a hold each time |
+| `GET /api/backup`, `POST /api/backup/export`, `POST /api/backup/import`, `GET /api/backup/status`, `PUT /api/backup/passphrase` | Encrypted backup of slots and policies, under a passphrase you set first (`{"new_passphrase": ...}`; `heartwood`, which versions before 8 August 2026 set by themselves, is public and counts as none). From then on `heartwoodd` also makes one after each change to a slot, and a board asks for a hold each time. The status says whether a passphrase is set (`passphrase_state`: `set`, `none`, or `unreadable` if the API token has changed since or the file is damaged) and when the last backup was made (`last_modified`, or `null`) |
 | `POST /api/device/factory-reset`, `POST /api/device/ota` | Device operations |
 | `POST /api/daemon/restart` | Exit so the supervisor restarts the daemon |
 

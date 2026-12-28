@@ -828,15 +828,17 @@ fn device_master_keys(rows: &[serde_json::Value]) -> Vec<String> {
         .collect()
 }
 
-/// Protected: return backup metadata without decrypting the envelope.
+/// Protected: whether a passphrase is set, without which no backup is made, and
+/// when the last one was, without decrypting it. Having none is not an error,
+/// because a manager asks every few seconds.
 async fn get_backup_status(State(state): State<AppState>) -> Response {
-    match crate::backup::backup_status(&state.backup_path) {
-        Some(status) => Json(serde_json::json!({
-            "version": status.version,
-            "last_modified": status.last_modified,
-        })).into_response(),
-        None => api_err(StatusCode::NOT_FOUND, "no backup exists yet"),
-    }
+    let token = state.api_token.as_deref().map(|s| s.as_str()).unwrap_or("");
+    let last = crate::backup::backup_status(&state.backup_path);
+    Json(serde_json::json!({
+        "passphrase_state": crate::backup::passphrase_state(&state.passphrase_path, token),
+        "version": last.as_ref().map(|backup| backup.version),
+        "last_modified": last.as_ref().map(|backup| backup.last_modified),
+    })).into_response()
 }
 
 /// Protected: set or change the backup passphrase, re-encrypting the existing
@@ -889,7 +891,7 @@ async fn put_backup_passphrase(
                         crate::backup::DEFAULT_T_COST,
                         crate::backup::DEFAULT_P_COST,
                     ).map_err(|e| BackendError::Internal(e))?;
-                    crate::backup::write_backup(&state.backup_path, &new_envelope)
+                    crate::backup::reseal_backup(&state.backup_path, &new_envelope)
                         .map_err(|e| BackendError::Internal(e))?;
                 }
                 Err(_) if stored.is_none() => {}
@@ -1208,6 +1210,15 @@ mod passphrase_tests {
         backup::write_backup(&bridge.backup_path, &envelope).unwrap();
     }
 
+    /// What the status says of the passphrase, and when it says the last backup was made.
+    async fn status(bridge: &AppState) -> (String, Option<u64>) {
+        let reply = get_backup_status(State(bridge.clone())).await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(reply.into_body(), 1024).await.unwrap();
+        let said: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        (said["passphrase_state"].as_str().unwrap().to_string(), said["last_modified"].as_u64())
+    }
+
     fn backup_opens_with(bridge: &AppState, passphrase: &str) -> bool {
         backup::decrypt_backup(&backup::read_backup(&bridge.backup_path).unwrap(), passphrase).is_ok()
     }
@@ -1230,6 +1241,28 @@ mod passphrase_tests {
             assert!(backup_opens_with(&bridge, "a passphrase"), "{sealed_with:?}");
             assert_eq!(set(&bridge, None, "another one").await, StatusCode::INTERNAL_SERVER_ERROR);
         }
+    }
+
+    #[tokio::test]
+    async fn the_status_tells_the_passphrase_and_the_age_of_what_is_in_the_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = bridge(&dir);
+        assert_eq!(status(&bridge).await, ("none".into(), None));
+        backup::write_passphrase(&bridge.passphrase_path, OLD_DEFAULT_PASSPHRASE, TOKEN).unwrap();
+        save_backup_under(&bridge, OLD_DEFAULT_PASSPHRASE);
+        let made = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::options().write(true).open(&bridge.backup_path).unwrap().set_modified(made).unwrap();
+        assert_eq!(status(&bridge).await, ("none".into(), Some(1_700_000_000)));
+
+        // Both seal the backup again. What is in it is as old as it was.
+        assert_eq!(set(&bridge, None, "a passphrase").await, StatusCode::OK);
+        assert_eq!(status(&bridge).await, ("set".into(), Some(1_700_000_000)));
+        assert_eq!(set(&bridge, Some("a passphrase"), "another one").await, StatusCode::OK);
+        assert!(backup_opens_with(&bridge, "another one"));
+        assert_eq!(status(&bridge).await, ("set".into(), Some(1_700_000_000)));
+
+        backup::write_passphrase(&bridge.passphrase_path, "another one", "an earlier token").unwrap();
+        assert_eq!(status(&bridge).await.0, "unreadable");
     }
 
     #[tokio::test]

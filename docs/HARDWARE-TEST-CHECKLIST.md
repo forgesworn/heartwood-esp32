@@ -5032,6 +5032,11 @@ signer. Use a signer in USB mode behind `heartwoodd`, and a data directory with 
    and disconnect it. The signer asks about the permissions, and `Export backup?` never
    goes up. The log says `Auto-snapshot: none made` each time.
 
-2. **A passphrase.** Set one with `PUT /api/backup/passphrase`, and connect another app.
-   `Export backup?` goes up. Hold: the log says `backup saved`, and
-   `GET /api/backup/status` answers.
+2. **A passphrase.** Set one in Sapwood, under Device > Backup, and connect another app.
+   `Export backup?` goes up. Hold: the log says `backup saved`, and Sapwood shows the
+   time of the backup.
+
+3. **Asked for.** Press `Back up now` there. `Export backup?` goes up, and Sapwood says to
+   hold the button. A short press: Sapwood says there is no new backup, and the time stays
+   as it was. Again, and hold: the time moves on. Then change the passphrase: the signer
+   shows nothing, and the time stays as it was.

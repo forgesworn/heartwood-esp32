@@ -265,13 +265,9 @@ fn passphrase_wrapping_key(api_token: &str) -> Zeroizing<[u8; 32]> {
     key
 }
 
-/// Read the backup passphrase the owner set from `path`, or `None` if there
-/// is none.
-///
-/// Backups encrypt the bridge secret and every connection-slot secret, so none
-/// is made under a publicly known passphrase: the owner must set one first
-/// (PUT /api/backup/passphrase). That is why the old default is `None` too.
-pub fn read_passphrase(path: &Path, api_token: &str) -> Result<Option<String>, String> {
+/// Read the backup passphrase stored in `path`, the old default included, or
+/// `None` if there is none.
+fn stored_passphrase(path: &Path, api_token: &str) -> Result<Option<String>, String> {
     if !path.exists() {
         return Ok(None);
     }
@@ -306,15 +302,36 @@ pub fn read_passphrase(path: &Path, api_token: &str) -> Result<Option<String>, S
         .or_else(|_| open(""))
         .map_err(|_| "wrong api token or corrupted passphrase file".to_string())?;
 
-    let passphrase = String::from_utf8(plaintext).map_err(|e| format!("passphrase utf-8: {e}"))?;
-    if passphrase == OLD_DEFAULT_PASSPHRASE {
+    String::from_utf8(plaintext).map(Some).map_err(|e| format!("passphrase utf-8: {e}"))
+}
+
+/// Read the backup passphrase the owner set from `path`, or `None` if there
+/// is none.
+///
+/// Backups encrypt the bridge secret and every connection-slot secret, so none
+/// is made under a publicly known passphrase: the owner must set one first
+/// (PUT /api/backup/passphrase). That is why the old default is `None` too.
+pub fn read_passphrase(path: &Path, api_token: &str) -> Result<Option<String>, String> {
+    let stored = stored_passphrase(path, api_token)?;
+    if stored.as_deref() == Some(OLD_DEFAULT_PASSPHRASE) {
         log::warn!(
             "The stored backup passphrase is the old default, which is public, so it counts as none. \
              Set your own (PUT /api/backup/passphrase)"
         );
         return Ok(None);
     }
-    Ok(Some(passphrase))
+    Ok(stored)
+}
+
+/// What [`read_passphrase`] would find, for a manager to show: `set`, `none`,
+/// or `unreadable`, which stops backups as well. It logs nothing, because a
+/// manager asks every few seconds.
+pub fn passphrase_state(path: &Path, api_token: &str) -> &'static str {
+    match stored_passphrase(path, api_token) {
+        Ok(Some(passphrase)) if passphrase != OLD_DEFAULT_PASSPHRASE => "set",
+        Ok(_) => "none",
+        Err(_) => "unreadable",
+    }
 }
 
 /// Encrypt `passphrase` with a key derived from `api_token` and write atomically to `path`.
@@ -370,6 +387,17 @@ pub fn write_passphrase(path: &Path, passphrase: &str, api_token: &str) -> Resul
 /// file is created with mode 0600 (matching api-token/vault.key): encrypted
 /// or not, it is offline-crackable material (HD-L6).
 pub fn write_backup(path: &Path, envelope: &BackupEnvelope) -> Result<(), String> {
+    write_backup_dated(path, envelope, None)
+}
+
+/// Write `envelope` over the backup in `path` that it holds the contents of.
+/// The file keeps its date, which is all that says how old those are.
+pub fn reseal_backup(path: &Path, envelope: &BackupEnvelope) -> Result<(), String> {
+    let made = path.metadata().and_then(|m| m.modified()).ok();
+    write_backup_dated(path, envelope, made)
+}
+
+fn write_backup_dated(path: &Path, envelope: &BackupEnvelope, made: Option<SystemTime>) -> Result<(), String> {
     let json = serde_json::to_string_pretty(envelope)
         .map_err(|e| format!("serialise backup envelope: {e}"))?;
 
@@ -387,6 +415,10 @@ pub fn write_backup(path: &Path, envelope: &BackupEnvelope) -> Result<(), String
             .map_err(|e| format!("write backup tmp file: {e}"))?;
         file.flush()
             .map_err(|e| format!("flush backup tmp file: {e}"))?;
+        if let Some(made) = made {
+            file.set_modified(made)
+                .map_err(|e| format!("date backup tmp file: {e}"))?;
+        }
         file.sync_all()
             .map_err(|e| format!("fsync backup tmp file: {e}"))?;
     }

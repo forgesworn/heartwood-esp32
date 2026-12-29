@@ -9,7 +9,7 @@ license = "MIT"
 k256 = { version = "=0.14.0", default-features = false, features = ["schnorr", "arithmetic", "ecdh"], optional = true }
 # Security floor for the k256/elliptic-curve graph (RUSTSEC-2026-0387).
 crypto-bigint = { version = ">=0.7.6, <0.8", default-features = false, optional = true }
-secp256k1 = { version = "0.29", default-features = false, features = ["alloc"], optional = true }
+secp256k1 = { version = "0.33", default-features = false, features = ["alloc"], optional = true }
 hmac = { version = "0.12", default-features = false }
 # `compress` exposes sha2's bare compression function, which common/src/kdf.rs
 # uses as the reference SHA-256 block step behind the swappable engine. It adds
